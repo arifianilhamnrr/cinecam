@@ -259,6 +259,11 @@ public class SettingsGlassSheet extends FrameLayout {
                 settings.isVolumeShutterEnabled(),
                 checked -> settings.setVolumeShutterEnabled(checked), true);
 
+        addSwitchRow(capGroup, "Mirror Foto Kamera Depan",
+                "Hasil selfie dibalik seperti pratinjau (cermin)",
+                settings.isMirrorFrontPhotoEnabled(),
+                checked -> settings.setMirrorFrontPhotoEnabled(checked), true);
+
         addSwitchRow(capGroup, "Ingat Mode Terakhir",
                 "Buka aplikasi langsung di mode kamera sebelum ditutup",
                 settings.isRememberLastModeEnabled(),

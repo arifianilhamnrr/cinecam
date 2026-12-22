@@ -52,6 +52,7 @@ public class PhotoPostProcessor {
         public float apertureF = 1.79f;
         public boolean isUltrawide = false;
         public boolean isFront = false;
+        public boolean mirrorFront = false;
         public float digitalCropZoom = 1.0f;
 
         // Processing options
@@ -78,6 +79,7 @@ public class PhotoPostProcessor {
             m.apertureF = this.apertureF;
             m.isUltrawide = this.isUltrawide;
             m.isFront = this.isFront;
+            m.mirrorFront = this.mirrorFront;
             m.digitalCropZoom = this.digitalCropZoom;
             m.portraitBokeh = this.portraitBokeh;
             m.portraitFStop = this.portraitFStop;
@@ -105,6 +107,7 @@ public class PhotoPostProcessor {
                 || meta.leicaFilter != AppSettings.LEICA_OFF
                 || hasLut
                 || meta.leicaWatermark
+                || (meta.isFront && meta.mirrorFront)
                 || needsCrop
                 || needsDigitalZoom;
 
@@ -174,6 +177,17 @@ public class PhotoPostProcessor {
             // 2b. 3D Cinema LUT / Dual LUT Stack (exact trilinear 1:1 match with GL preview & MP4)
             if (hasLut) {
                 LutManager.applyLutToBitmap(work, meta.composedLutRgba);
+            }
+
+            // 2c. Optional selfie mirror (matches the mirrored live preview)
+            if (meta.isFront && meta.mirrorFront) {
+                android.graphics.Matrix mm = new android.graphics.Matrix();
+                mm.postScale(-1f, 1f, work.getWidth() / 2f, work.getHeight() / 2f);
+                Bitmap mirrored = Bitmap.createBitmap(work, 0, 0, work.getWidth(), work.getHeight(), mm, true);
+                if (mirrored != work) {
+                    work.recycle();
+                    work = mirrored;
+                }
             }
 
             // 3. Ginkgo Optics Watermark Frame

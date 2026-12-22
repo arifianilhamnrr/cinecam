@@ -792,6 +792,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         meta.leicaFilter = settings.getLeicaFilter();
         meta.composedLutRgba = activeComposedLutRgba;
         meta.leicaWatermark = settings.isLeicaWatermarkEnabled();
+        meta.mirrorFront = settings.isMirrorFrontPhotoEnabled();
         meta.photoAspectRatio = settings.getPhotoAspectRatio();
 
         if (isPhotoMode && settings.isLivePhotoEnabled() && livePhotoBuffer != null && livePhotoBuffer.isRunning()) {
@@ -2639,7 +2640,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception e) {
-            return "0.8.5";
+            return "0.8.6";
         }
     }
 

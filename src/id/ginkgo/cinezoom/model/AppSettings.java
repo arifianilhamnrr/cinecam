@@ -256,6 +256,14 @@ public class AppSettings {
     }
 
     /** Apple iPhone-style Live Photo (Android Motion Photo) capture in Photo/Portrait/Macro modes */
+    public boolean isMirrorFrontPhotoEnabled() {
+        return prefs.getBoolean("mirror_front_photo", false);
+    }
+
+    public void setMirrorFrontPhotoEnabled(boolean enabled) {
+        prefs.edit().putBoolean("mirror_front_photo", enabled).apply();
+    }
+
     public boolean isRememberLastModeEnabled() {
         return prefs.getBoolean("remember_last_mode", true);
     }

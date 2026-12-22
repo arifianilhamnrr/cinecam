@@ -1114,11 +1114,8 @@ public class CameraController {
 
     private static int computeJpegOrientation(CameraProfile p, int deviceRotDeg) {
         int sensor = p.sensorOrientation;
-        if (p.lensFacing == CameraCharacteristics.LENS_FACING_FRONT) {
-            return (sensor - deviceRotDeg + 360) % 360;
-        } else {
-            return (sensor + deviceRotDeg) % 360;
-        }
+        // Verified on ginkgo: front & rear both need sensor + deviceRotation (HAL handles front mirror).
+        return (sensor + deviceRotDeg) % 360;
     }
 
     private static int toExifOrientation(int deg) {
