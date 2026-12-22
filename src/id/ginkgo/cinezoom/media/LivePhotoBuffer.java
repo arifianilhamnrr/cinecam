@@ -340,7 +340,7 @@ public class LivePhotoBuffer {
             return ticket;
         }
         final long shutterPtsUs = Math.max(0L, (System.nanoTime() - startEpochNs) / 1000L);
-        final int baseHint = (deviceRotationDeg == 90 || deviceRotationDeg == 270) ? (360 - deviceRotationDeg) : 0;
+        final int baseHint = (deviceRotationDeg == 90 || deviceRotationDeg == 270) ? deviceRotationDeg : 0;
         final int orientHint = landscapeRotated ? ((baseHint + 90) % 360) : baseHint;
 
         new Thread(() -> {
