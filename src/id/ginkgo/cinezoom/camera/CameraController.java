@@ -1,0 +1,870 @@
+package id.ginkgo.cinezoom.camera;
+
+import android.annotation.SuppressLint;
+import android.content.Context;
+import android.graphics.ImageFormat;
+import android.graphics.Rect;
+import android.hardware.camera2.CameraAccessException;
+import android.hardware.camera2.CameraCaptureSession;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraDevice;
+import android.hardware.camera2.CameraManager;
+import android.hardware.camera2.CameraMetadata;
+import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.CaptureResult;
+import android.hardware.camera2.DngCreator;
+import android.hardware.camera2.TotalCaptureResult;
+import android.hardware.camera2.params.Face;
+import android.hardware.camera2.params.MeteringRectangle;
+import android.hardware.camera2.params.OutputConfiguration;
+import android.hardware.camera2.params.RggbChannelVector;
+import android.hardware.camera2.params.SessionConfiguration;
+import android.media.Image;
+import android.media.ImageReader;
+import android.net.Uri;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.util.Log;
+import android.util.Range;
+import android.util.Size;
+import android.view.Surface;
+
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
+
+import id.ginkgo.cinezoom.media.MediaStoreHelper;
+import id.ginkgo.cinezoom.media.PhotoPostProcessor;
+import id.ginkgo.cinezoom.model.AppSettings;
+import id.ginkgo.cinezoom.model.CameraProfile;
+
+/**
+ * Full Camera2 controller supporting:
+ * - Fast lens swap (0.6x <-> 1x) on a persistent GL SurfaceTexture without dropping recording
+ * - Locked FPS ([30,30] / [24,24]), Hardware EIS when supported, native CONTROL_ZOOM_RATIO
+ * - Semi-Pro manual controls: ISO, Shutter Speed, WB Kelvin, Manual Focus, EV, AE/AF Lock
+ * - Full Photo pipeline: JPEG (12MP / 48MP) + RAW DNG via DngCreator
+ */
+public class CameraController {
+    private static final String TAG = "CineZoom.CamCtrl";
+
+    public interface Callback {
+        void onCameraOpened(CameraProfile profile, Size previewSize);
+        void onFirstFrameAfterSwap(float appliedLocalZoom);
+        void onIspZoomApplied(CameraProfile profile, float appliedLocalZoom);
+        void onCinematicFaceDetected(boolean hasFace, float normX, float normY, float normW, float normH);
+        void onPhotoSaved(Uri uri, boolean isRaw);
+        void onCameraError(String message);
+    }
+
+    private final Context context;
+    private final CameraManager cameraManager;
+    private final Callback callback;
+
+    private HandlerThread camThread;
+    private Handler camHandler;
+
+    private Surface previewSurface;
+    private CameraProfile activeProfile;
+    private CameraCharacteristics activeChars;
+    private CameraDevice cameraDevice;
+    private CameraCaptureSession captureSession;
+    private CaptureRequest.Builder previewBuilder;
+
+    private ImageReader jpegReader;
+    private ImageReader rawReader;
+    private TotalCaptureResult lastStillResult;
+    private Image pendingRawImage;
+    private int pendingPhotoOrientation = 90;
+    private PhotoPostProcessor.PhotoMeta pendingPhotoMeta = new PhotoPostProcessor.PhotoMeta();
+    private volatile int lastMeteredIso = 100;
+    private volatile long lastMeteredExpNs = 10_000_000L;
+    private volatile float lastMeteredAperture = 1.79f;
+
+    private boolean photoMode = false;
+    private boolean cinematicMode = false;
+    private boolean use4KPreview = false;
+    private boolean rawEnabled = false;
+    private boolean highRes48Mp = false;
+    private boolean hwEisRequested = false;
+    private int targetFps = 30;
+    private int flashMode = AppSettings.FLASH_OFF;
+    private boolean torchOn = false;
+
+    // Live zoom & exposure state
+    private float currentZoomRatio = 1.0f;
+    private int evIndex = 0;
+    private boolean aeAfLocked = false;
+    private MeteringRectangle[] focusRegions = null;
+
+    // Semi-Pro manual controls (null / <=0 means AUTO)
+    private Integer manualIso = null;
+    private Long manualShutterNs = null;
+    private Integer manualWbKelvin = null;
+    private Float manualFocusDiopters = null; // null = Auto AF
+
+    // Swap tracking
+    private boolean expectingFirstFrame = false;
+    private boolean swapping = false;
+    private CameraProfile queuedSwapProfile = null;
+    private float queuedSwapZoom = 1.0f;
+
+    // Repeating request coalescing + 4K ISP rate limiting (prevents 4K zoom stutter on SD 665)
+    private boolean repeatingPending = false;
+    private long lastRepeatingMs = 0L;
+    private final Runnable applyRepeatingRunnable = new Runnable() {
+        @Override
+        public void run() {
+            repeatingPending = false;
+            lastRepeatingMs = android.os.SystemClock.uptimeMillis();
+            applyRepeatingNow();
+        }
+    };
+
+    public CameraController(Context context, Callback callback) {
+        this.context = context;
+        this.cameraManager = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
+        this.callback = callback;
+    }
+
+    public void start() {
+        camThread = new HandlerThread("CineZoomCamera");
+        camThread.start();
+        camHandler = new Handler(camThread.getLooper());
+    }
+
+    public void stop() {
+        if (camHandler == null) return;
+        final Object lock = new Object();
+        camHandler.post(() -> {
+            closeCurrentCameraInternal();
+            synchronized (lock) {
+                lock.notifyAll();
+            }
+        });
+        synchronized (lock) {
+            try {
+                lock.wait(1200);
+            } catch (InterruptedException ignored) {
+            }
+        }
+        camThread.quitSafely();
+        camThread = null;
+        camHandler = null;
+    }
+
+    public void setPreviewSurface(Surface surface) {
+        if (camHandler == null) return;
+        camHandler.post(() -> this.previewSurface = surface);
+    }
+
+    public void openCamera(CameraProfile profile, boolean isPhotoMode, float initialZoom,
+                           int fps, boolean use4K, boolean hwEis, boolean raw, boolean hiRes48, int flash) {
+        if (camHandler == null || profile == null) return;
+        camHandler.post(() -> {
+            this.photoMode = isPhotoMode;
+            this.use4KPreview = use4K && !isPhotoMode && profile.supports4KVideo;
+            this.currentZoomRatio = clampZoomForProfile(profile, initialZoom);
+            this.targetFps = fps;
+            this.hwEisRequested = hwEis;
+            this.rawEnabled = raw && profile.supportsRaw;
+            this.highRes48Mp = hiRes48 && profile.supportsHighResPhoto();
+            this.flashMode = flash;
+            this.expectingFirstFrame = true;
+            openCameraInternal(profile);
+        });
+    }
+
+    /** Fast lens swap during active preview or active recording */
+    public void swapLens(CameraProfile newProfile, float initialZoom) {
+        if (camHandler == null || newProfile == null) return;
+        camHandler.post(() -> {
+            if (activeProfile != null && activeProfile.cameraId.equals(newProfile.cameraId) && !swapping) {
+                setZoomRatio(initialZoom);
+                if (callback != null) callback.onFirstFrameAfterSwap(currentZoomRatio);
+                return;
+            }
+            if (swapping) {
+                queuedSwapProfile = newProfile;
+                queuedSwapZoom = initialZoom;
+                return;
+            }
+            swapping = true;
+            this.currentZoomRatio = clampZoomForProfile(newProfile, initialZoom);
+            this.expectingFirstFrame = true;
+            openCameraInternal(newProfile);
+        });
+    }
+
+    public void setZoomRatio(float ratio) {
+        if (camHandler == null) return;
+        camHandler.post(() -> {
+            if (activeProfile == null) return;
+            currentZoomRatio = clampZoomForProfile(activeProfile, ratio);
+            scheduleRepeatingUpdate();
+        });
+    }
+
+    public void setEvIndex(int ev) {
+        if (camHandler == null) return;
+        camHandler.post(() -> {
+            if (activeProfile == null) return;
+            evIndex = Math.max(activeProfile.evRange.getLower(), Math.min(activeProfile.evRange.getUpper(), ev));
+            scheduleRepeatingUpdate();
+        });
+    }
+
+    public int getEvIndex() {
+        return evIndex;
+    }
+
+    public void setTorch(boolean on) {
+        if (camHandler == null) return;
+        camHandler.post(() -> {
+            torchOn = on;
+            scheduleRepeatingUpdate();
+        });
+    }
+
+    public void setFlashMode(int mode) {
+        if (camHandler == null) return;
+        camHandler.post(() -> {
+            flashMode = mode;
+            if (!photoMode) {
+                torchOn = (mode == AppSettings.FLASH_ON);
+            }
+            scheduleRepeatingUpdate();
+        });
+    }
+
+    public void setCinematicMode(boolean enabled) {
+        if (camHandler == null) return;
+        camHandler.post(() -> {
+            cinematicMode = enabled;
+            scheduleRepeatingUpdate();
+        });
+    }
+
+    public void setHardwareEis(boolean enabled) {
+        if (camHandler == null) return;
+        camHandler.post(() -> {
+            hwEisRequested = enabled;
+            scheduleRepeatingUpdate();
+        });
+    }
+
+    public void setManualIso(Integer iso) {
+        if (camHandler == null) return;
+        camHandler.post(() -> {
+            manualIso = iso;
+            scheduleRepeatingUpdate();
+        });
+    }
+
+    public void setManualShutterNs(Long shutterNs) {
+        if (camHandler == null) return;
+        camHandler.post(() -> {
+            manualShutterNs = shutterNs;
+            scheduleRepeatingUpdate();
+        });
+    }
+
+    public void setManualWbKelvin(Integer kelvin) {
+        if (camHandler == null) return;
+        camHandler.post(() -> {
+            manualWbKelvin = kelvin;
+            scheduleRepeatingUpdate();
+        });
+    }
+
+    public void setManualFocusDiopters(Float diopters) {
+        if (camHandler == null) return;
+        camHandler.post(() -> {
+            manualFocusDiopters = diopters;
+            scheduleRepeatingUpdate();
+        });
+    }
+
+    public void resetManualControls() {
+        if (camHandler == null) return;
+        camHandler.post(() -> {
+            manualIso = null;
+            manualShutterNs = null;
+            manualWbKelvin = null;
+            manualFocusDiopters = null;
+            evIndex = 0;
+            aeAfLocked = false;
+            focusRegions = null;
+            scheduleRepeatingUpdate();
+        });
+    }
+
+    public void setAeAfLock(boolean locked) {
+        if (camHandler == null) return;
+        camHandler.post(() -> {
+            aeAfLocked = locked;
+            scheduleRepeatingUpdate();
+        });
+    }
+
+    public void triggerTapFocus(float normX, float normY, boolean lockAfter) {
+        if (camHandler == null) return;
+        camHandler.post(() -> {
+            if (activeChars == null || previewBuilder == null || captureSession == null) return;
+            Rect activeRect = activeChars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+            if (activeRect == null) return;
+
+            // Map normalized portrait screen (normX, normY) to landscape sensor coordinates
+            float sensorX = normY;
+            float sensorY = 1.0f - normX;
+            if (activeProfile != null && activeProfile.lensFacing == CameraCharacteristics.LENS_FACING_FRONT) {
+                sensorX = 1.0f - normY;
+                sensorY = 1.0f - normX;
+            }
+
+            int cx = activeRect.left + (int) (sensorX * activeRect.width());
+            int cy = activeRect.top + (int) (sensorY * activeRect.height());
+            int halfW = activeRect.width() / 12;
+            int halfH = activeRect.height() / 12;
+
+            Rect r = new Rect(
+                    Math.max(activeRect.left, cx - halfW),
+                    Math.max(activeRect.top, cy - halfH),
+                    Math.min(activeRect.right, cx + halfW),
+                    Math.min(activeRect.bottom, cy + halfH)
+            );
+            focusRegions = new MeteringRectangle[]{new MeteringRectangle(r, 900)};
+            manualFocusDiopters = null; // return to AF on tap
+            aeAfLocked = lockAfter;
+
+            try {
+                configureBuilder(previewBuilder, false);
+                previewBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START);
+                captureSession.capture(previewBuilder.build(), null, camHandler);
+                previewBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE);
+                captureSession.setRepeatingRequest(previewBuilder.build(), repeatingCallback, camHandler);
+            } catch (Exception e) {
+                Log.w(TAG, "Tap focus failed", e);
+            }
+        });
+    }
+
+    public void capturePhoto(int deviceRotationDeg, PhotoPostProcessor.PhotoMeta postMeta) {
+        if (camHandler == null) return;
+        camHandler.post(() -> {
+            if (!photoMode || cameraDevice == null || captureSession == null || jpegReader == null || activeProfile == null) {
+                return;
+            }
+            try {
+                pendingPhotoOrientation = computeJpegOrientation(activeProfile, deviceRotationDeg);
+                pendingPhotoMeta = (postMeta != null) ? postMeta : new PhotoPostProcessor.PhotoMeta();
+                pendingPhotoMeta.iso = manualIso != null ? manualIso : lastMeteredIso;
+                pendingPhotoMeta.exposureNs = manualShutterNs != null ? manualShutterNs : lastMeteredExpNs;
+                pendingPhotoMeta.focalMm = activeProfile.focalLength;
+                pendingPhotoMeta.apertureF = lastMeteredAperture;
+                pendingPhotoMeta.isFront = activeProfile.lensFacing == CameraCharacteristics.LENS_FACING_FRONT;
+
+                lastStillResult = null;
+                if (pendingRawImage != null) {
+                    pendingRawImage.close();
+                    pendingRawImage = null;
+                }
+
+                CaptureRequest.Builder still = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+                still.addTarget(jpegReader.getSurface());
+                if (rawEnabled && rawReader != null) {
+                    still.addTarget(rawReader.getSurface());
+                }
+                configureBuilder(still, true);
+
+                // Maximum ISP Photo Quality (HQ Edge, HQ Noise Reduction, HQ Aberration, HQ Tonemap, HQ Shading!)
+                still.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY);
+                still.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY);
+                still.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY);
+                still.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
+                still.set(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY);
+                still.set(CaptureRequest.JPEG_ORIENTATION, pendingPhotoOrientation);
+                still.set(CaptureRequest.JPEG_QUALITY, (byte) 98);
+
+                captureSession.capture(still.build(), new CameraCaptureSession.CaptureCallback() {
+                    @Override
+                    public void onCaptureCompleted(CameraCaptureSession session, CaptureRequest request, TotalCaptureResult result) {
+                        lastStillResult = result;
+                        Integer isoVal = result.get(CaptureResult.SENSOR_SENSITIVITY);
+                        Long expVal = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+                        Float apVal = result.get(CaptureResult.LENS_APERTURE);
+                        if (isoVal != null && isoVal > 0) pendingPhotoMeta.iso = isoVal;
+                        if (expVal != null && expVal > 0) pendingPhotoMeta.exposureNs = expVal;
+                        if (apVal != null && apVal > 0f) pendingPhotoMeta.apertureF = apVal;
+                        tryWritePendingRaw();
+                    }
+                }, camHandler);
+            } catch (Exception e) {
+                Log.e(TAG, "capturePhoto failed", e);
+                if (callback != null) callback.onCameraError("Gagal memotret: " + e.getMessage());
+            }
+        });
+    }
+
+    @SuppressLint("MissingPermission")
+    private void openCameraInternal(CameraProfile profile) {
+        closeCurrentCameraInternal();
+        if (camHandler == null || previewSurface == null || !previewSurface.isValid()) {
+            swapping = false;
+            return;
+        }
+        activeProfile = profile;
+        try {
+            activeChars = cameraManager.getCameraCharacteristics(profile.cameraId);
+            cameraManager.openCamera(profile.cameraId, new CameraDevice.StateCallback() {
+                @Override
+                public void onOpened(CameraDevice camera) {
+                    if (camHandler == null) {
+                        try { camera.close(); } catch (Exception ignored) {}
+                        return;
+                    }
+                    cameraDevice = camera;
+                    createSessionInternal();
+                }
+
+                @Override
+                public void onDisconnected(CameraDevice camera) {
+                    try { camera.close(); } catch (Exception ignored) {}
+                    if (cameraDevice == camera) cameraDevice = null;
+                    swapping = false;
+                }
+
+                @Override
+                public void onError(CameraDevice camera, int error) {
+                    try { camera.close(); } catch (Exception ignored) {}
+                    if (cameraDevice == camera) cameraDevice = null;
+                    swapping = false;
+                    if (callback != null) callback.onCameraError("Camera error code " + error);
+                }
+            }, camHandler);
+        } catch (Exception e) {
+            swapping = false;
+            Log.e(TAG, "openCameraInternal failed", e);
+            if (callback != null) callback.onCameraError("Gagal membuka kamera " + profile.cameraId);
+        }
+    }
+
+    private void createSessionInternal() {
+        if (cameraDevice == null || previewSurface == null || !previewSurface.isValid() || activeProfile == null || camHandler == null) {
+            swapping = false;
+            return;
+        }
+        final CameraDevice openingDevice = cameraDevice;
+        try {
+            Size previewSize = activeProfile.bestVideo1080p;
+            if (!photoMode && use4KPreview && activeProfile.bestVideo4K != null) {
+                previewSize = activeProfile.bestVideo4K;
+            }
+            if (callback != null) {
+                callback.onCameraOpened(activeProfile, previewSize);
+            }
+
+            List<Surface> targets = new ArrayList<>();
+            targets.add(previewSurface);
+
+            if (photoMode) {
+                Size jpegSize = (highRes48Mp && activeProfile.bestPhotoHighRes != null)
+                        ? activeProfile.bestPhotoHighRes
+                        : activeProfile.bestPhoto12Mp;
+                jpegReader = ImageReader.newInstance(jpegSize.getWidth(), jpegSize.getHeight(), ImageFormat.JPEG, 4);
+                jpegReader.setOnImageAvailableListener(reader -> {
+                    Image img = null;
+                    try {
+                        img = reader.acquireLatestImage();
+                        if (img == null) return;
+                        ByteBuffer buf = img.getPlanes()[0].getBuffer();
+                        byte[] bytes = new byte[buf.remaining()];
+                        buf.get(bytes);
+                        final PhotoPostProcessor.PhotoMeta metaCopy = pendingPhotoMeta;
+                        new Thread(() -> {
+                            try {
+                                Uri uri = PhotoPostProcessor.processAndSave(context, bytes, metaCopy);
+                                if (callback != null) callback.onPhotoSaved(uri, false);
+                            } catch (Exception ex) {
+                                Log.e(TAG, "Post-process JPEG failed", ex);
+                            }
+                        }, "CineZoomPhotoProc").start();
+                    } catch (Exception e) {
+                        Log.e(TAG, "Failed reading JPEG", e);
+                    } finally {
+                        if (img != null) img.close();
+                    }
+                }, camHandler);
+                targets.add(jpegReader.getSurface());
+
+                if (rawEnabled && activeProfile.supportsRaw && activeProfile.bestRawSize != null) {
+                    rawReader = ImageReader.newInstance(
+                            activeProfile.bestRawSize.getWidth(),
+                            activeProfile.bestRawSize.getHeight(),
+                            ImageFormat.RAW_SENSOR, 4);
+                    rawReader.setOnImageAvailableListener(reader -> {
+                        try {
+                            Image img = reader.acquireLatestImage();
+                            if (img == null) return;
+                            if (pendingRawImage != null) pendingRawImage.close();
+                            pendingRawImage = img;
+                            tryWritePendingRaw();
+                        } catch (Exception e) {
+                            Log.e(TAG, "Failed reading RAW", e);
+                        }
+                    }, camHandler);
+                    targets.add(rawReader.getSurface());
+                }
+            }
+
+            int template = photoMode ? CameraDevice.TEMPLATE_PREVIEW : CameraDevice.TEMPLATE_RECORD;
+            previewBuilder = openingDevice.createCaptureRequest(template);
+            previewBuilder.addTarget(previewSurface);
+            configureBuilder(previewBuilder, false);
+
+            List<OutputConfiguration> outputs = new ArrayList<>();
+            for (Surface s : targets) {
+                outputs.add(new OutputConfiguration(s));
+            }
+            SessionConfiguration sessionConfig = new SessionConfiguration(
+                    SessionConfiguration.SESSION_REGULAR,
+                    outputs,
+                    cmd -> {
+                        Handler h = camHandler;
+                        if (h != null) h.post(cmd);
+                    },
+                    new CameraCaptureSession.StateCallback() {
+                        @Override
+                        public void onConfigured(CameraCaptureSession session) {
+                            if (cameraDevice == null || session.getDevice() != cameraDevice || camHandler == null) {
+                                try { session.close(); } catch (Exception ignored) {}
+                                return;
+                            }
+                            captureSession = session;
+                            applyRepeatingNow();
+                            swapping = false;
+                            if (queuedSwapProfile != null) {
+                                CameraProfile next = queuedSwapProfile;
+                                float nextZ = queuedSwapZoom;
+                                queuedSwapProfile = null;
+                                swapLens(next, nextZ);
+                            }
+                        }
+
+                        @Override
+                        public void onConfigureFailed(CameraCaptureSession session) {
+                            swapping = false;
+                            if (callback != null) callback.onCameraError("Gagal konfigurasi sesi kamera");
+                        }
+                    });
+            openingDevice.createCaptureSession(sessionConfig);
+        } catch (Exception e) {
+            swapping = false;
+            Log.e(TAG, "createSessionInternal failed", e);
+        }
+    }
+
+    private void tryWritePendingRaw() {
+        if (pendingRawImage == null || lastStillResult == null || activeChars == null) return;
+        Image img = pendingRawImage;
+        TotalCaptureResult res = lastStillResult;
+        pendingRawImage = null;
+        try {
+            String name = MediaStoreHelper.timestampName("RAW", "dng");
+            MediaStoreHelper.PendingFile pf = MediaStoreHelper.createPendingImage(context, name, "image/x-adobe-dng");
+            boolean ok = false;
+            try (DngCreator dng = new DngCreator(activeChars, res)) {
+                dng.setOrientation(toExifOrientation(pendingPhotoOrientation));
+                dng.writeImage(new java.io.FileOutputStream(pf.pfd.getFileDescriptor()), img);
+                ok = true;
+            } finally {
+                MediaStoreHelper.finalizePendingImage(context, pf, ok);
+            }
+            if (ok && callback != null) callback.onPhotoSaved(pf.uri, true);
+        } catch (Exception e) {
+            Log.e(TAG, "Failed saving DNG", e);
+        } finally {
+            img.close();
+        }
+    }
+
+    private void scheduleRepeatingUpdate() {
+        if (!repeatingPending && camHandler != null) {
+            repeatingPending = true;
+            // Pace Camera2 repeating requests cleanly to 30fps (~32ms) so ISP never stalls in 1080p or 4K!
+            long minIntervalMs = 32L;
+            long elapsed = android.os.SystemClock.uptimeMillis() - lastRepeatingMs;
+            long delay = Math.max(0L, minIntervalMs - elapsed);
+            if (delay == 0L) {
+                camHandler.post(applyRepeatingRunnable);
+            } else {
+                camHandler.postDelayed(applyRepeatingRunnable, delay);
+            }
+        }
+    }
+
+    private void applyRepeatingNow() {
+        if (captureSession == null || previewBuilder == null || activeProfile == null) return;
+        try {
+            configureBuilder(previewBuilder, false);
+            captureSession.setRepeatingRequest(previewBuilder.build(), repeatingCallback, camHandler);
+            if (callback != null) {
+                callback.onIspZoomApplied(activeProfile, clampZoomForProfile(activeProfile, currentZoomRatio));
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "setRepeatingRequest failed", e);
+        }
+    }
+
+    private final CameraCaptureSession.CaptureCallback repeatingCallback = new CameraCaptureSession.CaptureCallback() {
+        @Override
+        public void onCaptureCompleted(CameraCaptureSession session, CaptureRequest request, TotalCaptureResult result) {
+            Integer isoVal = result.get(CaptureResult.SENSOR_SENSITIVITY);
+            Long expVal = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+            Float apVal = result.get(CaptureResult.LENS_APERTURE);
+            if (isoVal != null && isoVal > 0) lastMeteredIso = isoVal;
+            if (expVal != null && expVal > 0) lastMeteredExpNs = expVal;
+            if (apVal != null && apVal > 0f) lastMeteredAperture = apVal;
+
+            if (expectingFirstFrame) {
+                expectingFirstFrame = false;
+                if (callback != null && activeProfile != null) {
+                    callback.onFirstFrameAfterSwap(clampZoomForProfile(activeProfile, currentZoomRatio));
+                }
+            }
+            if (cinematicMode && callback != null && activeChars != null && activeProfile != null) {
+                dispatchFaceTracking(result);
+            }
+        }
+    };
+
+    private void dispatchFaceTracking(TotalCaptureResult result) {
+        Face[] faces = result.get(CaptureResult.STATISTICS_FACES);
+        if (faces == null || faces.length == 0) {
+            callback.onCinematicFaceDetected(false, 0.5f, 0.45f, 0.24f, 0.22f);
+            return;
+        }
+        Rect activeRect = activeChars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+        if (activeRect == null || activeRect.width() <= 0 || activeRect.height() <= 0) return;
+
+        // Pick largest face
+        Face best = faces[0];
+        long bestArea = 0L;
+        for (Face f : faces) {
+            Rect b = f.getBounds();
+            if (b == null) continue;
+            long area = (long) b.width() * b.height();
+            if (area > bestArea) {
+                bestArea = area;
+                best = f;
+            }
+        }
+        Rect fb = best.getBounds();
+        if (fb == null) return;
+
+        // Account for digital zoom crop region if active
+        Rect crop = result.get(CaptureResult.SCALER_CROP_REGION);
+        Rect ref = (crop != null && crop.width() > 0 && crop.height() > 0) ? crop : activeRect;
+
+        float sx = (fb.centerX() - ref.left) / (float) ref.width();
+        float sy = (fb.centerY() - ref.top) / (float) ref.height();
+        float sw = fb.width() / (float) ref.width();
+        float sh = fb.height() / (float) ref.height();
+
+        // Map landscape sensor -> portrait screen normalized [0..1] (top-left origin)
+        float screenX, screenY;
+        if (activeProfile.lensFacing == CameraCharacteristics.LENS_FACING_FRONT) {
+            // Front camera (270 deg sensor + mirrored preview)
+            screenX = sy;
+            screenY = 1.0f - sx;
+        } else {
+            // Back camera (90 deg sensor)
+            screenX = 1.0f - sy;
+            screenY = sx;
+        }
+        screenX = Math.max(0.08f, Math.min(0.92f, screenX));
+        screenY = Math.max(0.08f, Math.min(0.92f, screenY));
+        float screenW = Math.max(0.14f, Math.min(0.65f, sh));
+        float screenH = Math.max(0.14f, Math.min(0.55f, sw));
+        callback.onCinematicFaceDetected(true, screenX, screenY, screenW, screenH);
+    }
+
+    private void configureBuilder(CaptureRequest.Builder b, boolean isStillCapture) {
+        if (activeProfile == null) return;
+
+        b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO);
+        b.set(CaptureRequest.CONTROL_ZOOM_RATIO, clampZoomForProfile(activeProfile, currentZoomRatio));
+
+        // Hardware zero-CPU Face Detection for Cinematic Mode background blur tracking
+        if (cinematicMode && activeChars != null) {
+            int[] fdModes = activeChars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES);
+            int bestFd = CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF;
+            if (fdModes != null) {
+                for (int m : fdModes) {
+                    if (m == CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE) {
+                        bestFd = m;
+                        break;
+                    } else if (m == CameraMetadata.STATISTICS_FACE_DETECT_MODE_FULL) {
+                        bestFd = m;
+                    }
+                }
+            }
+            b.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, bestFd);
+        } else {
+            b.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF);
+        }
+
+        // Locked FPS in video mode
+        if (!photoMode) {
+            Range<Integer> fpsRange = (targetFps == 24 && activeProfile.supports24Fps)
+                    ? new Range<>(24, 24)
+                    : new Range<>(30, 30);
+            b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange);
+        }
+
+        // Hardware EIS (if ROM exposes it)
+        if (!photoMode && hwEisRequested && activeProfile.supportsHardwareEis) {
+            b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON);
+        } else {
+            b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
+        }
+
+        // Semi-Pro Exposure (Manual ISO/Shutter OR Auto AE with EV compensation)
+        boolean useManualExposure = (manualIso != null || manualShutterNs != null) && activeProfile.supportsManualSensor;
+        if (useManualExposure) {
+            b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF);
+            int iso = manualIso != null ? manualIso : 200;
+            iso = Math.max(activeProfile.isoRange.getLower(), Math.min(activeProfile.isoRange.getUpper(), iso));
+            long expNs = manualShutterNs != null ? manualShutterNs : (1_000_000_000L / Math.max(24, targetFps * 2));
+            expNs = Math.max(activeProfile.exposureTimeRangeNs.getLower(), Math.min(activeProfile.exposureTimeRangeNs.getUpper(), expNs));
+            // In video mode cap shutter to frame duration so FPS stays locked!
+            if (!photoMode) {
+                long maxVideoExp = 1_000_000_000L / Math.max(24, targetFps);
+                expNs = Math.min(expNs, maxVideoExp);
+            }
+            b.set(CaptureRequest.SENSOR_SENSITIVITY, iso);
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs);
+        } else {
+            int aeMode = CameraMetadata.CONTROL_AE_MODE_ON;
+            if (isStillCapture && activeProfile.supportsFlash) {
+                if (flashMode == AppSettings.FLASH_ON) aeMode = CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH;
+                else if (flashMode == AppSettings.FLASH_AUTO) aeMode = CameraMetadata.CONTROL_AE_MODE_ON_AUTO_FLASH;
+            }
+            b.set(CaptureRequest.CONTROL_AE_MODE, aeMode);
+            int clampedEv = Math.max(activeProfile.evRange.getLower(), Math.min(activeProfile.evRange.getUpper(), evIndex));
+            b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, clampedEv);
+            b.set(CaptureRequest.CONTROL_AE_LOCK, aeAfLocked);
+        }
+
+        // Torch for video mode
+        if (!photoMode && activeProfile.supportsFlash) {
+            b.set(CaptureRequest.FLASH_MODE, torchOn ? CameraMetadata.FLASH_MODE_TORCH : CameraMetadata.FLASH_MODE_OFF);
+        } else if (!isStillCapture) {
+            b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF);
+        }
+
+        // Semi-Pro White Balance Kelvin
+        if (manualWbKelvin != null) {
+            b.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_OFF);
+            b.set(CaptureRequest.COLOR_CORRECTION_MODE, CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX);
+            b.set(CaptureRequest.COLOR_CORRECTION_GAINS, kelvinToRggb(manualWbKelvin));
+        } else {
+            b.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO);
+            b.set(CaptureRequest.CONTROL_AWB_LOCK, aeAfLocked);
+        }
+
+        // Focus (Manual Focus diopters OR Continuous AF)
+        if (manualFocusDiopters != null && activeProfile.minFocusDistance > 0f) {
+            b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF);
+            float d = Math.max(0f, Math.min(activeProfile.minFocusDistance, manualFocusDiopters));
+            b.set(CaptureRequest.LENS_FOCUS_DISTANCE, d);
+        } else {
+            b.set(CaptureRequest.CONTROL_AF_MODE, photoMode
+                    ? CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                    : CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
+            if (focusRegions != null) {
+                b.set(CaptureRequest.CONTROL_AF_REGIONS, focusRegions);
+                b.set(CaptureRequest.CONTROL_AE_REGIONS, focusRegions);
+            }
+        }
+    }
+
+    private void closeCurrentCameraInternal() {
+        try {
+            if (captureSession != null) {
+                captureSession.close();
+                captureSession = null;
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            if (cameraDevice != null) {
+                cameraDevice.close();
+                cameraDevice = null;
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            if (jpegReader != null) {
+                jpegReader.close();
+                jpegReader = null;
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            if (rawReader != null) {
+                rawReader.close();
+                rawReader = null;
+            }
+        } catch (Exception ignored) {
+        }
+        if (pendingRawImage != null) {
+            pendingRawImage.close();
+            pendingRawImage = null;
+        }
+        previewBuilder = null;
+    }
+
+    private static float clampZoomForProfile(CameraProfile p, float z) {
+        return Math.max(p.minZoomRatio, Math.min(p.maxZoomRatio, z));
+    }
+
+    private static RggbChannelVector kelvinToRggb(int kelvin) {
+        float temp = Math.max(2000, Math.min(8000, kelvin)) / 100f;
+        float red, green, blue;
+        if (temp <= 66f) {
+            red = 255f;
+            green = (float) (99.4708025861 * Math.log(temp) - 161.1195681661);
+            blue = temp <= 19f ? 0f : (float) (138.5177312231 * Math.log(temp - 10f) - 305.0447927307);
+        } else {
+            red = (float) (329.698727446 * Math.pow(temp - 60f, -0.1332047592));
+            green = (float) (288.1221695283 * Math.pow(temp - 60f, -0.0755148492));
+            blue = 255f;
+        }
+        red = Math.max(30f, Math.min(255f, red)) / 255f;
+        green = Math.max(30f, Math.min(255f, green)) / 255f;
+        blue = Math.max(30f, Math.min(255f, blue)) / 255f;
+        // Invert tint for WB correction gains normalized to green=1.0
+        float rGain = Math.max(0.8f, Math.min(3.5f, green / red * 1.45f));
+        float bGain = Math.max(0.8f, Math.min(3.5f, green / blue * 1.45f));
+        return new RggbChannelVector(rGain, 1.0f, 1.0f, bGain);
+    }
+
+    private static int computeJpegOrientation(CameraProfile p, int deviceRotDeg) {
+        int sensor = p.sensorOrientation;
+        if (p.lensFacing == CameraCharacteristics.LENS_FACING_FRONT) {
+            return (sensor + deviceRotDeg) % 360;
+        } else {
+            return (sensor - deviceRotDeg + 360) % 360;
+        }
+    }
+
+    private static int toExifOrientation(int deg) {
+        switch (deg % 360) {
+            case 90: return 6;
+            case 180: return 3;
+            case 270: return 8;
+            default: return 1;
+        }
+    }
+}

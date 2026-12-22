@@ -1,0 +1,161 @@
+package id.ginkgo.cinezoom.model;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+public class AppSettings {
+    private static final String PREF_NAME = "cinezoom_prefs";
+
+    public static final int RES_1080P = 0;
+    public static final int RES_4K = 1;
+
+    public static final int FPS_30 = 30;
+    public static final int FPS_24 = 24;
+
+    public static final int STAB_OFF = 0;
+    public static final int STAB_HW_EIS = 1;
+    public static final int STAB_GYRO_EIS = 2;
+
+    public static final int ZOOM_SPEED_NORMAL = 0;
+    public static final int ZOOM_SPEED_CINEMATIC = 1;
+
+    public static final int CODEC_H264 = 0;
+    public static final int CODEC_HEVC = 1;
+
+    public static final int FLASH_OFF = 0;
+    public static final int FLASH_ON = 1;
+    public static final int FLASH_AUTO = 2;
+
+    public static final int LEICA_OFF = 0;
+    public static final int LEICA_VIBRANT = 1;
+    public static final int LEICA_AUTHENTIC = 2;
+    public static final int LEICA_BW_NAT = 3;
+    public static final int LEICA_BW_HC = 4;
+
+    private final SharedPreferences prefs;
+
+    public AppSettings(Context ctx) {
+        this.prefs = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+    }
+
+    public int getVideoResolution() {
+        return prefs.getInt("video_res", RES_1080P);
+    }
+
+    public void setVideoResolution(int res) {
+        prefs.edit().putInt("video_res", res).apply();
+    }
+
+    public int getVideoFps() {
+        return prefs.getInt("video_fps", FPS_30);
+    }
+
+    public void setVideoFps(int fps) {
+        prefs.edit().putInt("video_fps", fps).apply();
+    }
+
+    public int getStabilizationMode() {
+        return prefs.getInt("stab_mode", STAB_GYRO_EIS);
+    }
+
+    public void setStabilizationMode(int mode) {
+        prefs.edit().putInt("stab_mode", mode).apply();
+    }
+
+    public int getZoomSpeed() {
+        return prefs.getInt("zoom_speed", ZOOM_SPEED_NORMAL);
+    }
+
+    public void setZoomSpeed(int speed) {
+        prefs.edit().putInt("zoom_speed", speed).apply();
+    }
+
+    public boolean isAutoSwitchLensWhileRecording() {
+        return prefs.getBoolean("auto_switch_lens", true);
+    }
+
+    public void setAutoSwitchLensWhileRecording(boolean enabled) {
+        prefs.edit().putBoolean("auto_switch_lens", enabled).apply();
+    }
+
+    public int getVideoCodec() {
+        return prefs.getInt("video_codec", CODEC_H264);
+    }
+
+    public void setVideoCodec(int codec) {
+        prefs.edit().putInt("video_codec", codec).apply();
+    }
+
+    public boolean isGridEnabled() {
+        return prefs.getBoolean("grid_enabled", true);
+    }
+
+    public void setGridEnabled(boolean enabled) {
+        prefs.edit().putBoolean("grid_enabled", enabled).apply();
+    }
+
+    public boolean isRawPhotoEnabled() {
+        return prefs.getBoolean("raw_photo", false);
+    }
+
+    public void setRawPhotoEnabled(boolean enabled) {
+        prefs.edit().putBoolean("raw_photo", enabled).apply();
+    }
+
+    public boolean isHighRes48MpEnabled() {
+        return prefs.getBoolean("high_res_48mp", false);
+    }
+
+    public void setHighRes48MpEnabled(boolean enabled) {
+        prefs.edit().putBoolean("high_res_48mp", enabled).apply();
+    }
+
+    public boolean isFocusPeakingEnabled() {
+        return prefs.getBoolean("focus_peaking", true);
+    }
+
+    public void setFocusPeakingEnabled(boolean enabled) {
+        prefs.edit().putBoolean("focus_peaking", enabled).apply();
+    }
+
+    public int getFlashMode() {
+        return prefs.getInt("flash_mode", FLASH_OFF);
+    }
+
+    public void setFlashMode(int mode) {
+        prefs.edit().putInt("flash_mode", mode).apply();
+    }
+
+    public boolean isLevelerEnabled() {
+        return prefs.getBoolean("leveler_enabled", true);
+    }
+
+    public void setLevelerEnabled(boolean enabled) {
+        prefs.edit().putBoolean("leveler_enabled", enabled).apply();
+    }
+
+    /** Cinematic Mode simulated aperture f-stop (1.4f = strongest blur, 8.0f = lightest blur) */
+    public float getCinematicFStop() {
+        return prefs.getFloat("cine_fstop", 2.0f);
+    }
+
+    public void setCinematicFStop(float fStop) {
+        prefs.edit().putFloat("cine_fstop", fStop).apply();
+    }
+
+    public int getLeicaFilter() {
+        return prefs.getInt("leica_filter", LEICA_OFF);
+    }
+
+    public void setLeicaFilter(int filter) {
+        prefs.edit().putInt("leica_filter", filter).apply();
+    }
+
+    public boolean isLeicaWatermarkEnabled() {
+        return prefs.getBoolean("leica_watermark", true);
+    }
+
+    public void setLeicaWatermarkEnabled(boolean enabled) {
+        prefs.edit().putBoolean("leica_watermark", enabled).apply();
+    }
+}

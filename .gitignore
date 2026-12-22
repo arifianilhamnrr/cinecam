@@ -1,0 +1,9 @@
+build/
+*.apk
+*.ap_
+*.dex
+*.class
+*.keystore
+*.jks
+.DS_Store
+*.log

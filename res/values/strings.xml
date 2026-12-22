@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">CineZoom</string>
+    <string name="mode_video">VIDEO</string>
+    <string name="mode_photo">PHOTO</string>
+    <string name="gallery_title">CineZoom Gallery</string>
+    <string name="gallery_empty">Belum ada foto atau video di DCIM/CineZoom</string>
+    <string name="perm_needed">CineZoom butuh izin Kamera &amp; Mikrofon untuk merekam video &amp; mengambil foto.</string>
+</resources>
