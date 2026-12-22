@@ -331,6 +331,12 @@ public class GlVideoEngine {
     private int cameraBufW = 1920;
     private int cameraBufH = 1080;
     private boolean frontMirrored = false;
+    private volatile boolean frontPreviewMirror = true;
+
+    /** When false the front-camera preview is shown un-mirrored (WYSIWYG with a non-mirrored photo). */
+    public void setFrontPreviewMirror(boolean mirror) {
+        frontPreviewMirror = mirror;
+    }
 
     private int oesTexId = 0;
     private volatile SurfaceTexture cameraSurfaceTexture;
@@ -834,7 +840,7 @@ public class GlVideoEngine {
     private void dispatchAsyncSegmentation() {
         if (segHandler == null || segInFlight || !hasFrame) return;
         // Capture preview-aligned upright live frame into tiny 96x128 FBO and read back (~49KB, <0.3ms)
-        buildSingleMatrix(liveMatrix, previewW, previewH, frontMirrored, computeLiveMicroZoomScale(), false);
+        buildSingleMatrix(liveMatrix, previewW, previewH, frontMirrored && frontPreviewMirror, computeLiveMicroZoomScale(), false);
         captureLiveFrameToFbo(fboSegId, SEG_W, SEG_H, liveMatrix);
 
         eglCore.makeDummyCurrent();
@@ -1015,7 +1021,7 @@ public class GlVideoEngine {
 
         // Shared 2-Pass Separable Smooth Blur (zero ghosting!) for BOTH Cinematic Bokeh & Liquid Glass UI!
         if (bokehVisibleNow || (doPreview && needGlass)) {
-            buildSingleMatrix(liveMatrix, previewW, previewH, frontMirrored, computeLiveMicroZoomScale(), false);
+            buildSingleMatrix(liveMatrix, previewW, previewH, frontMirrored && frontPreviewMirror, computeLiveMicroZoomScale(), false);
             captureLiveFrameToFbo(fboSharpId, BLUR_W, BLUR_H, liveMatrix);
 
             float stepScale;
@@ -1038,7 +1044,7 @@ public class GlVideoEngine {
             lastPreviewRenderNs = nowNs;
             eglCore.makeCurrent(previewEglSurface);
             GLES20.glViewport(0, 0, previewW, previewH);
-            buildMatrices(previewW, previewH, frontMirrored, false);
+            buildMatrices(previewW, previewH, frontMirrored && frontPreviewMirror, false);
             drawMainPass(frozenMix, focusPeakingActive, previewW, previewH, true, false);
 
             if (needGlass) {

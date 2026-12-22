@@ -370,6 +370,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         cameraController.start();
 
         glEngine = new GlVideoEngine(gyroStabilizer);
+        glEngine.setFrontPreviewMirror(settings.isMirrorFrontPhotoEnabled());
         glEngine.setFallbackFaceListener((hasFace, normX, normY, normW, normH) -> {
             if (!isCinematicMode && !isPortraitMode) return;
             if (!cinematicManualSubject) {
@@ -2568,6 +2569,11 @@ public class MainActivity extends Activity implements CameraController.Callback,
                     }
 
                     @Override
+                    public void onMirrorFrontToggled(boolean enabled) {
+                        if (glEngine != null) glEngine.setFrontPreviewMirror(enabled);
+                    }
+
+                    @Override
                     public void onWatermarkToggled(boolean enabled) {
                         updateTopBarLabels();
                         updateControlsPopoverState();
@@ -2640,7 +2646,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception e) {
-            return "0.8.7";
+            return "0.8.8";
         }
     }
 

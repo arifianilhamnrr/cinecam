@@ -39,6 +39,7 @@ public class SettingsGlassSheet extends FrameLayout {
         void onGridToggled(boolean enabled);
         void onLevelerToggled(boolean enabled);
         void onWatermarkToggled(boolean enabled);
+        void onMirrorFrontToggled(boolean enabled);
         void onRawPhotoToggled(boolean enabled);
         void onHighRes48Toggled(boolean enabled);
         void onCrashLogRequested();
@@ -262,7 +263,10 @@ public class SettingsGlassSheet extends FrameLayout {
         addSwitchRow(capGroup, "Mirror Foto Kamera Depan",
                 "Hasil selfie dibalik seperti pratinjau (cermin)",
                 settings.isMirrorFrontPhotoEnabled(),
-                checked -> settings.setMirrorFrontPhotoEnabled(checked), true);
+                checked -> {
+                    settings.setMirrorFrontPhotoEnabled(checked);
+                    callbacks.onMirrorFrontToggled(checked);
+                }, true);
 
         addSwitchRow(capGroup, "Ingat Mode Terakhir",
                 "Buka aplikasi langsung di mode kamera sebelum ditutup",
