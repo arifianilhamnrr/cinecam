@@ -2463,7 +2463,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception e) {
-            return "0.5.1";
+            return "0.6.0";
         }
     }
 

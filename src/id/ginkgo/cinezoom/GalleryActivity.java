@@ -1,20 +1,33 @@
 package id.ginkgo.cinezoom;
 
 import android.app.Activity;
-import android.app.AlertDialog;
+import android.app.PendingIntent;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Matrix;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.media.ExifInterface;
 import android.media.MediaMetadataRetriever;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.provider.MediaStore;
+import android.text.TextUtils;
+import android.util.LruCache;
+import android.util.Size;
 import android.view.GestureDetector;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.animation.DecelerateInterpolator;
+import android.widget.BaseAdapter;
 import android.widget.FrameLayout;
+import android.widget.GridView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.MediaController;
@@ -26,38 +39,153 @@ import java.io.InputStream;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import id.ginkgo.cinezoom.media.MediaStoreHelper;
+import id.ginkgo.cinezoom.model.AppSettings;
 import id.ginkgo.cinezoom.model.MediaItem;
 import id.ginkgo.cinezoom.ui.LiquidGlassDrawable;
 
 /**
- * iOS 27 Liquid Glass Mini-Gallery for DCIM/CineZoom:
- * Swipe left/right across photos & videos, built-in video playback, Share, Delete, and EXIF/FPS Info.
+ * iOS 27 Liquid Glass Gallery & Media Viewer for DCIM/CineZoom:
+ * 1. Full-screen Viewer with swipe navigation, video playback, Liquid Glass Info Sheet,
+ *    and detached iOS-style Liquid Glass Delete Confirmation Sheet.
+ * 2. Tap the top "1 / 57 · VIDEO ▾" pill to switch seamlessly into an iPhone Photos-style
+ *    3-column edge-to-edge Grid Gallery with floating Liquid Glass filter pills
+ *    (Semua · Foto · Video), video duration badges, and multi-select batch Share/Delete.
  */
 public class GalleryActivity extends Activity {
-    private List<MediaItem> items = new ArrayList<>();
-    private int currentIndex = 0;
+    private static final int REQ_MEDIA_DELETE = 301;
 
+    private static final int FILTER_ALL = 0;
+    private static final int FILTER_PHOTOS = 1;
+    private static final int FILTER_VIDEOS = 2;
+
+    private AppSettings settings;
+    private float glassTint = 0.50f;
+
+    private List<MediaItem> allItems = new ArrayList<>();
+    private List<MediaItem> filteredItems = new ArrayList<>();
+    private int currentIndex = 0; // index inside allItems
+    private int activeFilter = FILTER_ALL;
+    private boolean gridOpen = false;
+    private boolean selectionMode = false;
+    private final Set<Long> selectedIds = new HashSet<>();
+
+    private final ExecutorService thumbExecutor = Executors.newFixedThreadPool(3);
+    private LruCache<Long, Bitmap> thumbCache;
+
+    private FrameLayout rootLayout;
+
+    // Layer 1: Full-Screen Media Viewer
+    private FrameLayout viewerLayer;
     private ImageView imageView;
     private VideoView videoView;
     private TextView emptyView;
     private TextView titleView;
+    private LinearLayout botPill;
     private GestureDetector swipeDetector;
+
+    // Layer 2: iPhone Photos-Style 3-Column Grid Gallery
+    private FrameLayout gridLayer;
+    private GridView gridView;
+    private GalleryGridAdapter gridAdapter;
+    private TextView gridEmptyView;
+    private TextView gridHeaderTitle;
+    private TextView gridHeaderSubtitle;
+    private TextView gridSelectBtn;
+    private LinearLayout gridFilterPill;
+    private TextView filterAllBtn, filterPhotoBtn, filterVideoBtn;
+    private LinearLayout gridSelectActionPill;
+    private TextView gridBatchShareBtn, gridBatchDeleteBtn;
+
+    // Layer 3: Active Liquid Glass Modal Overlay (Info Sheet or Delete Sheet)
+    private FrameLayout activeGlassModal;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        settings = new AppSettings(this);
+        glassTint = settings.getLiquidGlassTint();
+
+        int maxKb = (int) (Runtime.getRuntime().maxMemory() / 1024L);
+        int cacheKb = Math.min(20 * 1024, Math.max(6 * 1024, maxKb / 8));
+        thumbCache = new LruCache<Long, Bitmap>(cacheKb) {
+            @Override
+            protected int sizeOf(Long key, Bitmap value) {
+                return Math.max(1, value.getByteCount() / 1024);
+            }
+        };
+
         buildUi();
         loadMediaList();
     }
 
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        thumbExecutor.shutdownNow();
+        if (thumbCache != null) thumbCache.evictAll();
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        if (activeGlassModal != null) {
+            dismissGlassModal();
+            return;
+        }
+        if (gridOpen && selectionMode) {
+            exitSelectionMode();
+            return;
+        }
+        if (gridOpen && !allItems.isEmpty()) {
+            closeGridView();
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_MEDIA_DELETE) {
+            if (resultCode == RESULT_OK) {
+                Toast.makeText(this, "Media terhapus", Toast.LENGTH_SHORT).show();
+                exitSelectionMode();
+                loadMediaList();
+            }
+        }
+    }
+
+    // ==================== UI Construction ====================
+
     private void buildUi() {
         float d = getResources().getDisplayMetrics().density;
-        FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(Color.BLACK);
+        rootLayout = new FrameLayout(this);
+        rootLayout.setBackgroundColor(Color.BLACK);
+
+        buildViewerLayer(d);
+        buildGridLayer(d);
+
+        rootLayout.addView(viewerLayer, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        rootLayout.addView(gridLayer, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        gridLayer.setVisibility(View.GONE);
+
+        setContentView(rootLayout);
+    }
+
+    private void buildViewerLayer(float d) {
+        viewerLayer = new FrameLayout(this);
+        viewerLayer.setBackgroundColor(Color.BLACK);
 
         // Edge-to-edge Media Stage
         FrameLayout stage = new FrameLayout(this);
@@ -85,9 +213,9 @@ public class GalleryActivity extends Activity {
         swipeDetector = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
             @Override
             public boolean onFling(MotionEvent e1, MotionEvent e2, float vx, float vy) {
-                if (items.size() <= 1) return false;
+                if (allItems.size() <= 1) return false;
                 if (Math.abs(vx) > Math.abs(vy) && Math.abs(vx) > 250f) {
-                    if (vx < 0 && currentIndex < items.size() - 1) {
+                    if (vx < 0 && currentIndex < allItems.size() - 1) {
                         currentIndex++;
                         showCurrentItem();
                         return true;
@@ -105,7 +233,7 @@ public class GalleryActivity extends Activity {
             return true;
         });
 
-        root.addView(stage, new FrameLayout.LayoutParams(
+        viewerLayer.addView(stage, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         // Floating Liquid Glass Top Bar
@@ -116,29 +244,39 @@ public class GalleryActivity extends Activity {
         backBtn.setOnClickListener(v -> finish());
         topBar.addView(backBtn, new FrameLayout.LayoutParams(dp(40), dp(40), Gravity.START | Gravity.CENTER_VERTICAL));
 
+        // Tappable Counter Pill ("1 / 57 · VIDEO ▾") -> Opens iPhone-style Grid Gallery!
         titleView = new TextView(this);
         titleView.setTextColor(Color.WHITE);
-        titleView.setTextSize(13f);
-        titleView.setTypeface(null, android.graphics.Typeface.BOLD);
+        titleView.setTextSize(12.5f);
+        titleView.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
         titleView.setGravity(Gravity.CENTER);
-        titleView.setPadding(dp(14), dp(7), dp(14), dp(7));
-        titleView.setBackground(LiquidGlassDrawable.pill(d, false, false));
+        titleView.setSingleLine(true);
+        titleView.setPadding(dp(15), dp(8), dp(15), dp(8));
+        titleView.setBackground(LiquidGlassDrawable.pill(d, false, false, glassTint));
+        titleView.setElevation(dp(4));
+        titleView.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            openGridView();
+        });
         topBar.addView(titleView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
 
         ImageView infoBtn = makeCircleIconBtn(R.drawable.ic_info, d);
-        infoBtn.setOnClickListener(v -> showInfoDialog());
+        infoBtn.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            showInfoGlassSheet();
+        });
         topBar.addView(infoBtn, new FrameLayout.LayoutParams(dp(40), dp(40), Gravity.END | Gravity.CENTER_VERTICAL));
 
-        root.addView(topBar, new FrameLayout.LayoutParams(
+        viewerLayer.addView(topBar, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP));
 
         // Floating Liquid Glass Bottom Action Pill
-        LinearLayout botPill = new LinearLayout(this);
+        botPill = new LinearLayout(this);
         botPill.setOrientation(LinearLayout.HORIZONTAL);
         botPill.setGravity(Gravity.CENTER);
         botPill.setPadding(dp(10), dp(6), dp(10), dp(6));
-        botPill.setBackground(LiquidGlassDrawable.pill(d, false, false));
+        botPill.setBackground(LiquidGlassDrawable.pill(d, false, false, glassTint));
         botPill.setElevation(dp(6));
 
         ImageView prevBtn = makePillIconBtn(R.drawable.ic_back);
@@ -153,11 +291,14 @@ public class GalleryActivity extends Activity {
         shareBtn.setOnClickListener(v -> shareCurrent());
 
         ImageView delBtn = makePillIconBtn(R.drawable.ic_delete);
-        delBtn.setOnClickListener(v -> confirmDeleteCurrent());
+        delBtn.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            confirmDeleteCurrentGlass();
+        });
 
         ImageView nextBtn = makePillIconBtn(R.drawable.ic_chevron_right);
         nextBtn.setOnClickListener(v -> {
-            if (currentIndex < items.size() - 1) {
+            if (currentIndex < allItems.size() - 1) {
                 currentIndex++;
                 showCurrentItem();
             }
@@ -171,17 +312,366 @@ public class GalleryActivity extends Activity {
         FrameLayout.LayoutParams bpLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, dp(48), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
         bpLp.bottomMargin = dp(28);
-        root.addView(botPill, bpLp);
-
-        setContentView(root);
+        viewerLayer.addView(botPill, bpLp);
     }
+
+    /**
+     * Built-in iPhone Photos (iOS 26/27) Style Edge-to-Edge 3-Column Grid Gallery
+     * with floating Liquid Glass header, segmented filter pill (Semua · Foto · Video),
+     * and multi-select batch actions.
+     */
+    private void buildGridLayer(float d) {
+        gridLayer = new FrameLayout(this);
+        gridLayer.setBackgroundColor(0xFF000000);
+
+        gridView = new GridView(this);
+        gridView.setNumColumns(3);
+        int gap = dp(2);
+        gridView.setHorizontalSpacing(gap);
+        gridView.setVerticalSpacing(gap);
+        gridView.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
+        gridView.setClipToPadding(false);
+        gridView.setPadding(0, dp(104), 0, dp(100));
+        gridView.setVerticalScrollBarEnabled(false);
+        gridAdapter = new GalleryGridAdapter();
+        gridView.setAdapter(gridAdapter);
+
+        gridView.setOnItemClickListener((parent, view, position, id) -> {
+            if (position < 0 || position >= filteredItems.size()) return;
+            MediaItem clicked = filteredItems.get(position);
+            if (selectionMode) {
+                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                if (selectedIds.contains(clicked.id)) {
+                    selectedIds.remove(clicked.id);
+                } else {
+                    selectedIds.add(clicked.id);
+                }
+                updateSelectionUi();
+                gridAdapter.notifyDataSetChanged();
+            } else {
+                int idxInAll = findIndexInAll(clicked.id);
+                if (idxInAll >= 0) currentIndex = idxInAll;
+                closeGridView();
+                showCurrentItem();
+            }
+        });
+
+        gridView.setOnItemLongClickListener((parent, view, position, id) -> {
+            if (position < 0 || position >= filteredItems.size()) return false;
+            MediaItem clicked = filteredItems.get(position);
+            view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+            if (!selectionMode) {
+                selectionMode = true;
+                selectedIds.clear();
+            }
+            selectedIds.add(clicked.id);
+            updateSelectionUi();
+            gridAdapter.notifyDataSetChanged();
+            return true;
+        });
+
+        gridLayer.addView(gridView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        gridEmptyView = new TextView(this);
+        gridEmptyView.setText("Belum ada media untuk filter ini");
+        gridEmptyView.setTextColor(0x99FFFFFF);
+        gridEmptyView.setTextSize(14f);
+        gridEmptyView.setGravity(Gravity.CENTER);
+        gridEmptyView.setVisibility(View.GONE);
+        gridLayer.addView(gridEmptyView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        // Top subtle fade scrim so floating Liquid Glass header stays razor-legible over bright photos
+        View topFade = new View(this);
+        GradientDrawable tf = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xC8000000, 0x00000000});
+        topFade.setBackground(tf);
+        gridLayer.addView(topFade, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, dp(112), Gravity.TOP));
+
+        // Bottom subtle fade scrim under floating iOS 27 filter pill
+        View botFade = new View(this);
+        GradientDrawable bf = new GradientDrawable(
+                GradientDrawable.Orientation.BOTTOM_TOP,
+                new int[]{0xC8000000, 0x00000000});
+        botFade.setBackground(bf);
+        gridLayer.addView(botFade, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, dp(104), Gravity.BOTTOM));
+
+        // Floating Liquid Glass Top Header Bar over Grid
+        FrameLayout gridTopBar = new FrameLayout(this);
+        gridTopBar.setPadding(dp(14), dp(38), dp(14), dp(10));
+
+        ImageView gridBackBtn = makeCircleIconBtn(R.drawable.ic_back, d);
+        gridBackBtn.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            if (selectionMode) {
+                exitSelectionMode();
+            } else if (!allItems.isEmpty()) {
+                closeGridView();
+            } else {
+                finish();
+            }
+        });
+        gridTopBar.addView(gridBackBtn, new FrameLayout.LayoutParams(dp(40), dp(40), Gravity.START | Gravity.CENTER_VERTICAL));
+
+        // Center iPhone-style Title + Count Pill
+        LinearLayout titlePill = new LinearLayout(this);
+        titlePill.setOrientation(LinearLayout.VERTICAL);
+        titlePill.setGravity(Gravity.CENTER);
+        titlePill.setPadding(dp(18), dp(6), dp(18), dp(6));
+        titlePill.setBackground(LiquidGlassDrawable.pill(d, false, false, glassTint));
+        titlePill.setElevation(dp(4));
+
+        gridHeaderTitle = new TextView(this);
+        gridHeaderTitle.setText("Galeri CineZoom");
+        gridHeaderTitle.setTextColor(Color.WHITE);
+        gridHeaderTitle.setTextSize(13f);
+        gridHeaderTitle.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        gridHeaderTitle.setGravity(Gravity.CENTER);
+        titlePill.addView(gridHeaderTitle);
+
+        gridHeaderSubtitle = new TextView(this);
+        gridHeaderSubtitle.setText("0 item");
+        gridHeaderSubtitle.setTextColor(0xB8FFFFFF);
+        gridHeaderSubtitle.setTextSize(10.5f);
+        gridHeaderSubtitle.setGravity(Gravity.CENTER);
+        titlePill.addView(gridHeaderSubtitle);
+
+        gridTopBar.addView(titlePill, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+
+        // Right: "Pilih" / "Selesai" Liquid Glass Pill
+        gridSelectBtn = new TextView(this);
+        gridSelectBtn.setText("Pilih");
+        gridSelectBtn.setTextColor(Color.WHITE);
+        gridSelectBtn.setTextSize(12f);
+        gridSelectBtn.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        gridSelectBtn.setGravity(Gravity.CENTER);
+        gridSelectBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
+        gridSelectBtn.setBackground(LiquidGlassDrawable.pill(d, false, false, glassTint));
+        gridSelectBtn.setElevation(dp(4));
+        gridSelectBtn.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            if (selectionMode) {
+                exitSelectionMode();
+            } else {
+                selectionMode = true;
+                selectedIds.clear();
+                updateSelectionUi();
+                gridAdapter.notifyDataSetChanged();
+            }
+        });
+        gridTopBar.addView(gridSelectBtn, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, dp(38), Gravity.END | Gravity.CENTER_VERTICAL));
+
+        gridLayer.addView(gridTopBar, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP));
+
+        // Bottom Floating Liquid Glass Segmented Filter Pill ("Semua" | "Foto" | "Video") — iconic iOS 26/27 Photos bar!
+        gridFilterPill = new LinearLayout(this);
+        gridFilterPill.setOrientation(LinearLayout.HORIZONTAL);
+        gridFilterPill.setGravity(Gravity.CENTER);
+        gridFilterPill.setPadding(dp(5), dp(5), dp(5), dp(5));
+        gridFilterPill.setBackground(LiquidGlassDrawable.pill(d, false, false, glassTint));
+        gridFilterPill.setElevation(dp(6));
+
+        filterAllBtn = makeFilterTab("Semua", FILTER_ALL);
+        filterPhotoBtn = makeFilterTab("Foto", FILTER_PHOTOS);
+        filterVideoBtn = makeFilterTab("Video", FILTER_VIDEOS);
+        gridFilterPill.addView(filterAllBtn);
+        gridFilterPill.addView(filterPhotoBtn);
+        gridFilterPill.addView(filterVideoBtn);
+
+        FrameLayout.LayoutParams fpLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, dp(46), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        fpLp.bottomMargin = dp(28);
+        gridLayer.addView(gridFilterPill, fpLp);
+
+        // Bottom Floating Liquid Glass Multi-Select Action Pill ("Bagikan" | "Hapus")
+        gridSelectActionPill = new LinearLayout(this);
+        gridSelectActionPill.setOrientation(LinearLayout.HORIZONTAL);
+        gridSelectActionPill.setGravity(Gravity.CENTER);
+        gridSelectActionPill.setPadding(dp(8), dp(6), dp(8), dp(6));
+        gridSelectActionPill.setBackground(LiquidGlassDrawable.pill(d, false, false, glassTint));
+        gridSelectActionPill.setElevation(dp(6));
+        gridSelectActionPill.setVisibility(View.GONE);
+
+        gridBatchShareBtn = new TextView(this);
+        gridBatchShareBtn.setText("Bagikan");
+        gridBatchShareBtn.setTextColor(Color.WHITE);
+        gridBatchShareBtn.setTextSize(12.5f);
+        gridBatchShareBtn.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        gridBatchShareBtn.setGravity(Gravity.CENTER);
+        gridBatchShareBtn.setPadding(dp(18), dp(8), dp(18), dp(8));
+        gridBatchShareBtn.setOnClickListener(v -> shareSelectedBatch());
+        gridSelectActionPill.addView(gridBatchShareBtn);
+
+        View sep = new View(this);
+        sep.setBackgroundColor(0x38FFFFFF);
+        gridSelectActionPill.addView(sep, new LinearLayout.LayoutParams(dp(1), dp(22)));
+
+        gridBatchDeleteBtn = new TextView(this);
+        gridBatchDeleteBtn.setText("Hapus");
+        gridBatchDeleteBtn.setTextColor(0xFFFF453A);
+        gridBatchDeleteBtn.setTextSize(12.5f);
+        gridBatchDeleteBtn.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        gridBatchDeleteBtn.setGravity(Gravity.CENTER);
+        gridBatchDeleteBtn.setPadding(dp(18), dp(8), dp(18), dp(8));
+        gridBatchDeleteBtn.setOnClickListener(v -> confirmDeleteSelectedGlass());
+        gridSelectActionPill.addView(gridBatchDeleteBtn);
+
+        FrameLayout.LayoutParams spLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, dp(48), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        spLp.bottomMargin = dp(28);
+        gridLayer.addView(gridSelectActionPill, spLp);
+
+        updateFilterPillHighlights();
+    }
+
+    private TextView makeFilterTab(String label, int filterType) {
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextSize(12.5f);
+        tv.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        tv.setGravity(Gravity.CENTER);
+        tv.setPadding(dp(18), dp(7), dp(18), dp(7));
+        tv.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            activeFilter = filterType;
+            rebuildFilteredList();
+            updateFilterPillHighlights();
+        });
+        return tv;
+    }
+
+    private void updateFilterPillHighlights() {
+        float d = getResources().getDisplayMetrics().density;
+        styleFilterTab(filterAllBtn, activeFilter == FILTER_ALL, d);
+        styleFilterTab(filterPhotoBtn, activeFilter == FILTER_PHOTOS, d);
+        styleFilterTab(filterVideoBtn, activeFilter == FILTER_VIDEOS, d);
+    }
+
+    private void styleFilterTab(TextView tv, boolean active, float d) {
+        if (tv == null) return;
+        tv.setTextColor(active ? 0xFFFFD60A : 0xCCFFFFFF);
+        if (active) {
+            tv.setBackground(LiquidGlassDrawable.pill(d, true, true, glassTint));
+        } else {
+            tv.setBackground(null);
+        }
+    }
+
+    private void openGridView() {
+        if (gridOpen) return;
+        gridOpen = true;
+        videoView.pause();
+        rebuildFilteredList();
+        updateGridHeaderCounts();
+        updateSelectionUi();
+
+        gridLayer.setAlpha(0f);
+        gridLayer.setScaleX(0.96f);
+        gridLayer.setScaleY(0.96f);
+        gridLayer.setVisibility(View.VISIBLE);
+        gridLayer.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(220)
+                .setInterpolator(new DecelerateInterpolator(2f))
+                .start();
+    }
+
+    private void closeGridView() {
+        if (!gridOpen) return;
+        gridOpen = false;
+        exitSelectionMode();
+        gridLayer.animate()
+                .alpha(0f)
+                .scaleX(0.96f)
+                .scaleY(0.96f)
+                .setDuration(180)
+                .withEndAction(() -> gridLayer.setVisibility(View.GONE))
+                .start();
+    }
+
+    private void exitSelectionMode() {
+        selectionMode = false;
+        selectedIds.clear();
+        updateSelectionUi();
+        if (gridAdapter != null) gridAdapter.notifyDataSetChanged();
+    }
+
+    private void updateSelectionUi() {
+        float d = getResources().getDisplayMetrics().density;
+        if (selectionMode) {
+            gridSelectBtn.setText("Selesai");
+            gridSelectBtn.setTextColor(0xFFFFD60A);
+            gridSelectBtn.setBackground(LiquidGlassDrawable.pill(d, true, true, glassTint));
+            gridFilterPill.setVisibility(View.GONE);
+            gridSelectActionPill.setVisibility(View.VISIBLE);
+            int n = selectedIds.size();
+            gridHeaderTitle.setText(n == 0 ? "Pilih Media" : (n + " Dipilih"));
+            gridBatchShareBtn.setText(n > 0 ? ("Bagikan (" + n + ")") : "Bagikan");
+            gridBatchDeleteBtn.setText(n > 0 ? ("Hapus (" + n + ")") : "Hapus");
+            gridBatchShareBtn.setAlpha(n > 0 ? 1f : 0.4f);
+            gridBatchDeleteBtn.setAlpha(n > 0 ? 1f : 0.4f);
+        } else {
+            gridSelectBtn.setText("Pilih");
+            gridSelectBtn.setTextColor(Color.WHITE);
+            gridSelectBtn.setBackground(LiquidGlassDrawable.pill(d, false, false, glassTint));
+            gridFilterPill.setVisibility(View.VISIBLE);
+            gridSelectActionPill.setVisibility(View.GONE);
+            gridHeaderTitle.setText("Galeri CineZoom");
+            updateGridHeaderCounts();
+        }
+    }
+
+    private void updateGridHeaderCounts() {
+        int photos = 0;
+        int videos = 0;
+        for (MediaItem m : allItems) {
+            if (m.isVideo) videos++;
+            else photos++;
+        }
+        gridHeaderSubtitle.setText(allItems.size() + " item · " + photos + " Foto, " + videos + " Video");
+    }
+
+    private void rebuildFilteredList() {
+        filteredItems.clear();
+        for (MediaItem m : allItems) {
+            if (activeFilter == FILTER_ALL
+                    || (activeFilter == FILTER_PHOTOS && !m.isVideo)
+                    || (activeFilter == FILTER_VIDEOS && m.isVideo)) {
+                filteredItems.add(m);
+            }
+        }
+        if (gridAdapter != null) gridAdapter.notifyDataSetChanged();
+        if (gridEmptyView != null) {
+            gridEmptyView.setVisibility(filteredItems.isEmpty() ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    private int findIndexInAll(long id) {
+        for (int i = 0; i < allItems.size(); i++) {
+            if (allItems.get(i).id == id) return i;
+        }
+        return -1;
+    }
+
+    // ==================== Media Loading & Viewer ====================
 
     private void loadMediaList() {
         new Thread(() -> {
             List<MediaItem> found = MediaStoreHelper.queryCineZoomMedia(this);
             runOnUiThread(() -> {
-                items = found;
-                if (currentIndex >= items.size()) currentIndex = Math.max(0, items.size() - 1);
+                allItems = found;
+                if (currentIndex >= allItems.size()) currentIndex = Math.max(0, allItems.size() - 1);
+                rebuildFilteredList();
+                updateGridHeaderCounts();
                 showCurrentItem();
             });
         }).start();
@@ -189,16 +679,18 @@ public class GalleryActivity extends Activity {
 
     private void showCurrentItem() {
         videoView.stopPlayback();
-        if (items.isEmpty()) {
-            titleView.setText("Gallery · v" + getAppVersionName());
+        if (allItems.isEmpty()) {
+            titleView.setText("Galeri · Kosong");
             emptyView.setVisibility(View.VISIBLE);
             imageView.setVisibility(View.GONE);
             videoView.setVisibility(View.GONE);
+            botPill.setVisibility(View.GONE);
             return;
         }
+        botPill.setVisibility(View.VISIBLE);
         emptyView.setVisibility(View.GONE);
-        MediaItem item = items.get(currentIndex);
-        titleView.setText((currentIndex + 1) + " / " + items.size() + " · " + (item.isVideo ? "VIDEO" : "PHOTO"));
+        MediaItem item = allItems.get(currentIndex);
+        titleView.setText((currentIndex + 1) + " / " + allItems.size() + " · " + (item.isVideo ? "VIDEO" : "FOTO") + " ▾");
 
         if (item.isVideo) {
             imageView.setVisibility(View.GONE);
@@ -206,7 +698,7 @@ public class GalleryActivity extends Activity {
             videoView.setVideoURI(item.uri);
             videoView.setOnPreparedListener(mp -> {
                 mp.setLooping(true);
-                videoView.start();
+                if (!gridOpen) videoView.start();
             });
         } else {
             videoView.setVisibility(View.GONE);
@@ -216,6 +708,7 @@ public class GalleryActivity extends Activity {
     }
 
     private void loadPhotoAsync(MediaItem item) {
+        final long targetId = item.id;
         new Thread(() -> {
             Bitmap bmp = null;
             try {
@@ -245,6 +738,9 @@ public class GalleryActivity extends Activity {
             }
             final Bitmap finalBmp = bmp;
             runOnUiThread(() -> {
+                if (allItems.isEmpty() || currentIndex >= allItems.size() || allItems.get(currentIndex).id != targetId) {
+                    return;
+                }
                 if (finalBmp != null) {
                     imageView.setImageBitmap(finalBmp);
                 } else {
@@ -267,33 +763,270 @@ public class GalleryActivity extends Activity {
         return 0;
     }
 
-    private void showInfoDialog() {
-        if (items.isEmpty()) return;
-        MediaItem item = items.get(currentIndex);
-        StringBuilder sb = new StringBuilder();
-        sb.append("Nama: ").append(item.displayName).append("\n");
-        sb.append("Ukuran: ").append(String.format(Locale.US, "%.2f MB", item.sizeBytes / (1024f * 1024f))).append("\n");
-        sb.append("Resolusi: ").append(item.width).append(" × ").append(item.height).append("\n");
-        sb.append("Tanggal: ").append(new SimpleDateFormat("dd MMM yyyy HH:mm:ss", Locale.US)
-                .format(new Date(item.dateAddedSec * 1000L))).append("\n");
+    // ==================== iOS 27 Liquid Glass Info Sheet ====================
+
+    private static class MediaDetailSpec {
+        String cameraTitle;
+        String[] chipLabels = new String[4];
+        String[] chipValues = new String[4];
+        String resolutionStr;
+        String sizeStr;
+        String formatStr;
+        String dateStr;
+    }
+
+    private void showInfoGlassSheet() {
+        if (allItems.isEmpty()) return;
+        dismissGlassModalImmediate();
+
+        final MediaItem item = allItems.get(currentIndex);
+        final float d = getResources().getDisplayMetrics().density;
+
+        FrameLayout backdrop = new FrameLayout(this);
+        backdrop.setBackgroundColor(0x88000000);
+        backdrop.setOnClickListener(v -> dismissGlassModal());
+
+        LinearLayout sheet = new LinearLayout(this);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setPadding(dp(18), dp(10), dp(18), dp(18));
+        sheet.setBackground(LiquidGlassDrawable.card(d, 28f, Math.max(0.55f, glassTint)));
+        sheet.setElevation(dp(14));
+        sheet.setClickable(true);
+
+        // Grabber Pill
+        View grabber = new View(this);
+        GradientDrawable gb = new GradientDrawable();
+        gb.setColor(0x66FFFFFF);
+        gb.setCornerRadius(dp(2));
+        grabber.setBackground(gb);
+        LinearLayout.LayoutParams gLp = new LinearLayout.LayoutParams(dp(38), dp(4));
+        gLp.gravity = Gravity.CENTER_HORIZONTAL;
+        gLp.bottomMargin = dp(12);
+        sheet.addView(grabber, gLp);
+
+        // Header Row: Date/Title + Close Glass Circle
+        LinearLayout headerRow = new LinearLayout(this);
+        headerRow.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        TextView tvTitle = new TextView(this);
+        tvTitle.setText(new SimpleDateFormat("dd MMM yyyy · HH:mm", Locale.US)
+                .format(new Date(item.dateAddedSec * 1000L)));
+        tvTitle.setTextColor(Color.WHITE);
+        tvTitle.setTextSize(16.5f);
+        tvTitle.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        titleCol.addView(tvTitle);
+
+        TextView tvFile = new TextView(this);
+        tvFile.setText(item.displayName);
+        tvFile.setTextColor(0xA8FFFFFF);
+        tvFile.setTextSize(11.5f);
+        tvFile.setSingleLine(true);
+        tvFile.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        titleCol.addView(tvFile);
+
+        headerRow.addView(titleCol, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView closeX = new TextView(this);
+        closeX.setText("✕");
+        closeX.setTextColor(Color.WHITE);
+        closeX.setTextSize(14f);
+        closeX.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        closeX.setGravity(Gravity.CENTER);
+        closeX.setBackground(LiquidGlassDrawable.pill(d, false, false, glassTint));
+        closeX.setOnClickListener(v -> dismissGlassModal());
+        headerRow.addView(closeX, new LinearLayout.LayoutParams(dp(34), dp(34)));
+        sheet.addView(headerRow);
+
+        // Card 1: iPhone Photos-style Camera / Video Telemetry Card
+        LinearLayout techCard = new LinearLayout(this);
+        techCard.setOrientation(LinearLayout.VERTICAL);
+        techCard.setPadding(dp(14), dp(12), dp(14), dp(12));
+        techCard.setBackground(LiquidGlassDrawable.sheetGroup(d, 18f, glassTint));
+        LinearLayout.LayoutParams tcLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        tcLp.topMargin = dp(14);
+        sheet.addView(techCard, tcLp);
+
+        TextView tvCamHeader = new TextView(this);
+        tvCamHeader.setText(item.isVideo ? "CineZoom Video · MP4" : "Redmi Note 8 (ginkgo)");
+        tvCamHeader.setTextColor(0xFFFFD60A);
+        tvCamHeader.setTextSize(12.5f);
+        tvCamHeader.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        techCard.addView(tvCamHeader);
+
+        // 4 Telemetry Tiles Row
+        LinearLayout metricsRow = new LinearLayout(this);
+        metricsRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams mrLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        mrLp.topMargin = dp(10);
+        techCard.addView(metricsRow, mrLp);
+
+        final TextView[] valViews = new TextView[4];
+        final TextView[] lblViews = new TextView[4];
+        String[] initLabels = item.isVideo
+                ? new String[]{"RESOLUSI", "FPS", "DURASI", "BITRATE"}
+                : new String[]{"ISO", "SHUTTER", "APERTURE", "FOCAL"};
+
+        for (int i = 0; i < 4; i++) {
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            col.setGravity(Gravity.CENTER);
+            col.setPadding(dp(4), dp(6), dp(4), dp(6));
+            col.setBackground(LiquidGlassDrawable.card(d, 12f, Math.min(1f, glassTint * 0.45f)));
+
+            TextView valTv = new TextView(this);
+            valTv.setText("…");
+            valTv.setTextColor(Color.WHITE);
+            valTv.setTextSize(12.5f);
+            valTv.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+            valTv.setGravity(Gravity.CENTER);
+            valTv.setSingleLine(true);
+            col.addView(valTv);
+
+            TextView lblTv = new TextView(this);
+            lblTv.setText(initLabels[i]);
+            lblTv.setTextColor(0x8EFFFFFF);
+            lblTv.setTextSize(9f);
+            lblTv.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+            lblTv.setGravity(Gravity.CENTER);
+            lblTv.setSingleLine(true);
+            LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            llp.topMargin = dp(2);
+            col.addView(lblTv, llp);
+
+            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) cLp.leftMargin = dp(6);
+            metricsRow.addView(col, cLp);
+            valViews[i] = valTv;
+            lblViews[i] = lblTv;
+        }
+
+        // Card 2: File Details List (Resolusi, Ukuran, Format, Lokasi)
+        LinearLayout fileCard = new LinearLayout(this);
+        fileCard.setOrientation(LinearLayout.VERTICAL);
+        fileCard.setPadding(dp(14), dp(10), dp(14), dp(10));
+        fileCard.setBackground(LiquidGlassDrawable.sheetGroup(d, 18f, glassTint));
+        LinearLayout.LayoutParams fcLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        fcLp.topMargin = dp(10);
+        sheet.addView(fileCard, fcLp);
+
+        TextView resVal = addInfoKeyValueRow(fileCard, "Dimensi",
+                (item.width > 0 && item.height > 0) ? (item.width + " × " + item.height + " px") : "Memuat...", true);
+        addInfoKeyValueRow(fileCard, "Ukuran File",
+                String.format(Locale.US, "%.2f MB", item.sizeBytes / (1024f * 1024f)), true);
+        addInfoKeyValueRow(fileCard, "Format",
+                item.mimeType != null ? item.mimeType.toUpperCase(Locale.US) : (item.isVideo ? "VIDEO/MP4" : "IMAGE/JPEG"), true);
+        addInfoKeyValueRow(fileCard, "Folder", "DCIM/CineZoom", false);
+
+        // Bottom Selesai Pill
+        TextView doneBtn = new TextView(this);
+        doneBtn.setText("Selesai");
+        doneBtn.setTextColor(0xFFFFD60A);
+        doneBtn.setTextSize(14f);
+        doneBtn.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        doneBtn.setGravity(Gravity.CENTER);
+        doneBtn.setPadding(0, dp(12), 0, dp(12));
+        doneBtn.setBackground(LiquidGlassDrawable.pill(d, false, true, glassTint));
+        doneBtn.setOnClickListener(v -> dismissGlassModal());
+        LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        dLp.topMargin = dp(14);
+        sheet.addView(doneBtn, dLp);
+
+        FrameLayout.LayoutParams sLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+        sLp.leftMargin = dp(12);
+        sLp.rightMargin = dp(12);
+        sLp.bottomMargin = dp(20);
+        backdrop.addView(sheet, sLp);
+
+        presentGlassModal(backdrop, sheet);
+
+        // Extract EXIF / Video metadata asynchronously so sheet animates smoothly at 60fps
+        new Thread(() -> {
+            MediaDetailSpec spec = extractMediaDetailSpec(item);
+            runOnUiThread(() -> {
+                if (activeGlassModal != backdrop) return;
+                if (spec.cameraTitle != null) tvCamHeader.setText(spec.cameraTitle);
+                if (spec.resolutionStr != null) resVal.setText(spec.resolutionStr);
+                for (int i = 0; i < 4; i++) {
+                    if (spec.chipLabels[i] != null) lblViews[i].setText(spec.chipLabels[i]);
+                    valViews[i].setText(spec.chipValues[i] != null ? spec.chipValues[i] : "—");
+                }
+            });
+        }).start();
+    }
+
+    private TextView addInfoKeyValueRow(LinearLayout parent, String key, String value, boolean addDivider) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(7), 0, dp(7));
+
+        TextView kTv = new TextView(this);
+        kTv.setText(key);
+        kTv.setTextColor(0xAAFFFFFF);
+        kTv.setTextSize(12.5f);
+        row.addView(kTv, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView vTv = new TextView(this);
+        vTv.setText(value);
+        vTv.setTextColor(Color.WHITE);
+        vTv.setTextSize(12.5f);
+        vTv.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        vTv.setGravity(Gravity.END);
+        row.addView(vTv);
+
+        parent.addView(row);
+        if (addDivider) {
+            View div = new View(this);
+            div.setBackgroundColor(0x1EFFFFFF);
+            parent.addView(div, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)));
+        }
+        return vTv;
+    }
+
+    private MediaDetailSpec extractMediaDetailSpec(MediaItem item) {
+        MediaDetailSpec spec = new MediaDetailSpec();
+        int w = item.width;
+        int h = item.height;
 
         if (item.isVideo) {
+            spec.cameraTitle = "CineZoom Video · MP4";
+            spec.chipLabels = new String[]{"KUALITAS", "FPS", "DURASI", "BITRATE"};
+            spec.chipValues = new String[]{"—", "—", formatDurationClock(item.durationMs), "—"};
+
             MediaMetadataRetriever mmr = new MediaMetadataRetriever();
             try {
                 mmr.setDataSource(this, item.uri);
+                String vw = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
+                String vh = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
                 String dur = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
                 String bitrate = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE);
                 String frames = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT);
+                if (vw != null && vh != null) {
+                    w = Integer.parseInt(vw);
+                    h = Integer.parseInt(vh);
+                }
+                int maxSide = Math.max(w, h);
+                int minSide = Math.min(w, h);
+                spec.chipValues[0] = (maxSide >= 3800) ? "4K UHD" : (minSide >= 1000 ? "1080p" : (minSide + "p"));
                 if (dur != null) {
                     long ms = Long.parseLong(dur);
-                    sb.append("Durasi: ").append(String.format(Locale.US, "%.1f detik", ms / 1000f)).append("\n");
+                    spec.chipValues[2] = formatDurationClock(ms);
                     if (frames != null && ms > 0) {
                         float fps = (Long.parseLong(frames) * 1000f) / ms;
-                        sb.append("Rata-rata FPS: ").append(String.format(Locale.US, "%.1f fps", fps)).append("\n");
+                        spec.chipValues[1] = String.format(Locale.US, "%.0f fps", fps);
                     }
                 }
                 if (bitrate != null) {
-                    sb.append("Bitrate: ").append(String.format(Locale.US, "%.1f Mbps", Long.parseLong(bitrate) / 1_000_000f)).append("\n");
+                    spec.chipValues[3] = String.format(Locale.US, "%.1f Mb/s", Long.parseLong(bitrate) / 1_000_000f);
                 }
             } catch (Exception ignored) {
             } finally {
@@ -303,33 +1036,295 @@ public class GalleryActivity extends Activity {
                 }
             }
         } else {
+            spec.cameraTitle = "Xiaomi Redmi Note 8 (ginkgo)";
+            spec.chipLabels = new String[]{"ISO", "SHUTTER", "APERTURE", "FOCAL"};
+            spec.chipValues = new String[]{"Auto", "Auto", "f/1.8", "26 mm"};
+
             try (InputStream is = getContentResolver().openInputStream(item.uri)) {
                 if (is != null) {
                     ExifInterface exif = new ExifInterface(is);
+                    String model = exif.getAttribute(ExifInterface.TAG_MODEL);
+                    if (model != null && !model.trim().isEmpty()) {
+                        spec.cameraTitle = model.trim() + " · Ginkgo Optics";
+                    }
                     String iso = exif.getAttribute("PhotographicSensitivity");
                     if (iso == null) iso = exif.getAttribute("ISOSpeedRatings");
                     String exp = exif.getAttribute(ExifInterface.TAG_EXPOSURE_TIME);
                     String focal = exif.getAttribute(ExifInterface.TAG_FOCAL_LENGTH);
                     String fnum = exif.getAttribute(ExifInterface.TAG_F_NUMBER);
-                    if (iso != null) sb.append("ISO: ").append(iso).append("\n");
-                    if (exp != null) sb.append("Shutter: ").append(exp).append(" s\n");
-                    if (fnum != null) sb.append("Aperture: f/").append(fnum).append("\n");
-                    if (focal != null) sb.append("Focal: ").append(focal).append(" mm\n");
+                    String ew = exif.getAttribute(ExifInterface.TAG_IMAGE_WIDTH);
+                    String eh = exif.getAttribute(ExifInterface.TAG_IMAGE_LENGTH);
+                    if ((w <= 0 || h <= 0) && ew != null && eh != null) {
+                        w = Integer.parseInt(ew);
+                        h = Integer.parseInt(eh);
+                    }
+                    if (iso != null) spec.chipValues[0] = "ISO " + iso;
+                    if (exp != null) spec.chipValues[1] = formatExifShutter(exp);
+                    if (fnum != null) spec.chipValues[2] = "f/" + fnum;
+                    if (focal != null) spec.chipValues[3] = formatExifFocal(focal);
                 }
             } catch (Exception ignored) {
             }
         }
 
-        new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle("Detail Media")
-                .setMessage(sb.toString().trim())
-                .setPositiveButton("OK", null)
-                .show();
+        if (w > 0 && h > 0) {
+            float mp = (w * h) / 1_000_000f;
+            spec.resolutionStr = item.isVideo
+                    ? (w + " × " + h + " px")
+                    : String.format(Locale.US, "%d × %d (%.1f MP)", w, h, mp);
+        }
+        return spec;
     }
 
+    private static String formatExifShutter(String raw) {
+        try {
+            double s = Double.parseDouble(raw);
+            if (s > 0 && s < 0.95) {
+                return "1/" + Math.max(1, Math.round(1.0 / s)) + "s";
+            }
+            return String.format(Locale.US, "%.1fs", s);
+        } catch (Exception e) {
+            return raw + "s";
+        }
+    }
+
+    private static String formatExifFocal(String raw) {
+        try {
+            if (raw.contains("/")) {
+                String[] p = raw.split("/");
+                double val = Double.parseDouble(p[0]) / Math.max(1.0, Double.parseDouble(p[1]));
+                return String.format(Locale.US, "%.1f mm", val);
+            }
+            return String.format(Locale.US, "%.1f mm", Double.parseDouble(raw));
+        } catch (Exception e) {
+            return raw + " mm";
+        }
+    }
+
+    // ==================== iOS 27 Liquid Glass Delete Confirmation Sheet ====================
+
+    private void confirmDeleteCurrentGlass() {
+        if (allItems.isEmpty()) return;
+        List<MediaItem> single = new ArrayList<>();
+        single.add(allItems.get(currentIndex));
+        showDeleteGlassSheet(single);
+    }
+
+    private void confirmDeleteSelectedGlass() {
+        if (selectedIds.isEmpty()) return;
+        List<MediaItem> targets = new ArrayList<>();
+        for (MediaItem m : allItems) {
+            if (selectedIds.contains(m.id)) targets.add(m);
+        }
+        if (!targets.isEmpty()) {
+            showDeleteGlassSheet(targets);
+        }
+    }
+
+    /**
+     * Authentic iOS 27 Detached Two-Block Floating Liquid Glass Action Sheet for Media Deletion.
+     */
+    private void showDeleteGlassSheet(final List<MediaItem> targets) {
+        if (targets == null || targets.isEmpty()) return;
+        dismissGlassModalImmediate();
+
+        final float d = getResources().getDisplayMetrics().density;
+        final boolean isSingle = targets.size() == 1;
+        final MediaItem first = targets.get(0);
+
+        FrameLayout backdrop = new FrameLayout(this);
+        backdrop.setBackgroundColor(0x88000000);
+        backdrop.setOnClickListener(v -> dismissGlassModal());
+
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setClickable(true);
+
+        // Block 1: Liquid Glass Confirmation + Red Destructive Action Card
+        LinearLayout actionCard = new LinearLayout(this);
+        actionCard.setOrientation(LinearLayout.VERTICAL);
+        actionCard.setBackground(LiquidGlassDrawable.card(d, 24f, Math.max(0.58f, glassTint)));
+        actionCard.setElevation(dp(12));
+
+        // Preview header inside top block
+        LinearLayout topInfo = new LinearLayout(this);
+        topInfo.setOrientation(LinearLayout.HORIZONTAL);
+        topInfo.setGravity(Gravity.CENTER_VERTICAL);
+        topInfo.setPadding(dp(16), dp(14), dp(16), dp(14));
+
+        ImageView miniThumb = new ImageView(this);
+        miniThumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        GradientDrawable tbBg = new GradientDrawable();
+        tbBg.setColor(0xFF1A1A22);
+        tbBg.setCornerRadius(dp(10));
+        miniThumb.setBackground(tbBg);
+        miniThumb.setClipToOutline(true);
+        Bitmap cached = thumbCache.get(first.id);
+        if (cached != null) {
+            miniThumb.setImageBitmap(cached);
+        } else {
+            loadThumbnailInto(first, miniThumb);
+        }
+        topInfo.addView(miniThumb, new LinearLayout.LayoutParams(dp(44), dp(44)));
+
+        LinearLayout textCol = new LinearLayout(this);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams tcLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        tcLp.leftMargin = dp(12);
+
+        TextView tvAsk = new TextView(this);
+        if (isSingle) {
+            tvAsk.setText(first.isVideo ? "Hapus video ini dari perangkat?" : "Hapus foto ini dari perangkat?");
+        } else {
+            tvAsk.setText("Hapus " + targets.size() + " media terpilih?");
+        }
+        tvAsk.setTextColor(Color.WHITE);
+        tvAsk.setTextSize(14f);
+        tvAsk.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        textCol.addView(tvAsk);
+
+        TextView tvSub = new TextView(this);
+        if (isSingle) {
+            tvSub.setText(first.displayName + " · " + String.format(Locale.US, "%.2f MB", first.sizeBytes / (1024f * 1024f)));
+        } else {
+            long totalBytes = 0L;
+            for (MediaItem m : targets) totalBytes += m.sizeBytes;
+            tvSub.setText(String.format(Locale.US, "Total %.2f MB · Tindakan tidak dapat dibatalkan", totalBytes / (1024f * 1024f)));
+        }
+        tvSub.setTextColor(0xA6FFFFFF);
+        tvSub.setTextSize(11.5f);
+        tvSub.setSingleLine(true);
+        tvSub.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        subLp.topMargin = dp(2);
+        textCol.addView(tvSub, subLp);
+
+        topInfo.addView(textCol, tcLp);
+        actionCard.addView(topInfo);
+
+        View divider = new View(this);
+        divider.setBackgroundColor(0x28FFFFFF);
+        actionCard.addView(divider, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(1)));
+
+        TextView deleteActionBtn = new TextView(this);
+        if (isSingle) {
+            deleteActionBtn.setText(first.isVideo ? "Hapus Video" : "Hapus Foto");
+        } else {
+            deleteActionBtn.setText("Hapus " + targets.size() + " Item");
+        }
+        deleteActionBtn.setTextColor(0xFFFF453A);
+        deleteActionBtn.setTextSize(16f);
+        deleteActionBtn.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        deleteActionBtn.setGravity(Gravity.CENTER);
+        deleteActionBtn.setPadding(0, dp(15), 0, dp(15));
+        deleteActionBtn.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            dismissGlassModal();
+            executeDeleteTargets(targets);
+        });
+        actionCard.addView(deleteActionBtn, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        container.addView(actionCard, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        // Block 2: Detached Floating Liquid Glass "Batal" Pill (iconic iOS style!)
+        TextView cancelBtn = new TextView(this);
+        cancelBtn.setText("Batal");
+        cancelBtn.setTextColor(Color.WHITE);
+        cancelBtn.setTextSize(16f);
+        cancelBtn.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        cancelBtn.setGravity(Gravity.CENTER);
+        cancelBtn.setPadding(0, dp(15), 0, dp(15));
+        cancelBtn.setBackground(LiquidGlassDrawable.card(d, 22f, Math.max(0.62f, glassTint)));
+        cancelBtn.setElevation(dp(12));
+        cancelBtn.setOnClickListener(v -> dismissGlassModal());
+        LinearLayout.LayoutParams cbLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        cbLp.topMargin = dp(10);
+        container.addView(cancelBtn, cbLp);
+
+        FrameLayout.LayoutParams cLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+        cLp.leftMargin = dp(12);
+        cLp.rightMargin = dp(12);
+        cLp.bottomMargin = dp(20);
+        backdrop.addView(container, cLp);
+
+        presentGlassModal(backdrop, container);
+    }
+
+    private void executeDeleteTargets(List<MediaItem> targets) {
+        List<Uri> needsSystemConsent = new ArrayList<>();
+        int deletedCount = 0;
+        for (MediaItem m : targets) {
+            try {
+                int del = getContentResolver().delete(m.uri, null, null);
+                if (del > 0) deletedCount++;
+            } catch (SecurityException se) {
+                needsSystemConsent.add(m.uri);
+            } catch (Exception e) {
+                Toast.makeText(this, "Gagal hapus: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+            }
+        }
+
+        if (!needsSystemConsent.isEmpty() && Build.VERSION.SDK_INT >= 30) {
+            try {
+                PendingIntent pi = MediaStore.createDeleteRequest(getContentResolver(), needsSystemConsent);
+                startIntentSenderForResult(pi.getIntentSender(), REQ_MEDIA_DELETE, null, 0, 0, 0);
+                return;
+            } catch (Exception e) {
+                Toast.makeText(this, "Izin hapus ditolak: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+            }
+        }
+
+        if (deletedCount > 0) {
+            Toast.makeText(this, deletedCount == 1 ? "Terhapus" : (deletedCount + " media terhapus"), Toast.LENGTH_SHORT).show();
+            exitSelectionMode();
+            loadMediaList();
+        }
+    }
+
+    private void presentGlassModal(FrameLayout backdrop, View sheet) {
+        activeGlassModal = backdrop;
+        rootLayout.addView(backdrop, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        backdrop.setAlpha(0f);
+        sheet.setTranslationY(dp(64));
+        backdrop.animate().alpha(1f).setDuration(200).start();
+        sheet.animate()
+                .translationY(0f)
+                .setDuration(260)
+                .setInterpolator(new DecelerateInterpolator(2.2f))
+                .start();
+    }
+
+    private void dismissGlassModal() {
+        final FrameLayout modal = activeGlassModal;
+        if (modal == null) return;
+        activeGlassModal = null;
+        modal.animate()
+                .alpha(0f)
+                .setDuration(170)
+                .withEndAction(() -> rootLayout.removeView(modal))
+                .start();
+    }
+
+    private void dismissGlassModalImmediate() {
+        if (activeGlassModal != null) {
+            rootLayout.removeView(activeGlassModal);
+            activeGlassModal = null;
+        }
+    }
+
+    // ==================== Sharing ====================
+
     private void shareCurrent() {
-        if (items.isEmpty()) return;
-        MediaItem item = items.get(currentIndex);
+        if (allItems.isEmpty()) return;
+        MediaItem item = allItems.get(currentIndex);
         Intent intent = new Intent(Intent.ACTION_SEND);
         intent.setType(item.mimeType != null ? item.mimeType : (item.isVideo ? "video/mp4" : "image/*"));
         intent.putExtra(Intent.EXTRA_STREAM, item.uri);
@@ -337,25 +1332,190 @@ public class GalleryActivity extends Activity {
         startActivity(Intent.createChooser(intent, "Bagikan " + item.displayName));
     }
 
-    private void confirmDeleteCurrent() {
-        if (items.isEmpty()) return;
-        MediaItem item = items.get(currentIndex);
-        new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle("Hapus media?")
-                .setMessage(item.displayName)
-                .setPositiveButton("Hapus", (d, w) -> {
-                    try {
-                        int deleted = getContentResolver().delete(item.uri, null, null);
-                        if (deleted > 0) {
-                            Toast.makeText(this, "Terhapus", Toast.LENGTH_SHORT).show();
-                            loadMediaList();
-                        }
-                    } catch (Exception e) {
-                        Toast.makeText(this, "Gagal hapus: " + e.getMessage(), Toast.LENGTH_SHORT).show();
-                    }
-                })
-                .setNegativeButton("Batal", null)
-                .show();
+    private void shareSelectedBatch() {
+        if (selectedIds.isEmpty()) return;
+        ArrayList<Uri> uris = new ArrayList<>();
+        for (MediaItem m : allItems) {
+            if (selectedIds.contains(m.id)) uris.add(m.uri);
+        }
+        if (uris.isEmpty()) return;
+        Intent intent;
+        if (uris.size() == 1) {
+            intent = new Intent(Intent.ACTION_SEND);
+            intent.putExtra(Intent.EXTRA_STREAM, uris.get(0));
+        } else {
+            intent = new Intent(Intent.ACTION_SEND_MULTIPLE);
+            intent.putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris);
+        }
+        intent.setType("*/*");
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        startActivity(Intent.createChooser(intent, "Bagikan " + uris.size() + " media"));
+    }
+
+    // ==================== iPhone Photos 3-Column Grid Adapter ====================
+
+    private void loadThumbnailInto(final MediaItem item, final ImageView target) {
+        final long id = item.id;
+        target.setTag(id);
+        Bitmap cached = thumbCache.get(id);
+        if (cached != null) {
+            target.setImageBitmap(cached);
+            return;
+        }
+        target.setImageDrawable(null);
+        thumbExecutor.execute(() -> {
+            Bitmap bmp = null;
+            try {
+                bmp = getContentResolver().loadThumbnail(item.uri, new Size(320, 320), null);
+            } catch (Exception ignored) {
+            }
+            if (bmp != null) {
+                thumbCache.put(id, bmp);
+            }
+            final Bitmap finalBmp = bmp;
+            runOnUiThread(() -> {
+                Object tag = target.getTag();
+                if (tag instanceof Long && ((Long) tag) == id && finalBmp != null) {
+                    target.setImageBitmap(finalBmp);
+                }
+            });
+        });
+    }
+
+    private class GalleryGridAdapter extends BaseAdapter {
+        @Override
+        public int getCount() {
+            return filteredItems.size();
+        }
+
+        @Override
+        public MediaItem getItem(int position) {
+            return filteredItems.get(position);
+        }
+
+        @Override
+        public long getItemId(int position) {
+            return filteredItems.get(position).id;
+        }
+
+        @Override
+        public View getView(int position, View convertView, ViewGroup parent) {
+            SquareCell cell;
+            if (convertView instanceof SquareCell) {
+                cell = (SquareCell) convertView;
+            } else {
+                cell = new SquareCell();
+            }
+            MediaItem item = filteredItems.get(position);
+            boolean isCurrent = !allItems.isEmpty() && currentIndex < allItems.size()
+                    && allItems.get(currentIndex).id == item.id;
+            boolean isSel = selectionMode && selectedIds.contains(item.id);
+            cell.bind(item, isCurrent, selectionMode, isSel);
+            return cell;
+        }
+    }
+
+    private class SquareCell extends FrameLayout {
+        private final ImageView thumb;
+        private final View bottomScrim;
+        private final TextView durText;
+        private final View activeRing;
+        private final TextView checkBadge;
+
+        SquareCell() {
+            super(GalleryActivity.this);
+            setBackgroundColor(0xFF141418);
+
+            thumb = new ImageView(GalleryActivity.this);
+            thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            addView(thumb, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+
+            bottomScrim = new View(GalleryActivity.this);
+            GradientDrawable sc = new GradientDrawable(
+                    GradientDrawable.Orientation.BOTTOM_TOP,
+                    new int[]{0x99000000, 0x00000000});
+            bottomScrim.setBackground(sc);
+            addView(bottomScrim, new LayoutParams(LayoutParams.MATCH_PARENT, dp(34), Gravity.BOTTOM));
+
+            durText = new TextView(GalleryActivity.this);
+            durText.setTextColor(Color.WHITE);
+            durText.setTextSize(10.5f);
+            durText.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+            durText.setShadowLayer(dp(3), 0f, dp(1), 0xCC000000);
+            LayoutParams dLp = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.END);
+            dLp.rightMargin = dp(6);
+            dLp.bottomMargin = dp(4);
+            addView(durText, dLp);
+
+            activeRing = new View(GalleryActivity.this);
+            GradientDrawable ring = new GradientDrawable();
+            ring.setColor(Color.TRANSPARENT);
+            ring.setStroke(dp(2), 0xFFFFD60A);
+            activeRing.setBackground(ring);
+            activeRing.setVisibility(GONE);
+            addView(activeRing, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+
+            checkBadge = new TextView(GalleryActivity.this);
+            checkBadge.setTextSize(11f);
+            checkBadge.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+            checkBadge.setGravity(Gravity.CENTER);
+            LayoutParams cLp = new LayoutParams(dp(22), dp(22), Gravity.BOTTOM | Gravity.END);
+            cLp.rightMargin = dp(6);
+            cLp.bottomMargin = dp(6);
+            addView(checkBadge, cLp);
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            // Exact 1:1 square iPhone Photos tile
+            super.onMeasure(widthMeasureSpec, widthMeasureSpec);
+        }
+
+        void bind(MediaItem item, boolean isCurrent, boolean inSelectMode, boolean isSelected) {
+            loadThumbnailInto(item, thumb);
+
+            if (item.isVideo && !inSelectMode) {
+                bottomScrim.setVisibility(VISIBLE);
+                durText.setVisibility(VISIBLE);
+                durText.setText(formatDurationClock(item.durationMs));
+            } else {
+                bottomScrim.setVisibility(GONE);
+                durText.setVisibility(GONE);
+            }
+
+            activeRing.setVisibility((isCurrent && !inSelectMode) ? VISIBLE : GONE);
+
+            if (inSelectMode) {
+                checkBadge.setVisibility(VISIBLE);
+                GradientDrawable bg = new GradientDrawable();
+                bg.setShape(GradientDrawable.OVAL);
+                if (isSelected) {
+                    bg.setColor(0xFFFFD60A);
+                    bg.setStroke(dp(1.5f), Color.WHITE);
+                    checkBadge.setText("✓");
+                    checkBadge.setTextColor(Color.BLACK);
+                    thumb.setAlpha(0.75f);
+                } else {
+                    bg.setColor(0x55000000);
+                    bg.setStroke(dp(1.5f), 0xCCFFFFFF);
+                    checkBadge.setText("");
+                    thumb.setAlpha(1.0f);
+                }
+                checkBadge.setBackground(bg);
+            } else {
+                checkBadge.setVisibility(GONE);
+                thumb.setAlpha(1.0f);
+            }
+        }
+    }
+
+    // ==================== Helpers ====================
+
+    private static String formatDurationClock(long durationMs) {
+        long totalSec = Math.max(0L, Math.round(durationMs / 1000.0));
+        long min = totalSec / 60L;
+        long sec = totalSec % 60L;
+        return String.format(Locale.US, "%d:%02d", min, sec);
     }
 
     private ImageView makeCircleIconBtn(int resId, float density) {
@@ -363,7 +1523,7 @@ public class GalleryActivity extends Activity {
         iv.setImageResource(resId);
         iv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
         iv.setPadding(dp(9), dp(9), dp(9), dp(9));
-        iv.setBackground(LiquidGlassDrawable.pill(density, false, false));
+        iv.setBackground(LiquidGlassDrawable.pill(density, false, false, glassTint));
         iv.setElevation(dp(4));
         return iv;
     }
@@ -377,15 +1537,7 @@ public class GalleryActivity extends Activity {
         return iv;
     }
 
-    private String getAppVersionName() {
-        try {
-            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
-        } catch (Exception e) {
-            return "0.2.0";
-        }
-    }
-
-    private int dp(int v) {
+    private int dp(float v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
     }
 }
