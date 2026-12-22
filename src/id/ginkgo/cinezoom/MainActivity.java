@@ -91,8 +91,9 @@ public class MainActivity extends Activity implements CameraController.Callback,
     private ModeSwitcherView modeSwitcher;
     private SettingsGlassSheet settingsSheet;
 
-    // iOS 27 Top Bar (Single Clean Row: Format Pill | Active Status Only | Individual Circular Glass Buttons)
+    // iOS 27 Top Bar (Single Clean Row: Format Pill | Active REC Only | Individual Circular Glass Buttons)
     private TextView formatPill;
+    private LinearLayout topRightRow;
     private LinearLayout quickPopover;
     private LinearLayout aperturePill;
     private TextView aperturePillText;
@@ -100,6 +101,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
     private TextView apertureDrawerLabel;
     private SeekBar apertureSeekBar;
     private TextView rackFocusBadge;
+    private TextView bokehHintBadge;
     private TextView badgeRecTimer, badgeAeAfLock;
     private ImageView btnFlash;
     private ImageView btnSettings;
@@ -312,6 +314,22 @@ public class MainActivity extends Activity implements CameraController.Callback,
         cameraController.start();
 
         glEngine = new GlVideoEngine(gyroStabilizer);
+        glEngine.setFallbackFaceListener((hasFace, normX, normY, normW, normH) -> {
+            if (!isCinematicMode && !isPortraitMode) return;
+            if (!cinematicManualSubject) {
+                lastSubjIsFace = hasFace;
+                if (hasFace) {
+                    lastSubjX = normX;
+                    lastSubjY = normY;
+                    lastSubjW = normW;
+                    lastSubjH = normH;
+                }
+                mainHandler.post(() -> {
+                    focusOverlay.updateCinematicFaceBracket(hasFace && !cinematicManualSubject, normX, normY, normW, normH);
+                    updateBokehHintVisibility();
+                });
+            }
+        });
         glEngine.start((st, surface) -> {
             if (cameraController != null) {
                 cameraController.setPreviewSurface(surface);
@@ -348,20 +366,27 @@ public class MainActivity extends Activity implements CameraController.Callback,
         if (p == null) return;
 
         boolean useUw = !isFrontCamera && activeLensIsUltrawide && cameraSet.hasUltrawide();
-        zoomController.configure(!isFrontCamera && cameraSet.hasUltrawide(), cameraSet.ultrawideZoomLabel, p.maxZoomRatio);
-        zoomWheel.configure(!isFrontCamera && cameraSet.hasUltrawide(), cameraSet.ultrawideZoomLabel, p.maxZoomRatio);
+        float maxBackZoom = (cameraSet.mainBack != null) ? cameraSet.mainBack.maxZoomRatio : p.maxZoomRatio;
+        zoomController.configure(!isFrontCamera && cameraSet.hasUltrawide(), cameraSet.ultrawideZoomLabel,
+                isFrontCamera ? p.maxZoomRatio : maxBackZoom);
+        zoomWheel.configure(!isFrontCamera && cameraSet.hasUltrawide(), cameraSet.ultrawideZoomLabel,
+                isFrontCamera ? p.maxZoomRatio : maxBackZoom);
         zoomWheel.setVisibility(isFrontCamera ? View.INVISIBLE : View.VISIBLE);
 
         float initGlobal = useUw ? cameraSet.ultrawideZoomLabel : Math.max(1.0f, zoomController.getCurrentGlobalZoom());
         if (isFrontCamera) initGlobal = 1.0f;
         zoomController.snapToZoom(initGlobal);
-        float localZoom = useUw ? Math.max(1.0f, initGlobal / cameraSet.ultrawideZoomLabel) : Math.max(1.0f, initGlobal);
+        // Keep Ultrawide Camera2 sensor at native 1.0x while GlVideoEngine drives smooth 60fps GPU zoom 0.6x..0.99x!
+        float localZoom = useUw ? 1.0f : Math.max(1.0f, initGlobal);
 
         int stabMode = settings.getStabilizationMode();
-        boolean hwEis = !isPhotoMode && stabMode == AppSettings.STAB_HW_EIS && p.supportsHardwareEis;
-        gyroStabilizer.setEisActive(!isPhotoMode && stabMode == AppSettings.STAB_GYRO_EIS);
+        boolean hwEis = !isPhotoMode && !isSlowMoMode && stabMode == AppSettings.STAB_HW_EIS && p.supportsHardwareEis;
+        gyroStabilizer.setEisActive(!isPhotoMode && !isSlowMoMode && stabMode == AppSettings.STAB_GYRO_EIS);
         boolean bokehActive = isCinematicMode || isPortraitMode;
+        glEngine.setUltrawideZoomState(useUw, cameraSet.ultrawideZoomLabel);
+        glEngine.setLiveGlobalZoom(initGlobal);
         glEngine.setCinematicBokeh(bokehActive, settings.getCinematicFStop());
+        glEngine.setCinematicSubject(lastSubjX, lastSubjY, lastSubjW, lastSubjH, lastSubjIsFace, cinematicManualSubject);
         glEngine.setLeicaFilter(settings.getLeicaFilter());
         glEngine.setLiquidGlassTint(settings.getLiquidGlassTint());
         glEngine.setAppliedIspGlobalZoom(initGlobal);
@@ -370,7 +395,8 @@ public class MainActivity extends Activity implements CameraController.Callback,
             focusOverlay.updateCinematicFaceBracket(false, 0.5f, 0.45f, 0.2f, 0.2f);
         }
 
-        boolean use4K = !isPhotoMode && !isSlowMoMode && !isTimeLapseMode && isRecording
+        // Open real 4K (3840x2160) Camera2 stream whenever 4K video is selected on Main Rear lens!
+        boolean use4K = !isPhotoMode && !isSlowMoMode && !isTimeLapseMode
                 && settings.getVideoResolution() == AppSettings.RES_4K
                 && p.supports4KVideo && !useUw && !isFrontCamera;
         int openFps = (isSlowMoMode || isTimeLapseMode) ? AppSettings.FPS_30 : settings.getVideoFps();
@@ -380,12 +406,14 @@ public class MainActivity extends Activity implements CameraController.Callback,
                 localZoom,
                 openFps,
                 use4K,
+                isSlowMoMode,
                 hwEis,
                 settings.isRawPhotoEnabled(),
                 settings.isHighRes48MpEnabled(),
                 settings.getFlashMode()
         );
         gridOverlay.setPhotoAspectFraming(isPhotoMode, settings.getPhotoAspectRatio());
+        updateBokehHintVisibility();
         scheduleGlassSync();
     }
 
@@ -401,14 +429,17 @@ public class MainActivity extends Activity implements CameraController.Callback,
         }
 
         if (wantUltrawide != activeLensIsUltrawide && cameraSet.hasUltrawide()) {
+            boolean wasUw = activeLensIsUltrawide;
             activeLensIsUltrawide = wantUltrawide;
             CameraProfile targetProfile = wantUltrawide ? cameraSet.ultrawideBack : cameraSet.mainBack;
             if (glEngine != null) {
-                glEngine.beginLensTransition(globalZoom);
+                glEngine.beginLensTransition(globalZoom, wasUw);
+                glEngine.setUltrawideZoomState(wantUltrawide, cameraSet.ultrawideZoomLabel);
             }
-            cameraController.swapLens(targetProfile, lensZoomRatio);
+            // Keep UW at native 1.0x (GPU handles 0.6x..0.99x gradually); Main uses native ISP zoom!
+            cameraController.swapLens(targetProfile, wantUltrawide ? 1.0f : lensZoomRatio);
             proDrawer.configureFromProfile(targetProfile);
-        } else {
+        } else if (!activeLensIsUltrawide) {
             cameraController.setZoomRatio(lensZoomRatio);
         }
     }
@@ -462,16 +493,14 @@ public class MainActivity extends Activity implements CameraController.Callback,
                 lastSubjY = normY;
                 lastSubjW = normW;
                 lastSubjH = normH;
-            } else {
-                lastSubjX = 0.5f;
-                lastSubjY = 0.42f;
-                lastSubjW = 0.34f;
-                lastSubjH = 0.30f;
             }
             if (glEngine != null) {
-                glEngine.setCinematicSubject(lastSubjX, lastSubjY, lastSubjW, lastSubjH, hasFace);
+                glEngine.setCinematicSubject(lastSubjX, lastSubjY, lastSubjW, lastSubjH, hasFace, false);
             }
-            mainHandler.post(() -> focusOverlay.updateCinematicFaceBracket(hasFace && !cinematicManualSubject, normX, normY, normW, normH));
+            mainHandler.post(() -> {
+                focusOverlay.updateCinematicFaceBracket(hasFace && !cinematicManualSubject, normX, normY, normW, normH);
+                updateBokehHintVisibility();
+            });
         }
     }
 
@@ -529,6 +558,10 @@ public class MainActivity extends Activity implements CameraController.Callback,
         if (cameraController != null) {
             PhotoPostProcessor.PhotoMeta meta = new PhotoPostProcessor.PhotoMeta();
             meta.isUltrawide = activeLensIsUltrawide;
+            if (activeLensIsUltrawide && cameraSet != null) {
+                float gz = zoomController.getCurrentGlobalZoom();
+                meta.digitalCropZoom = Math.max(1.0f, gz / Math.max(0.4f, cameraSet.ultrawideZoomLabel));
+            }
             meta.portraitBokeh = isPortraitMode;
             meta.portraitFStop = settings.getCinematicFStop();
             meta.subjectNormX = lastSubjX;
@@ -536,6 +569,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
             meta.subjectNormW = lastSubjW;
             meta.subjectNormH = lastSubjH;
             meta.isFaceTracked = lastSubjIsFace;
+            meta.manualSubjectTapped = cinematicManualSubject;
             meta.leicaFilter = settings.getLeicaFilter();
             meta.leicaWatermark = settings.isLeicaWatermarkEnabled();
             meta.photoAspectRatio = settings.getPhotoAspectRatio();
@@ -548,26 +582,52 @@ public class MainActivity extends Activity implements CameraController.Callback,
         CameraProfile p = getSelectedProfile();
         if (p == null) return;
 
+        int captureFps = (cameraController != null) ? cameraController.getActiveCaptureFps() : 30;
+        boolean realHighSpeed = isSlowMoMode && captureFps >= 60;
+
         boolean use4K = !isSlowMoMode && !isTimeLapseMode
                 && settings.getVideoResolution() == AppSettings.RES_4K
-                && p.supports4KVideo && !activeLensIsUltrawide;
-        int recW = use4K ? 2160 : 1080;
-        int recH = use4K ? 3840 : 1920;
-        int fps = (isSlowMoMode || isTimeLapseMode) ? AppSettings.FPS_30 : settings.getVideoFps();
+                && p.supports4KVideo && !activeLensIsUltrawide && !isFrontCamera;
 
+        int recW, recH;
+        if (realHighSpeed && p.bestSlowMoSize != null && p.bestSlowMoSize.getWidth() <= 1300) {
+            recW = 720;
+            recH = 1280;
+        } else if (use4K) {
+            recW = 2160;
+            recH = 3840;
+        } else {
+            recW = 1080;
+            recH = 1920;
+        }
+
+        int playbackFps = (isSlowMoMode || isTimeLapseMode) ? AppSettings.FPS_30 : settings.getVideoFps();
         int orientHint = (deviceRotationDeg == 90 || deviceRotationDeg == 270) ? deviceRotationDeg : 0;
         boolean wantAudio = !isSlowMoMode && !isTimeLapseMode
                 && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
 
         int tlStride = isTimeLapseMode ? settings.getTimeLapseSpeed() : 1;
-        float sloScale = isSlowMoMode ? (float) settings.getSlowMoFactor() : 1.0f;
+        int slowFactor = settings.getSlowMoFactor();
+        float sloScale = (isSlowMoMode && !realHighSpeed) ? (float) slowFactor : 1.0f;
+
+        int hsFrameSkip = 1;
+        float hsPtsMul = 1.0f;
+        if (realHighSpeed) {
+            // e.g. 120fps sensor: 4x -> skip=1 (120->30fps), 2x -> skip=2 (60->30fps)
+            // e.g. 60fps sensor:  2x -> skip=1 (60->30fps),  4x -> skip=1, ptsMul=2.0
+            hsFrameSkip = Math.max(1, Math.round(captureFps / (30.0f * slowFactor)));
+            hsPtsMul = Math.max(1.0f, (30.0f * slowFactor * hsFrameSkip) / (float) captureFps);
+        }
 
         try {
-            Surface encSurface = videoRecorder.start(recW, recH, fps, settings.getVideoCodec(), orientHint, wantAudio);
+            Surface encSurface = videoRecorder.start(recW, recH, playbackFps, settings.getVideoCodec(), orientHint, wantAudio);
             int actualW = videoRecorder.getActualWidth();
             int actualH = videoRecorder.getActualHeight();
-            glEngine.attachEncoderSurface(encSurface, actualW, actualH, fps,
-                    videoRecorder.getRecordStartNs(), tlStride, sloScale, () -> videoRecorder.drainVideo(false));
+            boolean rotLand90 = videoRecorder.isLandscapeRotated();
+            glEngine.attachEncoderSurface(encSurface, actualW, actualH, playbackFps,
+                    videoRecorder.getRecordStartNs(), tlStride, sloScale,
+                    rotLand90, realHighSpeed, hsFrameSkip, hsPtsMul,
+                    () -> videoRecorder.drainVideo(false));
 
             isRecording = true;
             recStartUptimeMs = SystemClock.uptimeMillis();
@@ -576,10 +636,15 @@ public class MainActivity extends Activity implements CameraController.Callback,
                 zoomController.setSingleLensLock(true, activeLensIsUltrawide);
             }
 
+            // Hide flanking top pills during recording so red REC/SLO-MO badge NEVER collides!
+            formatPill.setVisibility(View.INVISIBLE);
+            if (topRightRow != null) topRightRow.setVisibility(View.INVISIBLE);
+            if (bokehHintBadge != null) bokehHintBadge.setVisibility(View.GONE);
             badgeRecTimer.setVisibility(View.VISIBLE);
             mainHandler.post(recTimerTick);
             updateShutterAppearance();
             setControlsEnabledWhileRecording(false);
+            scheduleGlassSync();
         } catch (Exception e) {
             Toast.makeText(this, "Gagal mulai rekam: " + e.getMessage(), Toast.LENGTH_LONG).show();
         }
@@ -590,9 +655,13 @@ public class MainActivity extends Activity implements CameraController.Callback,
         isRecording = false;
         mainHandler.removeCallbacks(recTimerTick);
         badgeRecTimer.setVisibility(View.GONE);
+        formatPill.setVisibility(View.VISIBLE);
+        if (topRightRow != null) topRightRow.setVisibility(View.VISIBLE);
+        updateBokehHintVisibility();
         zoomController.setSingleLensLock(false, activeLensIsUltrawide);
         updateShutterAppearance();
         setControlsEnabledWhileRecording(true);
+        scheduleGlassSync();
 
         if (glEngine != null) {
             glEngine.detachEncoderSurface(() -> {
@@ -617,6 +686,8 @@ public class MainActivity extends Activity implements CameraController.Callback,
         isRecording = false;
         mainHandler.removeCallbacks(recTimerTick);
         badgeRecTimer.setVisibility(View.GONE);
+        formatPill.setVisibility(View.VISIBLE);
+        if (topRightRow != null) topRightRow.setVisibility(View.VISIBLE);
         zoomController.setSingleLensLock(false, activeLensIsUltrawide);
         updateShutterAppearance();
         setControlsEnabledWhileRecording(true);
@@ -638,9 +709,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
             btnControlsDots.setAlpha(enabled ? 1f : 0.35f);
         }
         formatPill.setEnabled(enabled);
-        formatPill.setAlpha(enabled ? 1f : 0.5f);
         btnSettings.setEnabled(enabled);
-        btnSettings.setAlpha(enabled ? 1f : 0.35f);
     }
 
     private void triggerShutterFlash() {
@@ -738,65 +807,24 @@ public class MainActivity extends Activity implements CameraController.Callback,
         topBar.addView(formatPill, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, dp(36), Gravity.START | Gravity.CENTER_VERTICAL));
 
-        // Top-Center: ONLY active state badges (REC timer / AE-AF Lock / Rack Lock — clean & empty when idle!)
-        LinearLayout centerStatusBox = new LinearLayout(this);
-        centerStatusBox.setOrientation(LinearLayout.HORIZONTAL);
-        centerStatusBox.setGravity(Gravity.CENTER);
-
+        // Top-Center: Dedicated REC / SLO-MO / LAPSE timer pill (flanking pills hide while recording -> zero overlap!)
         badgeRecTimer = new TextView(this);
         badgeRecTimer.setText("REC  00:00");
         badgeRecTimer.setTextColor(Color.WHITE);
-        badgeRecTimer.setTextSize(12f);
+        badgeRecTimer.setTextSize(12.5f);
         badgeRecTimer.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
-        badgeRecTimer.setPadding(dp(12), dp(6), dp(12), dp(6));
+        badgeRecTimer.setPadding(dp(16), dp(6), dp(16), dp(6));
+        badgeRecTimer.setGravity(Gravity.CENTER);
         GradientDrawable recBg = new GradientDrawable();
-        recBg.setColor(0xE8FF3B30);
+        recBg.setColor(0xEBFF3B30);
         recBg.setCornerRadius(dp(18));
         badgeRecTimer.setBackground(recBg);
         badgeRecTimer.setVisibility(View.GONE);
-        centerStatusBox.addView(badgeRecTimer);
-
-        badgeAeAfLock = new TextView(this);
-        badgeAeAfLock.setText("AE/AF LOCK");
-        badgeAeAfLock.setTextColor(Color.BLACK);
-        badgeAeAfLock.setTextSize(10.5f);
-        badgeAeAfLock.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
-        badgeAeAfLock.setPadding(dp(10), dp(5), dp(10), dp(5));
-        GradientDrawable lockBg = new GradientDrawable();
-        lockBg.setColor(0xF2FFD60A);
-        lockBg.setCornerRadius(dp(14));
-        badgeAeAfLock.setBackground(lockBg);
-        badgeAeAfLock.setVisibility(View.GONE);
-        badgeAeAfLock.setOnClickListener(v -> {
-            if (cameraController != null) cameraController.setAeAfLock(false);
-            badgeAeAfLock.setVisibility(View.GONE);
-            focusOverlay.hide();
-        });
-        centerStatusBox.addView(badgeAeAfLock);
-
-        rackFocusBadge = new TextView(this);
-        rackFocusBadge.setText("RACK · Auto");
-        rackFocusBadge.setTextColor(Color.BLACK);
-        rackFocusBadge.setTextSize(10.5f);
-        rackFocusBadge.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
-        rackFocusBadge.setPadding(dp(10), dp(5), dp(10), dp(5));
-        GradientDrawable rfBg = new GradientDrawable();
-        rfBg.setColor(0xEEFFD60A);
-        rfBg.setCornerRadius(dp(14));
-        rackFocusBadge.setBackground(rfBg);
-        rackFocusBadge.setVisibility(View.GONE);
-        rackFocusBadge.setOnClickListener(v -> {
-            cinematicManualSubject = false;
-            rackFocusBadge.setVisibility(View.GONE);
-            Toast.makeText(this, "Auto Face Tracking aktif", Toast.LENGTH_SHORT).show();
-        });
-        centerStatusBox.addView(rackFocusBadge);
-
-        topBar.addView(centerStatusBox, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+        topBar.addView(badgeRecTimer, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, dp(34), Gravity.CENTER));
 
         // Top-Right: Individual Uniform Circular Liquid Glass Icon Buttons (matching iOS 27 mockup!)
-        LinearLayout topRightRow = new LinearLayout(this);
+        topRightRow = new LinearLayout(this);
         topRightRow.setOrientation(LinearLayout.HORIZONTAL);
         topRightRow.setGravity(Gravity.CENTER_VERTICAL);
 
@@ -851,6 +879,73 @@ public class MainActivity extends Activity implements CameraController.Callback,
                 Gravity.END | Gravity.CENTER_VERTICAL));
 
         topArea.addView(topBar);
+
+        // Clean centered sub-status row below topBar (AE/AF Lock, Rack Focus, or subtle Bokeh Subject Hint)
+        LinearLayout subStatusRow = new LinearLayout(this);
+        subStatusRow.setOrientation(LinearLayout.HORIZONTAL);
+        subStatusRow.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        subLp.topMargin = dp(6);
+        subStatusRow.setLayoutParams(subLp);
+
+        badgeAeAfLock = new TextView(this);
+        badgeAeAfLock.setText("AE/AF LOCK");
+        badgeAeAfLock.setTextColor(Color.BLACK);
+        badgeAeAfLock.setTextSize(10.5f);
+        badgeAeAfLock.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        badgeAeAfLock.setPadding(dp(10), dp(4), dp(10), dp(4));
+        GradientDrawable lockBg = new GradientDrawable();
+        lockBg.setColor(0xF2FFD60A);
+        lockBg.setCornerRadius(dp(14));
+        badgeAeAfLock.setBackground(lockBg);
+        badgeAeAfLock.setVisibility(View.GONE);
+        badgeAeAfLock.setOnClickListener(v -> {
+            if (cameraController != null) cameraController.setAeAfLock(false);
+            badgeAeAfLock.setVisibility(View.GONE);
+            focusOverlay.hide();
+        });
+        LinearLayout.LayoutParams lockLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lockLp.rightMargin = dp(6);
+        subStatusRow.addView(badgeAeAfLock, lockLp);
+
+        rackFocusBadge = new TextView(this);
+        rackFocusBadge.setText("RACK · Tap Auto");
+        rackFocusBadge.setTextColor(Color.BLACK);
+        rackFocusBadge.setTextSize(10.5f);
+        rackFocusBadge.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        rackFocusBadge.setPadding(dp(10), dp(4), dp(10), dp(4));
+        GradientDrawable rfBg = new GradientDrawable();
+        rfBg.setColor(0xEEFFD60A);
+        rfBg.setCornerRadius(dp(14));
+        rackFocusBadge.setBackground(rfBg);
+        rackFocusBadge.setVisibility(View.GONE);
+        rackFocusBadge.setOnClickListener(v -> {
+            cinematicManualSubject = false;
+            rackFocusBadge.setVisibility(View.GONE);
+            if (glEngine != null) {
+                glEngine.setCinematicSubject(lastSubjX, lastSubjY, lastSubjW, lastSubjH, lastSubjIsFace, false);
+            }
+            updateBokehHintVisibility();
+            Toast.makeText(this, "Auto Face Tracking aktif", Toast.LENGTH_SHORT).show();
+        });
+        subStatusRow.addView(rackFocusBadge);
+
+        bokehHintBadge = new TextView(this);
+        bokehHintBadge.setText("Arahkan ke wajah atau tap subjek");
+        bokehHintBadge.setTextColor(0xE6FFFFFF);
+        bokehHintBadge.setTextSize(10.5f);
+        bokehHintBadge.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL));
+        bokehHintBadge.setPadding(dp(12), dp(5), dp(12), dp(5));
+        GradientDrawable hintBg = new GradientDrawable();
+        hintBg.setColor(0x7814141A);
+        hintBg.setCornerRadius(dp(14));
+        bokehHintBadge.setBackground(hintBg);
+        bokehHintBadge.setVisibility(View.GONE);
+        subStatusRow.addView(bokehHintBadge);
+
+        topArea.addView(subStatusRow);
 
         // Collapsible Liquid Glass f-Stop Aperture Slider (when tapping top f/2.0 pill)
         apertureDrawer = new LinearLayout(this);
@@ -1177,6 +1272,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
                 }
                 settings.setVideoResolution(to4K ? AppSettings.RES_4K : AppSettings.RES_1080P);
                 updateQuickPopoverHighlights();
+                reopenActiveCamera();
             }
             updateTopBarLabels();
             updateControlsPopoverState();
@@ -1335,6 +1431,8 @@ public class MainActivity extends Activity implements CameraController.Callback,
         cancelPhotoTimer();
         hideQuickPopover();
         boolean prevPhoto = isPhotoMode;
+        boolean prevSlowMo = isSlowMoMode;
+        boolean prevTimeLapse = isTimeLapseMode;
         activeMode = mode;
         isTimeLapseMode = (mode == ModeSwitcherView.MODE_TIMELAPSE);
         isSlowMoMode = (mode == ModeSwitcherView.MODE_SLOMO);
@@ -1344,6 +1442,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         boolean bokehActive = isCinematicMode || isPortraitMode;
 
         cinematicManualSubject = false;
+        lastSubjIsFace = false;
         rackFocusBadge.setVisibility(View.GONE);
 
         if (!bokehActive) {
@@ -1353,6 +1452,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         }
         if (glEngine != null) {
             glEngine.setCinematicBokeh(bokehActive, settings.getCinematicFStop());
+            glEngine.setCinematicSubject(lastSubjX, lastSubjY, lastSubjW, lastSubjH, false, false);
         }
         if (cameraController != null) {
             cameraController.setCinematicMode(bokehActive);
@@ -1361,7 +1461,11 @@ public class MainActivity extends Activity implements CameraController.Callback,
         updateShutterAppearance();
         updateTopBarLabels();
         updateControlsPopoverState();
-        if (prevPhoto != isPhotoMode) {
+        updateBokehHintVisibility();
+        boolean needReopen = (prevPhoto != isPhotoMode)
+                || (prevSlowMo != isSlowMoMode)
+                || (prevTimeLapse != isTimeLapseMode && settings.getVideoResolution() == AppSettings.RES_4K);
+        if (needReopen) {
             reopenActiveCamera();
         } else {
             scheduleGlassSync();
@@ -1571,12 +1675,14 @@ public class MainActivity extends Activity implements CameraController.Callback,
 
         if (topArea != null && topArea.getVisibility() == View.VISIBLE) {
             addViewGlass(list, formatPill, svX, svY, -1f, 0x00000000);
-            if (aperturePill != null && aperturePill.getVisibility() == View.VISIBLE) {
-                addViewGlass(list, aperturePill, svX, svY, -1f, 0x44FFD60A);
+            if (topRightRow != null && topRightRow.getVisibility() == View.VISIBLE) {
+                if (aperturePill != null && aperturePill.getVisibility() == View.VISIBLE) {
+                    addViewGlass(list, aperturePill, svX, svY, -1f, 0x44FFD60A);
+                }
+                int flashTint = settings.getFlashMode() != AppSettings.FLASH_OFF ? 0x44FFD60A : 0x00000000;
+                addViewGlass(list, btnFlash, svX, svY, -1f, flashTint);
+                addViewGlass(list, btnSettings, svX, svY, -1f, 0x00000000);
             }
-            int flashTint = settings.getFlashMode() != AppSettings.FLASH_OFF ? 0x44FFD60A : 0x00000000;
-            addViewGlass(list, btnFlash, svX, svY, -1f, flashTint);
-            addViewGlass(list, btnSettings, svX, svY, -1f, 0x00000000);
             if (apertureDrawer != null && apertureDrawer.getVisibility() == View.VISIBLE) {
                 addViewGlass(list, apertureDrawer, svX, svY, -1f, 0x00000000);
             }
@@ -1727,6 +1833,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
             updateTopBarLabels();
             updateQuickPopoverHighlights();
             updateControlsPopoverState();
+            reopenActiveCamera();
         });
         popRes4K.setOnClickListener(v -> {
             if (cameraSet != null && cameraSet.mainBack != null && !cameraSet.mainBack.supports4KVideo) {
@@ -1737,6 +1844,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
             updateTopBarLabels();
             updateQuickPopoverHighlights();
             updateControlsPopoverState();
+            reopenActiveCamera();
         });
         popFps24.setOnClickListener(v -> {
             settings.setVideoFps(AppSettings.FPS_24);
@@ -1962,7 +2070,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception e) {
-            return "0.2.0";
+            return "0.3.0";
         }
     }
 
@@ -2070,9 +2178,10 @@ public class MainActivity extends Activity implements CameraController.Callback,
             lastSubjW = 0.28f;
             lastSubjH = 0.24f;
             lastSubjIsFace = false;
-            glEngine.setCinematicSubject(nx, ny, 0.28f, 0.24f, false);
+            glEngine.setCinematicSubject(nx, ny, 0.28f, 0.24f, false, true);
             focusOverlay.updateCinematicFaceBracket(false, nx, ny, 0.28f, 0.24f);
             rackFocusBadge.setVisibility(View.VISIBLE);
+            updateBokehHintVisibility();
         }
 
         CameraProfile p = getSelectedProfile();
@@ -2108,6 +2217,14 @@ public class MainActivity extends Activity implements CameraController.Callback,
         };
     }
 
+    private void updateBokehHintVisibility() {
+        if (bokehHintBadge == null) return;
+        boolean bokehMode = isCinematicMode || isPortraitMode;
+        boolean hasSubject = lastSubjIsFace || cinematicManualSubject;
+        boolean show = bokehMode && !hasSubject && !isRecording;
+        bokehHintBadge.setVisibility(show ? View.VISIBLE : View.GONE);
+    }
+
     private void updateTopBarLabels() {
         int fm = settings.getFlashMode();
         if (fm == AppSettings.FLASH_ON) {
@@ -2121,7 +2238,16 @@ public class MainActivity extends Activity implements CameraController.Callback,
         if (isTimeLapseMode) {
             formatPill.setText("LAPSE · " + settings.getTimeLapseSpeed() + "x");
         } else if (isSlowMoMode) {
-            formatPill.setText("SLO-MO · " + settings.getSlowMoFactor() + "x");
+            CameraProfile p = getSelectedProfile();
+            int capFps = (cameraController != null) ? cameraController.getActiveCaptureFps()
+                    : (p != null ? p.slowMoCaptureFps : 30);
+            if (capFps >= 60) {
+                String resTag = (p != null && p.bestSlowMoSize != null && p.bestSlowMoSize.getWidth() <= 1300)
+                        ? "720p" : "1080p";
+                formatPill.setText("SLO-MO · " + resTag + " " + capFps);
+            } else {
+                formatPill.setText("SLO-MO · " + settings.getSlowMoFactor() + "x");
+            }
         } else if (isPortraitMode) {
             String asp = formatAspectLabel(settings.getPhotoAspectRatio());
             String tmr = settings.getPhotoTimerSeconds() > 0 ? (" · " + settings.getPhotoTimerSeconds() + "s") : "";
@@ -2148,6 +2274,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
             apertureDrawer.setVisibility(View.GONE);
             rackFocusBadge.setVisibility(View.GONE);
         }
+        updateBokehHintVisibility();
 
         scheduleGlassSync();
     }

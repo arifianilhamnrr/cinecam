@@ -31,11 +31,12 @@ import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
 
+import id.ginkgo.cinezoom.gl.PersonSegmenter;
 import id.ginkgo.cinezoom.model.AppSettings;
 
 /**
  * High-quality Photo Post-Processor for CineZoom (Ginkgo Optics):
- * 1. Portrait Mode optical background bokeh (2-pass separable blur + head/shoulders or rack-focus mask).
+ * 1. Portrait Mode optical background bokeh via real GeoS + Guided-Filter PersonSegmenter (zero blur when empty!).
  * 2. Tuned Leica color profiles (Vibrant, Authentic S-curve + optical vignette, B&W Natural, B&W High Contrast).
  * 3. Custom Ginkgo Optics white frame watermark with bespoke vector Ginkgo leaf + aperture emblem & EXIF telemetry.
  * 4. Safe Scoped-Storage EXIF embedding (writes EXIF in temp file before MediaStore commit + OOM fallback).
@@ -50,6 +51,7 @@ public class PhotoPostProcessor {
         public float apertureF = 1.79f;
         public boolean isUltrawide = false;
         public boolean isFront = false;
+        public float digitalCropZoom = 1.0f;
 
         // Processing options
         public boolean portraitBokeh = false;
@@ -59,6 +61,7 @@ public class PhotoPostProcessor {
         public float subjectNormW = 0.28f;
         public float subjectNormH = 0.25f;
         public boolean isFaceTracked = false;
+        public boolean manualSubjectTapped = false;
 
         public int leicaFilter = AppSettings.LEICA_OFF;
         public boolean leicaWatermark = true;
@@ -72,6 +75,7 @@ public class PhotoPostProcessor {
             m.apertureF = this.apertureF;
             m.isUltrawide = this.isUltrawide;
             m.isFront = this.isFront;
+            m.digitalCropZoom = this.digitalCropZoom;
             m.portraitBokeh = this.portraitBokeh;
             m.portraitFStop = this.portraitFStop;
             m.subjectNormX = this.subjectNormX;
@@ -79,6 +83,7 @@ public class PhotoPostProcessor {
             m.subjectNormW = this.subjectNormW;
             m.subjectNormH = this.subjectNormH;
             m.isFaceTracked = this.isFaceTracked;
+            m.manualSubjectTapped = this.manualSubjectTapped;
             m.leicaFilter = this.leicaFilter;
             m.leicaWatermark = this.leicaWatermark;
             m.photoAspectRatio = this.photoAspectRatio;
@@ -89,10 +94,12 @@ public class PhotoPostProcessor {
     public static Uri processAndSave(Context ctx, byte[] jpegBytes, PhotoMeta meta) throws Exception {
         if (meta == null) meta = new PhotoMeta();
         boolean needsCrop = meta.photoAspectRatio != AppSettings.ASPECT_4_3;
+        boolean needsDigitalZoom = meta.digitalCropZoom > 1.02f;
         boolean needsProcessing = meta.portraitBokeh
                 || meta.leicaFilter != AppSettings.LEICA_OFF
                 || meta.leicaWatermark
-                || needsCrop;
+                || needsCrop
+                || needsDigitalZoom;
 
         String name = MediaStoreHelper.timestampName(meta.portraitBokeh ? "PRT" : "IMG", "jpg");
         if (!needsProcessing) {
@@ -130,7 +137,16 @@ public class PhotoPostProcessor {
                 return MediaStoreHelper.savePhotoBytes(ctx, jpegBytes, name, "image/jpeg");
             }
 
-            // 0. Aspect Ratio Center Crop (4:3, 16:9, or 1:1)
+            // 0a. Ultrawide GPU-matched digital zoom crop (e.g. 0.7x / 0.8x / 0.9x)
+            if (needsDigitalZoom) {
+                Bitmap zoomed = cropDigitalZoom(work, meta.digitalCropZoom);
+                if (zoomed != work) {
+                    work.recycle();
+                    work = zoomed;
+                }
+            }
+
+            // 0b. Aspect Ratio Center Crop (4:3, 16:9, or 1:1)
             if (needsCrop) {
                 Bitmap cropped = cropToAspectRatio(work, meta.photoAspectRatio);
                 if (cropped != work) {
@@ -139,7 +155,7 @@ public class PhotoPostProcessor {
                 }
             }
 
-            // 1. Portrait Mode Optical Bokeh
+            // 1. Portrait Mode Optical Bokeh (real PersonSegmenter — zero blur when empty!)
             if (meta.portraitBokeh) {
                 applyPortraitBokeh(work, meta);
             }
@@ -340,97 +356,80 @@ public class PhotoPostProcessor {
         return cropped;
     }
 
+    private static Bitmap cropDigitalZoom(Bitmap src, float zoom) {
+        if (zoom <= 1.02f) return src;
+        int w = src.getWidth();
+        int h = src.getHeight();
+        int newW = Math.max(64, Math.round(w / zoom));
+        int newH = Math.max(64, Math.round(h / zoom));
+        int x = Math.max(0, (w - newW) / 2);
+        int y = Math.max(0, (h - newH) / 2);
+        Bitmap cropped = Bitmap.createBitmap(src, x, y, newW, newH);
+        if (!cropped.isMutable()) {
+            Bitmap mut = cropped.copy(Bitmap.Config.ARGB_8888, true);
+            cropped.recycle();
+            return mut;
+        }
+        return cropped;
+    }
+
     /**
-     * Refined Portrait Mode Optical Bokeh:
-     * 1. Anatomical person silhouette (head+hair + neck + full shoulders/torso to bottom edge).
-     * 2. Fast color-affinity + 5x5 Joint Bilateral edge-aware refinement so blur hugs real hair/shoulder contours.
+     * Real Edge-Preserving Portrait Mode Optical Bokeh:
+     * 1. Zero blur when pointing at an empty scene (only activates if a face is detected OR user tapped a subject!).
+     * 2. Uses PersonSegmenter (GeoS Geodesic Foreground Propagation + Guided Image Filter) so bokeh hugs
+     *    actual hair, head, shoulders, and foreground contours instead of a fake circle/oval.
      * 3. Background-weighted 2-pass optical blur so sharp foreground colors NEVER bleed a milky halo outward!
      */
     private static void applyPortraitBokeh(Bitmap src, PhotoMeta meta) {
         int w = src.getWidth();
         int h = src.getHeight();
-        int smallW = Math.max(160, Math.min(360, w / 8));
+        int smallW = Math.max(160, Math.min(260, w / 10));
+        smallW = smallW & ~1; // even width for FaceDetector compatibility
         int smallH = Math.max(160, Math.round(smallW * (h / (float) Math.max(1, w))));
 
         Bitmap smallSrc = Bitmap.createScaledBitmap(src, smallW, smallH, true);
         int[] srcPx = new int[smallW * smallH];
         smallSrc.getPixels(srcPx, 0, smallW, 0, 0, smallW, smallH);
+        smallSrc.recycle();
 
+        boolean hasFace = meta.isFaceTracked;
+        boolean hasManual = meta.manualSubjectTapped;
         // Front-camera Camera2 JPEGs are unmirrored while live preview was mirrored -> flip X!
-        float normX = meta.isFront ? (1.0f - meta.subjectNormX) : meta.subjectNormX;
-        float normY = meta.subjectNormY;
-        float cx = Math.max(0.08f, Math.min(0.92f, normX)) * smallW;
-        float cy = Math.max(0.08f, Math.min(0.92f, normY)) * smallH;
-        float rx = Math.max(smallW * 0.12f, meta.subjectNormW * smallW * 0.82f);
-        float ry = Math.max(smallH * 0.09f, meta.subjectNormH * smallH * 0.88f);
+        float subjX = meta.isFront ? (1.0f - meta.subjectNormX) : meta.subjectNormX;
+        float subjY = meta.subjectNormY;
+        float subjW = meta.subjectNormW;
+        float subjH = meta.subjectNormH;
 
-        // Sample representative foreground colors (face center, hair above face, torso/shirt below face)
-        int cFace = samplePatchRgb(srcPx, smallW, smallH, Math.round(cx), Math.round(cy));
-        int cHair = samplePatchRgb(srcPx, smallW, smallH, Math.round(cx), Math.round(cy - ry * 0.72f));
-        int cTorso = samplePatchRgb(srcPx, smallW, smallH, Math.round(cx), Math.round(cy + ry * 1.95f));
-
-        // 1. Build continuous float background blur mask [0 = sharp person, 1 = full background blur]
-        float[] rawMask = new float[smallW * smallH];
-        float headCy = Math.max(smallH * 0.06f, cy - ry * 0.08f);
-        float headRx = rx * 1.18f;
-        float headRy = ry * 1.38f;
-        float neckCy = cy + ry * 0.92f;
-        float neckRx = headRx * 0.68f;
-        float neckRy = headRy * 0.85f;
-        float shoulderTop = cy + ry * 0.80f;
-
-        for (int y = 0; y < smallH; y++) {
-            int row = y * smallW;
-            for (int x = 0; x < smallW; x++) {
-                float geoDist;
-                if (meta.isFaceTracked) {
-                    float dhx = (x - cx) / Math.max(8f, headRx);
-                    float dhy = (y - headCy) / Math.max(8f, headRy);
-                    float dHead = (float) Math.hypot(dhx, dhy);
-
-                    float dnx = (x - cx) / Math.max(8f, neckRx);
-                    float dny = (y - neckCy) / Math.max(8f, neckRy);
-                    float dNeck = (float) Math.hypot(dnx, dny);
-
-                    float belowShoulder = Math.max(0f, (y - shoulderTop) / Math.max(1f, smallH - shoulderTop));
-                    float bodyHalfW = headRx * (1.78f + 0.68f * Math.min(1f, belowShoulder * 1.8f));
-                    float dxBody = Math.abs(x - cx) / Math.max(12f, bodyHalfW);
-                    float dyTop = Math.max(0f, shoulderTop - y) / Math.max(8f, headRy * 0.85f);
-                    float dBody = (float) Math.hypot(dxBody, dyTop);
-
-                    geoDist = Math.min(Math.min(dHead, dNeck), dBody);
-                } else {
-                    float dx = (x - cx) / Math.max(12f, rx * 1.45f);
-                    float dy = (y - cy) / Math.max(12f, ry * 1.35f);
-                    geoDist = (float) Math.hypot(dx, dy);
-                }
-
-                float m = smoothstep(0.84f, 1.44f, geoDist);
-                // Color-affinity refinement inside the boundary band
-                if (m > 0.04f && m < 0.96f) {
-                    int px = srcPx[row + x];
-                    float dCol = colorDist01(px, cFace);
-                    if (meta.isFaceTracked) {
-                        dCol = Math.min(dCol, Math.min(colorDist01(px, cHair), colorDist01(px, cTorso)));
-                    }
-                    float fgAffinity = 1f - smoothstep(0.14f, 0.42f, dCol);
-                    float bandW = 1f - Math.abs(m - 0.5f) * 2f;
-                    m = Math.max(0f, Math.min(1f, m + (0.45f - fgAffinity) * 0.68f * bandW));
-                }
-                rawMask[row + x] = m;
+        // If Camera2 HAL didn't report a face at shutter time and user didn't tap, check photo with FaceDetector
+        if (!hasFace && !hasManual) {
+            float[] det = new float[4];
+            if (PersonSegmenter.detectFace(srcPx, smallW, smallH, det)) {
+                hasFace = true;
+                subjX = det[0];
+                subjY = det[1];
+                subjW = det[2];
+                subjH = det[3];
+            } else {
+                // Empty scene / no subject -> keep photo 100% sharp (NO default round blur!)
+                return;
             }
         }
 
-        // 2. Fast 5x5 Joint Bilateral Filter guided by RGB edges -> snaps bokeh cleanly to hair & shoulders!
-        float[] mask = jointBilateralRefine(rawMask, srcPx, smallW, smallH);
+        float[] mask = new float[smallW * smallH];
+        boolean ok = PersonSegmenter.computeMask(
+                srcPx, smallW, smallH,
+                hasFace, hasManual,
+                subjX, subjY, subjW, subjH,
+                mask);
+        if (!ok) return;
 
-        // 3. Background-Weighted 2-Pass Separable Optical Blur (foreground NEVER bleeds halo into background!)
+        // Background-Weighted 2-Pass Separable Optical Blur (foreground NEVER bleeds halo into background!)
         float fFactor = Math.max(0.25f, Math.min(1.0f, (8.5f - meta.portraitFStop) / 7.1f));
-        int radius = Math.max(5, Math.round(7 + fFactor * 15));
+        int radius = Math.max(5, Math.round(7 + fFactor * 14));
         int[] blurredBg = weightedBackgroundBlur(srcPx, mask, smallW, smallH, radius);
         blurredBg = weightedBackgroundBlur(blurredBg, mask, smallW, smallH, Math.max(3, radius * 2 / 3));
 
-        // Pack final RGBA overlay (RGB = clean background bokeh, Alpha = smooth refined mask * fStop strength)
+        // Pack final RGBA overlay (RGB = clean background bokeh, Alpha = refined contour mask * fStop strength)
         float strength = Math.max(0.38f, Math.min(0.98f, fFactor * 0.97f));
         for (int i = 0; i < blurredBg.length; i++) {
             float m = mask[i];
@@ -441,79 +440,11 @@ public class PhotoPostProcessor {
 
         Bitmap bokehOverlay = Bitmap.createBitmap(smallW, smallH, Bitmap.Config.ARGB_8888);
         bokehOverlay.setPixels(blurredBg, 0, smallW, 0, 0, smallW, smallH);
-        smallSrc.recycle();
 
         Canvas outC = new Canvas(src);
         Paint compPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
         outC.drawBitmap(bokehOverlay, null, new Rect(0, 0, w, h), compPaint);
         bokehOverlay.recycle();
-    }
-
-    private static int samplePatchRgb(int[] px, int w, int h, int cx, int cy) {
-        int rSum = 0, gSum = 0, bSum = 0, cnt = 0;
-        for (int dy = -3; dy <= 3; dy += 2) {
-            int y = Math.max(0, Math.min(h - 1, cy + dy));
-            for (int dx = -3; dx <= 3; dx += 2) {
-                int x = Math.max(0, Math.min(w - 1, cx + dx));
-                int c = px[y * w + x];
-                rSum += (c >> 16) & 0xFF;
-                gSum += (c >> 8) & 0xFF;
-                bSum += c & 0xFF;
-                cnt++;
-            }
-        }
-        if (cnt == 0) return 0xFF808080;
-        return 0xFF000000 | ((rSum / cnt) << 16) | ((gSum / cnt) << 8) | (bSum / cnt);
-    }
-
-    private static float colorDist01(int c1, int c2) {
-        float dr = (((c1 >> 16) & 0xFF) - ((c2 >> 16) & 0xFF)) / 255f;
-        float dg = (((c1 >> 8) & 0xFF) - ((c2 >> 8) & 0xFF)) / 255f;
-        float db = ((c1 & 0xFF) - (c2 & 0xFF)) / 255f;
-        return (float) Math.sqrt(dr * dr + dg * dg + db * db);
-    }
-
-    private static float smoothstep(float edge0, float edge1, float x) {
-        float t = Math.max(0f, Math.min(1f, (x - edge0) / Math.max(1e-5f, edge1 - edge0)));
-        return t * t * (3f - 2f * t);
-    }
-
-    private static float[] jointBilateralRefine(float[] mask, int[] guideRgb, int w, int h) {
-        float[] out = new float[w * h];
-        final float invSigmaColor2 = 1f / (2f * 0.14f * 0.14f);
-        for (int y = 0; y < h; y++) {
-            int row = y * w;
-            for (int x = 0; x < w; x++) {
-                float centerM = mask[row + x];
-                // Skip pure interior / pure exterior for blazing speed
-                if (centerM <= 0.005f || centerM >= 0.995f) {
-                    out[row + x] = centerM;
-                    continue;
-                }
-                int c0 = guideRgb[row + x];
-                float r0 = ((c0 >> 16) & 0xFF) / 255f;
-                float g0 = ((c0 >> 8) & 0xFF) / 255f;
-                float b0 = (c0 & 0xFF) / 255f;
-                float wSum = 0f;
-                float mSum = 0f;
-                for (int dy = -2; dy <= 2; dy++) {
-                    int ny = Math.max(0, Math.min(h - 1, y + dy));
-                    int nRow = ny * w;
-                    for (int dx = -2; dx <= 2; dx++) {
-                        int nx = Math.max(0, Math.min(w - 1, x + dx));
-                        int cn = guideRgb[nRow + nx];
-                        float dr = (((cn >> 16) & 0xFF) / 255f) - r0;
-                        float dg = (((cn >> 8) & 0xFF) / 255f) - g0;
-                        float db = ((cn & 0xFF) / 255f) - b0;
-                        float colW = (float) Math.exp(-(dr * dr + dg * dg + db * db) * invSigmaColor2);
-                        wSum += colW;
-                        mSum += mask[nRow + nx] * colW;
-                    }
-                }
-                out[row + x] = wSum > 1e-4f ? (mSum / wSum) : centerM;
-            }
-        }
-        return out;
     }
 
     /** Background-weighted separable box blur: prevents foreground subject colors from bleeding into bokeh */

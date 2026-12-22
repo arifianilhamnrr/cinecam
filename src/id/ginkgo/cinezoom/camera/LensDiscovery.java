@@ -192,13 +192,61 @@ public class LensDiscovery {
 
         boolean supports24 = false;
         boolean supports30 = false;
+        boolean supports60 = false;
         Range<Integer>[] fpsRanges = cc.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
         if (fpsRanges != null) {
             for (Range<Integer> r : fpsRanges) {
                 if (r.getLower() == 24 && r.getUpper() == 24) supports24 = true;
                 if (r.getUpper() == 30) supports30 = true;
+                if (r.getUpper() >= 60) supports60 = true;
             }
         }
+
+        // Discover real hardware Constrained High-Speed Slow-Mo modes (e.g. 1280x720@120fps, 1920x1080@120fps)
+        boolean supportsHighSpeedCap = false;
+        if (caps != null) {
+            for (int c : caps) {
+                if (c == CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_CONSTRAINED_HIGH_SPEED_VIDEO) {
+                    supportsHighSpeedCap = true;
+                    break;
+                }
+            }
+        }
+        Size bestSlowMoSize = null;
+        Range<Integer> bestSlowMoRange = null;
+        int bestSlowMoFps = supports60 ? 60 : 30;
+        if (supportsHighSpeedCap) {
+            try {
+                Size[] hsSizes = map.getHighSpeedVideoSizes();
+                if (hsSizes != null) {
+                    int bestScore = -1;
+                    for (Size hs : hsSizes) {
+                        if (hs.getWidth() < 1280 || hs.getHeight() < 720) continue;
+                        Range<Integer>[] hsRanges = map.getHighSpeedVideoFpsRangesFor(hs);
+                        if (hsRanges == null) continue;
+                        for (Range<Integer> r : hsRanges) {
+                            int upper = r.getUpper();
+                            if (upper < 60) continue;
+                            // Prefer 120fps (clean 4x slow-mo at 30fps) at 1080p > 720p, or 240fps > 60fps;
+                            // strongly prefer locked [upper, upper] range for constant slow-mo speed!
+                            int fpsScore = (upper == 120) ? 300 : (upper >= 240 ? 280 : 180);
+                            int resScore = (hs.getWidth() >= 1920) ? 100 : 60;
+                            int lockedBonus = (r.getLower().equals(r.getUpper())) ? 40 : 0;
+                            int score = fpsScore + resScore + lockedBonus;
+                            if (score > bestScore) {
+                                bestScore = score;
+                                bestSlowMoSize = hs;
+                                bestSlowMoRange = r;
+                                bestSlowMoFps = upper;
+                            }
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "High-speed video probe skipped for camera " + id, e);
+            }
+        }
+        boolean hasConstrainedHs = (bestSlowMoSize != null && bestSlowMoRange != null);
 
         Boolean flashObj = cc.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
         boolean supportsFlash = flashObj != null && flashObj;
@@ -234,9 +282,20 @@ public class LensDiscovery {
             if (bestRaw == null) supportsRaw = false;
         }
 
+        if (!hasConstrainedHs && supports60) {
+            bestSlowMoSize = best1080;
+            bestSlowMoRange = new Range<>(60, 60);
+            bestSlowMoFps = 60;
+        }
+
+        Log.i(TAG, "Cam " + id + ": 4K=" + supports4K + " 60fps=" + supports60
+                + " HS=" + hasConstrainedHs
+                + (bestSlowMoSize != null ? (" " + bestSlowMoSize + "@" + bestSlowMoFps + "fps") : ""));
+
         return new CameraProfile(
                 id, facing, focal, maxDig, minZoom, maxZoom, hwLevel, orient,
-                hwEis, supportsRaw, supportsManual, supports4K, supports24, supports30, supportsFlash,
+                hwEis, supportsRaw, supportsManual, supports4K, supports24, supports30, supports60, supportsFlash,
+                hasConstrainedHs, bestSlowMoSize, bestSlowMoRange, bestSlowMoFps,
                 isoRange, expRange, evRange, evStep, minFocus,
                 best1080, best4K, best12Mp, bestHighRes, bestRaw);
     }

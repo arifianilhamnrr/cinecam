@@ -46,6 +46,7 @@ public class VideoRecorder {
     private long recordStartNs = 0L;
     private int actualWidth = 1080;
     private int actualHeight = 1920;
+    private boolean landscapeRotated = false;
 
     public VideoRecorder(Context context) {
         this.context = context;
@@ -60,23 +61,39 @@ public class VideoRecorder {
 
         int encW = width;
         int encH = height;
+        landscapeRotated = false;
+        int finalOrientHint = orientationHint;
         try {
             MediaCodecInfo.VideoCapabilities vc = videoCodec.getCodecInfo().getCapabilitiesForType(mime).getVideoCapabilities();
             if (!vc.isSizeSupported(encW, encH)) {
-                Log.w(TAG, "Encoder does not support " + encW + "x" + encH + ", falling back to 1080x1920");
-                encW = 1080;
-                encH = 1920;
+                // Hardware encoders (e.g. Snapdragon 665 4K) often support 3840x2160 landscape but reject 2160x3840 portrait!
+                if (encW < encH && vc.isSizeSupported(encH, encW)) {
+                    int tmp = encW;
+                    encW = encH;
+                    encH = tmp;
+                    landscapeRotated = true;
+                    finalOrientHint = (orientationHint + 90) % 360;
+                    Log.i(TAG, "Encoder requires landscape for " + width + "x" + height
+                            + " -> using " + encW + "x" + encH + " orientHint=" + finalOrientHint);
+                } else {
+                    Log.w(TAG, "Encoder does not support " + encW + "x" + encH + ", falling back to 1080x1920");
+                    encW = 1080;
+                    encH = 1920;
+                }
             }
         } catch (Exception ignored) {
         }
         actualWidth = encW;
         actualHeight = encH;
 
+        int maxDim = Math.max(encW, encH);
         int bitrate;
-        if (encW >= 3800 || encH >= 3800) {
-            bitrate = (codecMode == AppSettings.CODEC_HEVC) ? 32_000_000 : 42_000_000;
+        if (maxDim >= 3800) {
+            bitrate = (codecMode == AppSettings.CODEC_HEVC) ? 34_000_000 : 45_000_000;
+        } else if (maxDim <= 1300) {
+            bitrate = (codecMode == AppSettings.CODEC_HEVC) ? 10_000_000 : 14_000_000;
         } else {
-            bitrate = (fps <= 24) ? 16_000_000 : 19_000_000;
+            bitrate = (fps <= 24) ? 16_000_000 : 20_000_000;
             if (codecMode == AppSettings.CODEC_HEVC) bitrate = (int) (bitrate * 0.78f);
         }
 
@@ -91,7 +108,7 @@ public class VideoRecorder {
         videoCodec.start();
 
         muxer = new MediaMuxer(pendingFile.pfd.getFileDescriptor(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
-        muxer.setOrientationHint(orientationHint);
+        muxer.setOrientationHint(finalOrientHint);
 
         videoTrackIndex = -1;
         audioTrackIndex = -1;
@@ -360,5 +377,9 @@ public class VideoRecorder {
 
     public int getActualHeight() {
         return actualHeight;
+    }
+
+    public boolean isLandscapeRotated() {
+        return landscapeRotated;
     }
 }

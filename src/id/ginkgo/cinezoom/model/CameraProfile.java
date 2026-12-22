@@ -19,7 +19,14 @@ public class CameraProfile {
     public final boolean supports4KVideo;
     public final boolean supports24Fps;
     public final boolean supports30Fps;
+    public final boolean supports60Fps;
     public final boolean supportsFlash;
+
+    // Hardware High-Speed Slow-Motion capabilities (e.g. 720p@120fps / 1080p@120fps / 720p@240fps)
+    public final boolean supportsConstrainedHighSpeed;
+    public final Size bestSlowMoSize;
+    public final Range<Integer> bestSlowMoFpsRange;
+    public final int slowMoCaptureFps;
 
     public final Range<Integer> isoRange;
     public final Range<Long> exposureTimeRangeNs;
@@ -48,7 +55,12 @@ public class CameraProfile {
             boolean supports4KVideo,
             boolean supports24Fps,
             boolean supports30Fps,
+            boolean supports60Fps,
             boolean supportsFlash,
+            boolean supportsConstrainedHighSpeed,
+            Size bestSlowMoSize,
+            Range<Integer> bestSlowMoFpsRange,
+            int slowMoCaptureFps,
             Range<Integer> isoRange,
             Range<Long> exposureTimeRangeNs,
             Range<Integer> evRange,
@@ -73,7 +85,12 @@ public class CameraProfile {
         this.supports4KVideo = supports4KVideo;
         this.supports24Fps = supports24Fps;
         this.supports30Fps = supports30Fps;
+        this.supports60Fps = supports60Fps;
         this.supportsFlash = supportsFlash;
+        this.supportsConstrainedHighSpeed = supportsConstrainedHighSpeed;
+        this.bestSlowMoSize = bestSlowMoSize;
+        this.bestSlowMoFpsRange = bestSlowMoFpsRange;
+        this.slowMoCaptureFps = slowMoCaptureFps;
         this.isoRange = isoRange;
         this.exposureTimeRangeNs = exposureTimeRangeNs;
         this.evRange = evRange;
@@ -88,5 +105,10 @@ public class CameraProfile {
 
     public boolean supportsHighResPhoto() {
         return bestPhotoHighRes != null;
+    }
+
+    public boolean supportsRealHighFpsSlowMo() {
+        return (supportsConstrainedHighSpeed && bestSlowMoSize != null && slowMoCaptureFps >= 60)
+                || supports60Fps;
     }
 }

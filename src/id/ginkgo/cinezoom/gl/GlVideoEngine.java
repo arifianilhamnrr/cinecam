@@ -98,18 +98,19 @@ public class GlVideoEngine {
             "  gl_FragColor = vec4(acc / max(0.001, wSum), 1.0);\n" +
             "}\n";
 
-    // Main camera composition shader (Live + Lens-Swap Crossfade + Natural Cinematic Depth Bokeh + Preview Focus Peaking)
+    // Main camera composition shader (Live + Lens-Swap Crossfade + Real Person-Following Segmentation Bokeh + Leica + Peaking)
     private static final String FRAGMENT_SHADER_MAIN =
             "#extension GL_OES_EGL_image_external : require\n" +
             "precision mediump float;\n" +
             "uniform samplerExternalOES uLiveTex;\n" +
             "uniform sampler2D uFrozenTex;\n" +
             "uniform sampler2D uBokehTex;\n" +
+            "uniform sampler2D uMaskTex;\n" +
             "uniform float uFrozenMix;\n" +
             "uniform float uPeaking;\n" +
             "uniform float uBokehStrength;\n" +
-            "uniform float uIsPortraitFace;\n" +
-            "uniform vec4 uSubjectRect;\n" +
+            "uniform float uRotateEnc90;\n" +
+            "uniform float uFlipMaskX;\n" +
             "uniform float uLeicaFilter;\n" +
             "uniform vec2 uTexelStep;\n" +
             "varying vec2 vTexOes;\n" +
@@ -130,11 +131,9 @@ public class GlVideoEngine {
             "  } else if (mode < 2.5) {\n" +
             "    // 2: LEICA AUTHENTIC (filmic S-curve deep shadows, restrained natural color, cool shadow/warm highlight split, optical vignette)\n" +
             "    vec3 sat = mix(vec3(l), c, 0.89);\n" +
-            "    // Filmic S-curve toe & shoulder for Leica M-style micro-contrast\n" +
             "    vec3 sCurve = sat * sat * (3.0 - 2.0 * sat);\n" +
             "    sat = mix(sat, sCurve, 0.36);\n" +
             "    sat = clamp((sat - 0.48) * 1.16 + 0.43, 0.0, 1.0);\n" +
-            "    // Subtle cool shadows + warm ivory highlights\n" +
             "    vec3 shTint = vec3(-0.014, 0.002, 0.016) * (1.0 - smoothstep(0.0, 0.45, l));\n" +
             "    vec3 hlTint = vec3(0.022, 0.008, -0.018) * smoothstep(0.52, 1.0, l);\n" +
             "    sat = clamp(sat + shTint + hlTint, 0.0, 1.0);\n" +
@@ -159,60 +158,17 @@ public class GlVideoEngine {
             "    vec4 frz = texture2D(uFrozenTex, vTexFrozen);\n" +
             "    col = mix(live, frz, uFrozenMix);\n" +
             "  }\n" +
-            "  if (uBokehStrength > 0.01 && uFrozenMix < 0.5) {\n" +
-            "    float blurMask;\n" +
-            "    if (uIsPortraitFace > 0.5) {\n" +
-            "      // Anatomical Person Silhouette (Head+Hair + Neck + Shoulders/Torso extending cleanly to bottom edge)\n" +
-            "      vec2 headCenter = vec2(uSubjectRect.x, min(0.96, uSubjectRect.y + uSubjectRect.w * 0.08));\n" +
-            "      vec2 headRad = max(vec2(0.11, 0.085), vec2(uSubjectRect.z * 1.18, uSubjectRect.w * 1.38));\n" +
-            "      float distHead = length((vScreenUv - headCenter) / headRad);\n" +
-            "      // Neck bridge\n" +
-            "      vec2 neckCenter = vec2(uSubjectRect.x, uSubjectRect.y - uSubjectRect.w * 0.95);\n" +
-            "      vec2 neckRad = vec2(headRad.x * 0.68, headRad.y * 0.85);\n" +
-            "      float distNeck = length((vScreenUv - neckCenter) / neckRad);\n" +
-            "      // Full shoulders & body extending all the way down to bottom of frame (y <= shoulderTop)\n" +
-            "      float shoulderTop = uSubjectRect.y - uSubjectRect.w * 0.82;\n" +
-            "      float belowShoulder = max(0.0, shoulderTop - vScreenUv.y);\n" +
-            "      float bodyHalfW = mix(headRad.x * 1.78, headRad.x * 2.45, clamp(belowShoulder * 2.4, 0.0, 1.0));\n" +
-            "      float dxBody = abs(vScreenUv.x - uSubjectRect.x) / max(0.18, bodyHalfW);\n" +
-            "      float dyTop = max(0.0, vScreenUv.y - shoulderTop) / max(0.08, headRad.y * 0.85);\n" +
-            "      float distBody = length(vec2(dxBody, dyTop));\n" +
-            "      float geoDist = min(min(distHead, distNeck), distBody);\n" +
-            "      // Tight sharp core (<0.86) and smooth outer background (>1.42)\n" +
-            "      float baseMask = smoothstep(0.84, 1.44, geoDist);\n" +
-            "      // Real-time Edge-Aware Color-Affinity Refinement inside the transition band\n" +
-            "      if (baseMask > 0.04 && baseMask < 0.96) {\n" +
-            "        vec2 uvFace = clamp(uSubjectRect.xy, vec2(0.05), vec2(0.95));\n" +
-            "        vec2 uvHair = clamp(vec2(uSubjectRect.x, uSubjectRect.y + uSubjectRect.w * 0.72), vec2(0.05), vec2(0.95));\n" +
-            "        vec2 uvTorso = clamp(vec2(uSubjectRect.x, uSubjectRect.y - uSubjectRect.w * 1.90), vec2(0.05), vec2(0.95));\n" +
-            "        vec3 cFace = texture2D(uBokehTex, uvFace).rgb;\n" +
-            "        vec3 cHair = texture2D(uBokehTex, uvHair).rgb;\n" +
-            "        vec3 cTorso = texture2D(uBokehTex, uvTorso).rgb;\n" +
-            "        float dCol = min(length(col.rgb - cFace), min(length(col.rgb - cHair), length(col.rgb - cTorso)));\n" +
-            "        // Pixels similar to subject stay sharp; high-contrast background pixels drop sharply into blur\n" +
-            "        float fgAffinity = 1.0 - smoothstep(0.14, 0.42, dCol);\n" +
-            "        baseMask = clamp(baseMask + (0.45 - fgAffinity) * 0.65 * (1.0 - abs(baseMask - 0.5) * 2.0), 0.0, 1.0);\n" +
-            "      }\n" +
-            "      blurMask = baseMask;\n" +
-            "    } else {\n" +
-            "      // Rack-focus tapped object plane with color-affinity edge preservation\n" +
-            "      vec2 objRad = max(vec2(0.20, 0.16), vec2(uSubjectRect.z * 1.45, uSubjectRect.w * 1.35));\n" +
-            "      float geoDist = length((vScreenUv - uSubjectRect.xy) / objRad);\n" +
-            "      float baseMask = smoothstep(0.76, 1.55, geoDist);\n" +
-            "      if (baseMask > 0.04 && baseMask < 0.96) {\n" +
-            "        vec3 cObj = texture2D(uBokehTex, clamp(uSubjectRect.xy, vec2(0.05), vec2(0.95))).rgb;\n" +
-            "        float fgAffinity = 1.0 - smoothstep(0.15, 0.45, length(col.rgb - cObj));\n" +
-            "        baseMask = clamp(baseMask + (0.42 - fgAffinity) * 0.58 * (1.0 - abs(baseMask - 0.5) * 2.0), 0.0, 1.0);\n" +
-            "      }\n" +
-            "      blurMask = baseMask;\n" +
-            "    }\n" +
-            "    blurMask = clamp(blurMask * blurMask * (3.0 - 2.0 * blurMask) * uBokehStrength, 0.0, 1.0);\n" +
+            "  vec2 uprightUv = (uRotateEnc90 > 0.5) ? vec2(vScreenUv.y, 1.0 - vScreenUv.x) : vScreenUv;\n" +
+            "  if (uBokehStrength > 0.005 && uFrozenMix < 0.5) {\n" +
+            "    vec2 mapUv = (uFlipMaskX > 0.5) ? vec2(1.0 - uprightUv.x, uprightUv.y) : uprightUv;\n" +
+            "    float blurMask = texture2D(uMaskTex, mapUv).r;\n" +
+            "    blurMask = clamp(blurMask * uBokehStrength, 0.0, 1.0);\n" +
             "    if (blurMask > 0.005) {\n" +
-            "      vec4 bokeh = texture2D(uBokehTex, vTexFrozen);\n" +
+            "      vec4 bokeh = texture2D(uBokehTex, mapUv);\n" +
             "      col = mix(col, bokeh, blurMask);\n" +
             "    }\n" +
             "  }\n" +
-            "  col.rgb = applyLeicaColor(col.rgb, uLeicaFilter, vScreenUv);\n" +
+            "  col.rgb = applyLeicaColor(col.rgb, uLeicaFilter, uprightUv);\n" +
             "  if (uPeaking > 0.5) {\n" +
             "    float lC = luma(col.rgb);\n" +
             "    float lR = luma(texture2D(uLiveTex, vTexOes + vec2(uTexelStep.x, 0.0)).rgb);\n" +
@@ -335,9 +291,15 @@ public class GlVideoEngine {
         }
     }
 
+    public interface FallbackFaceListener {
+        void onFallbackFaceChanged(boolean hasFace, float normX, float normY, float normW, float normH);
+    }
+
     private final GyroStabilizer gyroStabilizer;
     private HandlerThread glThread;
     private Handler glHandler;
+    private HandlerThread segThread;
+    private Handler segHandler;
 
     private EglCore eglCore;
     private EGLSurface previewEglSurface;
@@ -352,7 +314,7 @@ public class GlVideoEngine {
     private boolean frontMirrored = false;
 
     private int oesTexId = 0;
-    private SurfaceTexture cameraSurfaceTexture;
+    private volatile SurfaceTexture cameraSurfaceTexture;
     private Surface cameraSurface;
     private boolean hasFrame = false;
 
@@ -360,13 +322,16 @@ public class GlVideoEngine {
     // 1. frozenTex (lens-swap crossfade)
     // 2. sharpBackdropTex (display-aligned sharp preview backdrop for blur & Liquid Glass refraction)
     // 3. blurTexA + blurTexB (2-pass smooth separable optical blur for Cinematic Bokeh AND Liquid Glass!)
+    // 4. segTex + maskTex (96x128 live frame readback + real PersonSegmenter edge-preserving matte!)
     private int fboFrozenId = 0, frozenTexId = 0;
     private int fboSharpId = 0, sharpTexId = 0;
     private int fboBlurAId = 0, blurTexAId = 0;
     private int fboBlurBId = 0, blurTexBId = 0;
+    private int fboSegId = 0, segTexId = 0, maskTexId = 0;
 
     private static final int FROZEN_W = 720, FROZEN_H = 1280;
     private static final int BLUR_W = 360, BLUR_H = 640;
+    private static final int SEG_W = 96, SEG_H = 128;
 
     private int mainProgram = 0;
     private int fboProgram = 0;
@@ -379,7 +344,7 @@ public class GlVideoEngine {
     private final float[] frozenMatrix = new float[16];
     private final float[] identityMatrix = new float[16];
 
-    // Lens transition state (bidirectional FOV-matched optical crossfade)
+    // Lens transition + Ultrawide GPU zoom state (smooth gradual 0.6x -> 0.7x -> 0.8x -> 0.9x -> 1.0x!)
     private boolean waitingForNewLensFrame = false;
     private boolean newLensSignaled = false;
     private int settleFramesRemaining = 0;
@@ -387,37 +352,66 @@ public class GlVideoEngine {
     private long crossfadeStartMs = 0L;
     private static final long CROSSFADE_DURATION_MS = 220L;
     private float frozenBaseGlobalZoom = 1.0f;
+    private float frozenSourceScale = 1.0f;
     private volatile float liveGlobalZoom = 1.0f;
     private volatile float appliedIspGlobalZoom = 1.0f;
+    private volatile boolean activeLensIsUltrawide = false;
+    private volatile float ultrawideBaseZoom = 0.6f;
 
     // Focus peaking, Leica real-time color grading & iOS 27 Liquid Glass transparency slider
     private volatile boolean focusPeakingActive = false;
     private volatile int leicaFilterMode = 0;
     private volatile float liquidGlassTint = 0.50f;
 
-    // Cinematic Mode bokeh state
+    // Real Person-Following Cinematic / Portrait Bokeh state (top-left origin normalized coords)
     private volatile boolean cinematicBokehEnabled = false;
     private volatile float cinematicFStop = 2.0f;
     private volatile float targetCineX = 0.5f;
-    private volatile float targetCineY = 0.55f;
-    private volatile float targetCineRx = 0.24f;
-    private volatile float targetCineRy = 0.22f;
+    private volatile float targetCineY = 0.45f;
+    private volatile float targetCineW = 0.28f;
+    private volatile float targetCineH = 0.25f;
     private volatile boolean targetIsFace = false;
-    private float curCineX = 0.5f, curCineY = 0.55f, curCineRx = 0.24f, curCineRy = 0.22f;
+    private volatile boolean targetIsManualSubject = false;
+    private volatile FallbackFaceListener fallbackFaceListener;
+
+    private ByteBuffer segReadBuf;
+    private final byte[] segWorkRgba = new byte[SEG_W * SEG_H * 4];
+    private final int[] segArgb = new int[SEG_W * SEG_H];
+    private final float[] segRawMask = new float[SEG_W * SEG_H];
+    private final float[] segEmaMask = new float[SEG_W * SEG_H];
+    private final byte[] segUploadBytes = new byte[SEG_W * SEG_H * 4];
+    private ByteBuffer maskUploadBuf;
+    private final Object maskLock = new Object();
+    private volatile boolean segInFlight = false;
+    private volatile boolean maskNeedsUpload = false;
+    private volatile boolean segHasValidMask = false;
+    private boolean segHadMaskPrev = false;
+    private int segFrameTick = 0;
+    private long lastFallbackCheckMs = 0L;
+    private long lastFallbackSeenMs = 0L;
+    private final float[] fallbackFaceRect = new float[]{0.5f, 0.45f, 0.28f, 0.25f};
+    private boolean fallbackFaceActive = false;
+    private float curBokehAlpha = 0f;
 
     // QWEA0 Liquid Glass shapes rendered on Preview
     private volatile GlassShape[] glassShapes = new GlassShape[0];
 
-    // Encoder state (supports normal, Time-Lapse frame decimation, and Slo-Mo PTS scaling)
+    // Encoder state (supports normal, True 4K landscape -90deg rotation, Time-Lapse, and True High-Speed Slo-Mo!)
     private Runnable onEncoderFrameRendered;
     private long recordingStartNs = 0L;
     private long lastEncoderWallNs = 0L;
     private long lastEncoderPtsNs = -1L;
+    private long lastPreviewRenderNs = 0L;
     private int targetEncoderFps = 30;
-    private int timeLapseStride = 1;      // >1 for Time-Lapse (capture 1 of every N frames)
+    private int timeLapseStride = 1;       // >1 for Time-Lapse (capture 1 of every N frames)
     private int timeLapseFrameCounter = 0;
     private long encodedFrameCount = 0L;
-    private float slowMoTimeScale = 1.0f; // >1.0f for Slo-Mo (e.g. 2.0f or 4.0f)
+    private float slowMoTimeScale = 1.0f;  // fallback PTS multiplier when sensor only supports 30fps
+    private boolean trueHighSpeedSlowMo = false;
+    private int slowMoFrameSkip = 1;       // e.g. 1 for 120fps->4x@30fps, 2 for 120fps->2x@30fps
+    private float slowMoPtsMultiplier = 1.0f;
+    private int slowMoIncomingCounter = 0;
+    private boolean encoderRotateLandscape90 = false;
     private boolean bridgeTickerRunning = false;
 
     private final Runnable bridgeTickRunnable = new Runnable() {
@@ -442,9 +436,19 @@ public class GlVideoEngine {
                 .asFloatBuffer();
         quadBuf.put(FULL_QUAD);
         quadBuf.position(0);
+        segReadBuf = ByteBuffer.allocateDirect(SEG_W * SEG_H * 4).order(ByteOrder.nativeOrder());
+        maskUploadBuf = ByteBuffer.allocateDirect(SEG_W * SEG_H * 4).order(ByteOrder.nativeOrder());
+    }
+
+    public void setFallbackFaceListener(FallbackFaceListener listener) {
+        this.fallbackFaceListener = listener;
     }
 
     public void start(SurfaceReadyCallback callback) {
+        segThread = new HandlerThread("CineZoomSeg");
+        segThread.start();
+        segHandler = new Handler(segThread.getLooper());
+
         glThread = new HandlerThread("CineZoomGL");
         glThread.start();
         glHandler = new Handler(glThread.getLooper());
@@ -505,10 +509,21 @@ public class GlVideoEngine {
     }
 
     public void updateCameraGeometry(int bufWidth, int bufHeight, boolean isFront) {
+        int safeW = Math.max(1, bufWidth);
+        int safeH = Math.max(1, bufHeight);
+        // Set default buffer size immediately (SurfaceTexture.setDefaultBufferSize is thread-safe)
+        // so CameraConstrainedHighSpeedCaptureSession sees exact 1280x720 before createCaptureSession!
+        SurfaceTexture st = cameraSurfaceTexture;
+        if (st != null) {
+            try {
+                st.setDefaultBufferSize(safeW, safeH);
+            } catch (Exception ignored) {
+            }
+        }
         if (glHandler == null) return;
         glHandler.post(() -> {
-            cameraBufW = Math.max(1, bufWidth);
-            cameraBufH = Math.max(1, bufHeight);
+            cameraBufW = safeW;
+            cameraBufH = safeH;
             frontMirrored = isFront;
             if (cameraSurfaceTexture != null) {
                 cameraSurfaceTexture.setDefaultBufferSize(cameraBufW, cameraBufH);
@@ -517,11 +532,20 @@ public class GlVideoEngine {
     }
 
     public void attachEncoderSurface(Surface encoderSurface, int width, int height, int fps, long recordEpochNs, Runnable onFrameDrained) {
-        attachEncoderSurface(encoderSurface, width, height, fps, recordEpochNs, 1, 1.0f, onFrameDrained);
+        attachEncoderSurface(encoderSurface, width, height, fps, recordEpochNs, 1, 1.0f, false, false, 1, 1.0f, onFrameDrained);
     }
 
     public void attachEncoderSurface(Surface encoderSurface, int width, int height, int fps, long recordEpochNs,
                                      int timeLapseEveryN, float slowMoScale, Runnable onFrameDrained) {
+        attachEncoderSurface(encoderSurface, width, height, fps, recordEpochNs,
+                timeLapseEveryN, slowMoScale, false, false, 1, 1.0f, onFrameDrained);
+    }
+
+    public void attachEncoderSurface(Surface encoderSurface, int width, int height, int fps, long recordEpochNs,
+                                     int timeLapseEveryN, float slowMoScale,
+                                     boolean rotateLandscape90, boolean highSpeedSlowMo,
+                                     int hsFrameSkip, float hsPtsMultiplier,
+                                     Runnable onFrameDrained) {
         if (glHandler == null) return;
         glHandler.post(() -> {
             detachEncoderInternal();
@@ -531,6 +555,11 @@ public class GlVideoEngine {
                 targetEncoderFps = Math.max(24, fps);
                 timeLapseStride = Math.max(1, timeLapseEveryN);
                 slowMoTimeScale = Math.max(1.0f, slowMoScale);
+                encoderRotateLandscape90 = rotateLandscape90;
+                trueHighSpeedSlowMo = highSpeedSlowMo;
+                slowMoFrameSkip = Math.max(1, hsFrameSkip);
+                slowMoPtsMultiplier = Math.max(0.5f, hsPtsMultiplier);
+                slowMoIncomingCounter = 0;
                 timeLapseFrameCounter = 0;
                 encodedFrameCount = 0L;
                 onEncoderFrameRendered = onFrameDrained;
@@ -584,6 +613,8 @@ public class GlVideoEngine {
             eglCore.destroySurface(encoderEglSurface);
             encoderEglSurface = null;
         }
+        encoderRotateLandscape90 = false;
+        trueHighSpeedSlowMo = false;
         onEncoderFrameRendered = null;
     }
 
@@ -595,6 +626,11 @@ public class GlVideoEngine {
         this.appliedIspGlobalZoom = Math.max(0.5f, appliedGlobalZoom);
     }
 
+    public void setUltrawideZoomState(boolean isUltrawide, float uwBase) {
+        this.activeLensIsUltrawide = isUltrawide;
+        this.ultrawideBaseZoom = Math.max(0.4f, uwBase);
+    }
+
     public void setLiquidGlassTint(float level) {
         this.liquidGlassTint = Math.max(0f, Math.min(1f, level));
     }
@@ -603,13 +639,16 @@ public class GlVideoEngine {
         this.glassShapes = (shapes != null) ? shapes : new GlassShape[0];
     }
 
-    public void beginLensTransition(float currentGlobalZoom) {
+    public void beginLensTransition(float currentGlobalZoom, boolean fromUltrawide) {
         if (glHandler == null) return;
         glHandler.post(() -> {
             if (hasFrame) {
                 captureLiveFrameToFbo(fboFrozenId, FROZEN_W, FROZEN_H, identityMatrix);
             }
             frozenBaseGlobalZoom = Math.max(0.5f, currentGlobalZoom);
+            frozenSourceScale = fromUltrawide
+                    ? Math.max(1.0f, Math.min(4.0f, frozenBaseGlobalZoom / Math.max(0.4f, ultrawideBaseZoom)))
+                    : 1.0f;
             liveGlobalZoom = frozenBaseGlobalZoom;
             waitingForNewLensFrame = true;
             newLensSignaled = false;
@@ -643,14 +682,24 @@ public class GlVideoEngine {
     public void setCinematicBokeh(boolean enabled, float fStop) {
         this.cinematicBokehEnabled = enabled;
         this.cinematicFStop = Math.max(1.4f, Math.min(8.0f, fStop));
+        if (!enabled) {
+            this.segHasValidMask = false;
+            this.fallbackFaceActive = false;
+            this.curBokehAlpha = 0f;
+        }
     }
 
-    public void setCinematicSubject(float screenNormX, float screenNormY, float normW, float normH, boolean isPortraitFace) {
+    public void setCinematicSubject(float screenNormX, float screenNormY, float normW, float normH,
+                                    boolean isPortraitFace, boolean isManualTap) {
         this.targetCineX = Math.max(0.05f, Math.min(0.95f, screenNormX));
-        this.targetCineY = Math.max(0.05f, Math.min(0.95f, 1.0f - screenNormY));
-        this.targetCineRx = Math.max(0.14f, Math.min(0.45f, normW * 0.65f));
-        this.targetCineRy = Math.max(0.14f, Math.min(0.42f, normH * 0.68f));
+        this.targetCineY = Math.max(0.05f, Math.min(0.95f, screenNormY));
+        this.targetCineW = Math.max(0.14f, Math.min(0.65f, normW));
+        this.targetCineH = Math.max(0.14f, Math.min(0.55f, normH));
         this.targetIsFace = isPortraitFace;
+        this.targetIsManualSubject = isManualTap;
+        if (isPortraitFace || isManualTap) {
+            this.fallbackFaceActive = false;
+        }
     }
 
     public void release() {
@@ -688,6 +737,11 @@ public class GlVideoEngine {
         glThread.quitSafely();
         glThread = null;
         glHandler = null;
+        if (segThread != null) {
+            segThread.quitSafely();
+            segThread = null;
+            segHandler = null;
+        }
     }
 
     private void onCameraFrameAvailable() {
@@ -731,6 +785,140 @@ public class GlVideoEngine {
         return 0f;
     }
 
+    private void dispatchAsyncSegmentation() {
+        if (segHandler == null || segInFlight || !hasFrame) return;
+        // Capture preview-aligned upright live frame into tiny 96x128 FBO and read back (~49KB, <0.3ms)
+        buildSingleMatrix(liveMatrix, previewW, previewH, frontMirrored, computeLiveMicroZoomScale(), false);
+        captureLiveFrameToFbo(fboSegId, SEG_W, SEG_H, liveMatrix);
+
+        eglCore.makeDummyCurrent();
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboSegId);
+        segReadBuf.position(0);
+        GLES20.glReadPixels(0, 0, SEG_W, SEG_H, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, segReadBuf);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+
+        segReadBuf.position(0);
+        segReadBuf.get(segWorkRgba);
+        segInFlight = true;
+
+        final boolean halFace = targetIsFace;
+        final boolean manualTap = targetIsManualSubject;
+        final float sx = targetCineX;
+        final float sy = targetCineY;
+        final float sw = targetCineW;
+        final float sh = targetCineH;
+
+        segHandler.post(() -> {
+            try {
+                // Flip GL bottom-up RGBA -> top-left upright ARGB_8888
+                for (int y = 0; y < SEG_H; y++) {
+                    int srcRow = (SEG_H - 1 - y) * SEG_W * 4;
+                    int dstRow = y * SEG_W;
+                    for (int x = 0; x < SEG_W; x++) {
+                        int off = srcRow + x * 4;
+                        int r = segWorkRgba[off] & 0xFF;
+                        int g = segWorkRgba[off + 1] & 0xFF;
+                        int b = segWorkRgba[off + 2] & 0xFF;
+                        segArgb[dstRow + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                    }
+                }
+
+                boolean effFace = halFace;
+                boolean effManual = manualTap;
+                float effX = sx, effY = sy, effW = sw, effH = sh;
+
+                // Lightweight CPU FaceDetector fallback (~4Hz) if HAL didn't report a face & user didn't tap
+                if (!effFace && !effManual) {
+                    long nowMs = SystemClock.uptimeMillis();
+                    if (nowMs - lastFallbackCheckMs >= 240L) {
+                        lastFallbackCheckMs = nowMs;
+                        float[] det = new float[4];
+                        if (PersonSegmenter.detectFace(segArgb, SEG_W, SEG_H, det)) {
+                            fallbackFaceRect[0] = det[0];
+                            fallbackFaceRect[1] = det[1];
+                            fallbackFaceRect[2] = det[2];
+                            fallbackFaceRect[3] = det[3];
+                            lastFallbackSeenMs = nowMs;
+                            if (!fallbackFaceActive) {
+                                fallbackFaceActive = true;
+                            }
+                            FallbackFaceListener fl = fallbackFaceListener;
+                            if (fl != null) fl.onFallbackFaceChanged(true, det[0], det[1], det[2], det[3]);
+                        } else if (fallbackFaceActive && (nowMs - lastFallbackSeenMs) > 650L) {
+                            fallbackFaceActive = false;
+                            FallbackFaceListener fl = fallbackFaceListener;
+                            if (fl != null) fl.onFallbackFaceChanged(false, 0.5f, 0.45f, 0.28f, 0.25f);
+                        }
+                    }
+                    if (fallbackFaceActive) {
+                        effFace = true;
+                        effX = fallbackFaceRect[0];
+                        effY = fallbackFaceRect[1];
+                        effW = fallbackFaceRect[2];
+                        effH = fallbackFaceRect[3];
+                    }
+                }
+
+                boolean hasMask = PersonSegmenter.computeMask(
+                        segArgb, SEG_W, SEG_H,
+                        effFace, effManual,
+                        effX, effY, effW, effH,
+                        segRawMask);
+
+                if (hasMask) {
+                    float blend = segHadMaskPrev ? 0.42f : 1.0f;
+                    for (int i = 0; i < segRawMask.length; i++) {
+                        segEmaMask[i] += (segRawMask[i] - segEmaMask[i]) * blend;
+                    }
+                    segHadMaskPrev = true;
+                    segHasValidMask = true;
+                } else {
+                    for (int i = 0; i < segEmaMask.length; i++) {
+                        segEmaMask[i] = 0f;
+                    }
+                    segHadMaskPrev = false;
+                    segHasValidMask = false;
+                }
+
+                // Pack top-left mask back into GL bottom-up RGBA buffer
+                synchronized (maskLock) {
+                    for (int y = 0; y < SEG_H; y++) {
+                        int srcRow = (SEG_H - 1 - y) * SEG_W;
+                        int dstRow = y * SEG_W * 4;
+                        for (int x = 0; x < SEG_W; x++) {
+                            int v = Math.max(0, Math.min(255, Math.round(segEmaMask[srcRow + x] * 255f)));
+                            byte bv = (byte) v;
+                            int off = dstRow + x * 4;
+                            segUploadBytes[off] = bv;
+                            segUploadBytes[off + 1] = bv;
+                            segUploadBytes[off + 2] = bv;
+                            segUploadBytes[off + 3] = (byte) 255;
+                        }
+                    }
+                    maskNeedsUpload = true;
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "Async segmentation failed", t);
+            } finally {
+                segInFlight = false;
+            }
+        });
+    }
+
+    private void uploadPendingMaskIfNeeded() {
+        if (!maskNeedsUpload || maskTexId == 0) return;
+        synchronized (maskLock) {
+            maskUploadBuf.position(0);
+            maskUploadBuf.put(segUploadBytes);
+            maskUploadBuf.position(0);
+            maskNeedsUpload = false;
+        }
+        eglCore.makeDummyCurrent();
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexId);
+        GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, SEG_W, SEG_H,
+                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, maskUploadBuf);
+    }
+
     private void renderAllOutputs(long nowNs) {
         if (!hasFrame || eglCore == null) return;
 
@@ -738,55 +926,57 @@ public class GlVideoEngine {
         GlassShape[] activeGlass = glassShapes;
         boolean needGlass = (previewEglSurface != null && activeGlass != null && activeGlass.length > 0);
 
-        if (cinematicBokehEnabled) {
-            curCineX += (targetCineX - curCineX) * 0.16f;
-            curCineY += (targetCineY - curCineY) * 0.16f;
-            curCineRx += (targetCineRx - curCineRx) * 0.14f;
-            curCineRy += (targetCineRy - curCineRy) * 0.14f;
+        // During 120fps/240fps hardware Slo-Mo capture, pace preview at ~60fps while letting encoder record ALL frames!
+        boolean doPreview = previewEglSurface != null;
+        if (doPreview && trueHighSpeedSlowMo && encoderEglSurface != null) {
+            if ((nowNs - lastPreviewRenderNs) < 14_000_000L) {
+                doPreview = false;
+            }
         }
 
-        // Shared 2-Pass Separable Smooth Blur (zero ghosting!) for BOTH Cinematic Bokeh & Liquid Glass UI!
-        if ((cinematicBokehEnabled && frozenMix < 0.5f) || needGlass) {
-            // 1. Capture display-aligned live frame into sharpTexId (360x640)
-            //    When Cinematic Bokeh is ON, capture with identityMatrix so vTexFrozen aligns for both preview & encoder!
-            buildSingleMatrix(liveMatrix, previewW, previewH, frontMirrored, computeLiveMicroZoomScale());
-            captureLiveFrameToFbo(fboSharpId, BLUR_W, BLUR_H, cinematicBokehEnabled ? identityMatrix : liveMatrix);
+        // Smooth rack-in / rack-out bokeh alpha: ZERO blur when scene is empty!
+        float targetAlpha = (cinematicBokehEnabled && segHasValidMask) ? 1.0f : 0.0f;
+        curBokehAlpha += (targetAlpha - curBokehAlpha) * 0.18f;
+        if (curBokehAlpha < 0.003f && targetAlpha == 0f) curBokehAlpha = 0f;
 
-            // Blur radius: wide creamy DSLR blur for Cinematic f/1.4-f/8.0, or crisp frosted glass blur for UI
+        if (cinematicBokehEnabled && frozenMix < 0.5f) {
+            uploadPendingMaskIfNeeded();
+            if ((segFrameTick++ & 1) == 0) {
+                dispatchAsyncSegmentation();
+            }
+        }
+
+        boolean bokehVisibleNow = cinematicBokehEnabled && curBokehAlpha > 0.005f && frozenMix < 0.5f;
+
+        // Shared 2-Pass Separable Smooth Blur (zero ghosting!) for BOTH Cinematic Bokeh & Liquid Glass UI!
+        if (bokehVisibleNow || (doPreview && needGlass)) {
+            buildSingleMatrix(liveMatrix, previewW, previewH, frontMirrored, computeLiveMicroZoomScale(), false);
+            captureLiveFrameToFbo(fboSharpId, BLUR_W, BLUR_H, liveMatrix);
+
             float stepScale;
             float hlBoost;
-            if (cinematicBokehEnabled) {
+            if (bokehVisibleNow) {
                 float fFactor = Math.max(0.25f, Math.min(1.0f, (8.5f - cinematicFStop) / 7.1f));
-                stepScale = 1.15f + fFactor * 2.15f; // smooth 2-pass ~13px effective optical radius on 360x640!
+                stepScale = 1.15f + fFactor * 2.15f;
                 hlBoost = 0.45f;
             } else {
-                // iOS 27 diffuses busy backgrounds more uniformly (slightly softer frost)
                 stepScale = 1.85f;
                 hlBoost = 0.0f;
             }
 
-            // Pass H: sharpTexId -> blurTexAId
             runSeparableBlurPass(sharpTexId, fboBlurAId, stepScale / BLUR_W, 0f, hlBoost);
-            // Pass V: blurTexAId -> blurTexBId
             runSeparableBlurPass(blurTexAId, fboBlurBId, 0f, stepScale / BLUR_H, hlBoost);
         }
 
         // 1. Render Preview (60fps, optional focus peaking, + live iOS 27 Liquid Glass UI pass!)
-        if (previewEglSurface != null) {
+        if (doPreview) {
+            lastPreviewRenderNs = nowNs;
             eglCore.makeCurrent(previewEglSurface);
             GLES20.glViewport(0, 0, previewW, previewH);
-            buildMatrices(previewW, previewH, frontMirrored);
-            drawMainPass(frozenMix, focusPeakingActive, previewW, previewH, true);
+            buildMatrices(previewW, previewH, frontMirrored, false);
+            drawMainPass(frozenMix, focusPeakingActive, previewW, previewH, true, false);
 
             if (needGlass) {
-                // If Cinematic mode captured identity-aligned sharpTex, also prepare preview-aligned backdrop for glass
-                if (cinematicBokehEnabled) {
-                    captureLiveFrameToFbo(fboSharpId, BLUR_W, BLUR_H, liveMatrix);
-                    runSeparableBlurPass(sharpTexId, fboBlurAId, 1.85f / BLUR_W, 0f, 0f);
-                    runSeparableBlurPass(blurTexAId, fboBlurBId, 0f, 1.85f / BLUR_H, 0f);
-                    eglCore.makeCurrent(previewEglSurface);
-                    GLES20.glViewport(0, 0, previewW, previewH);
-                }
                 drawLiquidGlassPass(activeGlass);
             }
             eglCore.swapBuffers(previewEglSurface);
@@ -794,9 +984,19 @@ public class GlVideoEngine {
 
         // 2. Render Encoder Surface (continuous 1-file MP4, unmirrored, NO focus peaking, NO UI glass!)
         if (encoderEglSurface != null) {
-            long minIntervalNs = (long) (0.72 * (1_000_000_000L / Math.max(24, targetEncoderFps)));
+            long minIntervalNs = trueHighSpeedSlowMo
+                    ? 0L
+                    : (long) (0.72 * (1_000_000_000L / Math.max(24, targetEncoderFps)));
             if (lastEncoderWallNs == 0L || (nowNs - lastEncoderWallNs) >= minIntervalNs) {
                 lastEncoderWallNs = nowNs;
+
+                // True High-Speed Slo-Mo optional frame skip (e.g. skip every 2nd frame for 2x on 120fps sensor)
+                if (trueHighSpeedSlowMo && slowMoFrameSkip > 1) {
+                    int idx = slowMoIncomingCounter++;
+                    if ((idx % slowMoFrameSkip) != 0) {
+                        return;
+                    }
+                }
 
                 // Time-Lapse decimation: only encode 1 of every timeLapseStride frames
                 if (timeLapseStride > 1) {
@@ -807,12 +1007,14 @@ public class GlVideoEngine {
                 }
 
                 long ptsNs;
-                if (timeLapseStride > 1) {
-                    // Clean constant 30fps playback timeline for Time-Lapse
+                if (trueHighSpeedSlowMo) {
+                    // Constant buttery 30fps playback timeline from real 60/120/240fps hardware frames!
+                    double frameDurNs = (1_000_000_000.0 / Math.max(24, targetEncoderFps)) * slowMoPtsMultiplier;
+                    ptsNs = Math.round(encodedFrameCount * frameDurNs);
+                } else if (timeLapseStride > 1) {
                     long frameDurNs = 1_000_000_000L / Math.max(24, targetEncoderFps);
                     ptsNs = encodedFrameCount * frameDurNs;
                 } else if (slowMoTimeScale > 1.05f) {
-                    // Stretch presentation timestamps cleanly for buttery slow-motion playback
                     long relNs = Math.max(0L, nowNs - recordingStartNs);
                     long scaledNs = (long) (relNs * slowMoTimeScale);
                     ptsNs = (lastEncoderPtsNs < 0L) ? scaledNs : Math.max(lastEncoderPtsNs + 1_000_000L, scaledNs);
@@ -823,19 +1025,10 @@ public class GlVideoEngine {
                 lastEncoderPtsNs = ptsNs;
                 encodedFrameCount++;
 
-                // Ensure blurTexB has identity-aligned bokeh if cinematic mode overwrote it for preview glass
-                if (cinematicBokehEnabled && needGlass && frozenMix < 0.5f) {
-                    captureLiveFrameToFbo(fboSharpId, BLUR_W, BLUR_H, identityMatrix);
-                    float fFactor = Math.max(0.25f, Math.min(1.0f, (8.5f - cinematicFStop) / 7.1f));
-                    float s = 1.15f + fFactor * 2.15f;
-                    runSeparableBlurPass(sharpTexId, fboBlurAId, s / BLUR_W, 0f, 0.45f);
-                    runSeparableBlurPass(blurTexAId, fboBlurBId, 0f, s / BLUR_H, 0.45f);
-                }
-
                 eglCore.makeCurrent(encoderEglSurface);
                 GLES20.glViewport(0, 0, encoderW, encoderH);
-                buildMatrices(encoderW, encoderH, false);
-                drawMainPass(frozenMix, false, encoderW, encoderH, false);
+                buildMatrices(encoderW, encoderH, false, encoderRotateLandscape90);
+                drawMainPass(frozenMix, false, encoderW, encoderH, false, encoderRotateLandscape90);
                 eglCore.setPresentationTime(encoderEglSurface, ptsNs);
                 eglCore.swapBuffers(encoderEglSurface);
                 if (onEncoderFrameRendered != null) {
@@ -846,30 +1039,38 @@ public class GlVideoEngine {
     }
 
     /**
-     * Keep live matrix at 1.0x during normal zoom so Camera2's native CONTROL_ZOOM_RATIO
-     * never fights GPU scaling across the 2-3 frame ISP pipeline latency (eliminates zoom twitching).
+     * - On Ultrawide (0.6x..0.99x): drive exact 60fps GPU zoom (liveGlobalZoom / ultrawideBase)
+     *   while Camera2 UW stays at native 1.0x -> guarantees smooth gradual 0.6 -> 0.7 -> 0.8 -> 0.9 -> 1.0
+     *   even on Redmi Note 8 HALs where aux camera ID 21 ignores CONTROL_ZOOM_RATIO!
+     * - On Main/Front (1.0x..8.0x): keep at 1.0x so native Camera2 CONTROL_ZOOM_RATIO never twitches.
      */
     private float computeLiveMicroZoomScale() {
+        if (activeLensIsUltrawide) {
+            return Math.max(1.0f, Math.min(6.0f, liveGlobalZoom / Math.max(0.4f, ultrawideBaseZoom)));
+        }
         return 1.0f;
     }
 
-    private void buildMatrices(int outW, int outH, boolean mirrorX) {
-        buildSingleMatrix(liveMatrix, outW, outH, mirrorX, computeLiveMicroZoomScale());
+    private void buildMatrices(int outW, int outH, boolean mirrorX, boolean rotateLandscape90) {
+        buildSingleMatrix(liveMatrix, outW, outH, mirrorX, computeLiveMicroZoomScale(), rotateLandscape90);
         float frozenScale = 1.0f;
         if ((waitingForNewLensFrame || crossfading) && frozenBaseGlobalZoom > 0.4f) {
-            // Bidirectional scaling: smoothly zooms BOTH in (0.6x -> 1x) AND out (1x -> 0.6x)!
-            frozenScale = Math.max(0.62f, Math.min(3.5f, liveGlobalZoom / frozenBaseGlobalZoom));
+            // Bidirectional FOV-matched scaling preserving UW's frozen zoom level across 0.6x <-> 1.0x!
+            frozenScale = Math.max(0.60f, Math.min(4.0f, frozenSourceScale * (liveGlobalZoom / frozenBaseGlobalZoom)));
         }
-        buildSingleMatrix(frozenMatrix, outW, outH, mirrorX, frozenScale);
+        buildSingleMatrix(frozenMatrix, outW, outH, mirrorX, frozenScale, rotateLandscape90);
     }
 
-    private void buildSingleMatrix(float[] outMat, int outW, int outH, boolean mirrorX, float extraScale) {
+    private void buildSingleMatrix(float[] outMat, int outW, int outH, boolean mirrorX,
+                                   float extraScale, boolean rotateLandscape90) {
         Matrix.setIdentityM(outMat, 0);
 
-        float camW = (outH > outW) ? Math.min(cameraBufW, cameraBufH) : Math.max(cameraBufW, cameraBufH);
-        float camH = (outH > outW) ? Math.max(cameraBufW, cameraBufH) : Math.min(cameraBufW, cameraBufH);
+        int effW = rotateLandscape90 ? outH : outW;
+        int effH = rotateLandscape90 ? outW : outH;
+        float camW = (effH > effW) ? Math.min(cameraBufW, cameraBufH) : Math.max(cameraBufW, cameraBufH);
+        float camH = (effH > effW) ? Math.max(cameraBufW, cameraBufH) : Math.min(cameraBufW, cameraBufH);
         float camAspect = camW / Math.max(1f, camH);
-        float outAspect = outW / (float) Math.max(1, outH);
+        float outAspect = effW / (float) Math.max(1, effH);
 
         float scaleX = 1f;
         float scaleY = 1f;
@@ -891,6 +1092,11 @@ public class GlVideoEngine {
             Matrix.rotateM(outMat, 0, rollDeg, 0f, 0f, 1f);
         }
         Matrix.scaleM(outMat, 0, sx, sy, 1f);
+        if (rotateLandscape90) {
+            // Maps landscape 3840x2160 buffer coords -> upright portrait coords before scaling
+            // (matches MediaMuxer orientationHint + 90deg CW playback!)
+            Matrix.rotateM(outMat, 0, -90f, 0f, 0f, 1f);
+        }
     }
 
     private void captureLiveFrameToFbo(int targetFbo, int w, int h, float[] userMat) {
@@ -949,7 +1155,8 @@ public class GlVideoEngine {
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
     }
 
-    private void drawMainPass(float frozenMix, boolean peaking, int w, int h, boolean isPreview) {
+    private void drawMainPass(float frozenMix, boolean peaking, int w, int h,
+                              boolean isPreview, boolean rotateEnc90) {
         GLES20.glClearColor(0f, 0f, 0f, 1f);
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
         GLES20.glUseProgram(mainProgram);
@@ -962,11 +1169,12 @@ public class GlVideoEngine {
         int uLive = GLES20.glGetUniformLocation(mainProgram, "uLiveTex");
         int uFrozen = GLES20.glGetUniformLocation(mainProgram, "uFrozenTex");
         int uBokeh = GLES20.glGetUniformLocation(mainProgram, "uBokehTex");
+        int uMask = GLES20.glGetUniformLocation(mainProgram, "uMaskTex");
         int uMix = GLES20.glGetUniformLocation(mainProgram, "uFrozenMix");
         int uPeak = GLES20.glGetUniformLocation(mainProgram, "uPeaking");
         int uBokehStr = GLES20.glGetUniformLocation(mainProgram, "uBokehStrength");
-        int uIsFace = GLES20.glGetUniformLocation(mainProgram, "uIsPortraitFace");
-        int uSubj = GLES20.glGetUniformLocation(mainProgram, "uSubjectRect");
+        int uRot90 = GLES20.glGetUniformLocation(mainProgram, "uRotateEnc90");
+        int uFlipX = GLES20.glGetUniformLocation(mainProgram, "uFlipMaskX");
         int uLeica = GLES20.glGetUniformLocation(mainProgram, "uLeicaFilter");
         int uStep = GLES20.glGetUniformLocation(mainProgram, "uTexelStep");
 
@@ -977,13 +1185,13 @@ public class GlVideoEngine {
         GLES20.glUniform1f(uPeak, peaking ? 1.0f : 0.0f);
 
         float bokehStrength = 0f;
-        if (cinematicBokehEnabled) {
-            bokehStrength = Math.max(0.28f, Math.min(1.0f, (8.8f - cinematicFStop) / 7.4f));
+        if (cinematicBokehEnabled && curBokehAlpha > 0.005f) {
+            float fStr = Math.max(0.32f, Math.min(1.0f, (8.8f - cinematicFStop) / 7.4f));
+            bokehStrength = fStr * curBokehAlpha;
         }
         GLES20.glUniform1f(uBokehStr, bokehStrength);
-        GLES20.glUniform1f(uIsFace, targetIsFace ? 1.0f : 0.0f);
-        float subjX = (frontMirrored && !isPreview) ? (1.0f - curCineX) : curCineX;
-        GLES20.glUniform4f(uSubj, subjX, curCineY, curCineRx, curCineRy);
+        if (uRot90 >= 0) GLES20.glUniform1f(uRot90, rotateEnc90 ? 1.0f : 0.0f);
+        if (uFlipX >= 0) GLES20.glUniform1f(uFlipX, (!isPreview && frontMirrored) ? 1.0f : 0.0f);
         GLES20.glUniform1f(uLeica, (float) leicaFilterMode);
         GLES20.glUniform2f(uStep, 1.5f / Math.max(1, w), 1.5f / Math.max(1, h));
 
@@ -998,6 +1206,12 @@ public class GlVideoEngine {
         GLES20.glActiveTexture(GLES20.GL_TEXTURE2);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, blurTexBId);
         GLES20.glUniform1i(uBokeh, 2);
+
+        if (uMask >= 0) {
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE3);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexId);
+            GLES20.glUniform1i(uMask, 3);
+        }
 
         bindQuad(aPos, aTex);
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
@@ -1074,16 +1288,15 @@ public class GlVideoEngine {
         blurProgram = createProgram(VERTEX_SHADER, FRAGMENT_SHADER_SEPARABLE_BLUR);
         liquidGlassProgram = createProgram(VERTEX_SHADER, FRAGMENT_SHADER_LIQUID_GLASS);
 
-        int[] tex = new int[4];
-        GLES20.glGenTextures(4, tex, 0);
+        int[] tex = new int[7];
+        GLES20.glGenTextures(7, tex, 0);
         oesTexId = tex[0];
         frozenTexId = tex[1];
         sharpTexId = tex[2];
         blurTexAId = tex[3];
-
-        int[] texB = new int[1];
-        GLES20.glGenTextures(1, texB, 0);
-        blurTexBId = texB[0];
+        blurTexBId = tex[4];
+        segTexId = tex[5];
+        maskTexId = tex[6];
 
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId);
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
@@ -1091,17 +1304,31 @@ public class GlVideoEngine {
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
 
-        int[] fbos = new int[4];
-        GLES20.glGenFramebuffers(4, fbos, 0);
+        int[] fbos = new int[5];
+        GLES20.glGenFramebuffers(5, fbos, 0);
         fboFrozenId = fbos[0];
         fboSharpId = fbos[1];
         fboBlurAId = fbos[2];
         fboBlurBId = fbos[3];
+        fboSegId = fbos[4];
 
         setupFboTexture(fboFrozenId, frozenTexId, FROZEN_W, FROZEN_H);
         setupFboTexture(fboSharpId, sharpTexId, BLUR_W, BLUR_H);
         setupFboTexture(fboBlurAId, blurTexAId, BLUR_W, BLUR_H);
         setupFboTexture(fboBlurBId, blurTexBId, BLUR_W, BLUR_H);
+        setupFboTexture(fboSegId, segTexId, SEG_W, SEG_H);
+
+        // Initialize segmentation mask texture to all zeros (ZERO blur until a person/subject is present!)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexId);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+        maskUploadBuf.position(0);
+        for (int i = 0; i < SEG_W * SEG_H * 4; i++) maskUploadBuf.put((byte) 0);
+        maskUploadBuf.position(0);
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, SEG_W, SEG_H, 0,
+                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, maskUploadBuf);
     }
 
     private void setupFboTexture(int targetFbo, int targetTex, int w, int h) {

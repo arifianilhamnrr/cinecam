@@ -7,6 +7,7 @@ import android.graphics.Rect;
 import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCaptureSession;
 import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession;
 import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CameraMetadata;
@@ -41,7 +42,8 @@ import id.ginkgo.cinezoom.model.CameraProfile;
 /**
  * Full Camera2 controller supporting:
  * - Fast lens swap (0.6x <-> 1x) on a persistent GL SurfaceTexture without dropping recording
- * - Locked FPS ([30,30] / [24,24]), Hardware EIS when supported, native CONTROL_ZOOM_RATIO
+ * - True Hardware High-Speed Slow-Motion (CameraConstrainedHighSpeedCaptureSession @ 120/240fps or 60fps)
+ * - True 4K UHD (3840x2160) video stream, locked 24/30/60fps, Hardware EIS, native CONTROL_ZOOM_RATIO
  * - Semi-Pro manual controls: ISO, Shutter Speed, WB Kelvin, Manual Focus, EV, AE/AF Lock
  * - Full Photo pipeline: JPEG (12MP / 48MP) + RAW DNG via DngCreator
  */
@@ -84,6 +86,10 @@ public class CameraController {
     private boolean photoMode = false;
     private boolean cinematicMode = false;
     private boolean use4KPreview = false;
+    private boolean slowMoHighSpeedRequested = false;
+    private boolean activeHighSpeedSession = false;
+    private boolean highSpeedFallbackAttempted = false;
+    private volatile int activeCaptureFps = 30;
     private boolean rawEnabled = false;
     private boolean highRes48Mp = false;
     private boolean hwEisRequested = false;
@@ -160,10 +166,18 @@ public class CameraController {
 
     public void openCamera(CameraProfile profile, boolean isPhotoMode, float initialZoom,
                            int fps, boolean use4K, boolean hwEis, boolean raw, boolean hiRes48, int flash) {
+        openCamera(profile, isPhotoMode, initialZoom, fps, use4K, false, hwEis, raw, hiRes48, flash);
+    }
+
+    public void openCamera(CameraProfile profile, boolean isPhotoMode, float initialZoom,
+                           int fps, boolean use4K, boolean slowMoHighSpeed,
+                           boolean hwEis, boolean raw, boolean hiRes48, int flash) {
         if (camHandler == null || profile == null) return;
         camHandler.post(() -> {
             this.photoMode = isPhotoMode;
-            this.use4KPreview = use4K && !isPhotoMode && profile.supports4KVideo;
+            this.slowMoHighSpeedRequested = slowMoHighSpeed && !isPhotoMode;
+            this.highSpeedFallbackAttempted = false;
+            this.use4KPreview = use4K && !isPhotoMode && !this.slowMoHighSpeedRequested && profile.supports4KVideo;
             this.currentZoomRatio = clampZoomForProfile(profile, initialZoom);
             this.targetFps = fps;
             this.hwEisRequested = hwEis;
@@ -173,6 +187,14 @@ public class CameraController {
             this.expectingFirstFrame = true;
             openCameraInternal(profile);
         });
+    }
+
+    public int getActiveCaptureFps() {
+        return activeCaptureFps;
+    }
+
+    public boolean isHighSpeedSessionActive() {
+        return activeHighSpeedSession;
     }
 
     /** Fast lens swap during active preview or active recording */
@@ -190,6 +212,7 @@ public class CameraController {
                 return;
             }
             swapping = true;
+            this.highSpeedFallbackAttempted = false;
             this.currentZoomRatio = clampZoomForProfile(newProfile, initialZoom);
             this.expectingFirstFrame = true;
             openCameraInternal(newProfile);
@@ -339,10 +362,17 @@ public class CameraController {
 
             try {
                 configureBuilder(previewBuilder, false);
-                previewBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START);
-                captureSession.capture(previewBuilder.build(), null, camHandler);
-                previewBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE);
-                captureSession.setRepeatingRequest(previewBuilder.build(), repeatingCallback, camHandler);
+                if (activeHighSpeedSession && captureSession instanceof CameraConstrainedHighSpeedCaptureSession) {
+                    CameraConstrainedHighSpeedCaptureSession hs = (CameraConstrainedHighSpeedCaptureSession) captureSession;
+                    previewBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE);
+                    List<CaptureRequest> burst = hs.createHighSpeedRequestList(previewBuilder.build());
+                    hs.setRepeatingBurst(burst, repeatingCallback, camHandler);
+                } else {
+                    previewBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START);
+                    captureSession.capture(previewBuilder.build(), null, camHandler);
+                    previewBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE);
+                    captureSession.setRepeatingRequest(previewBuilder.build(), repeatingCallback, camHandler);
+                }
             } catch (Exception e) {
                 Log.w(TAG, "Tap focus failed", e);
             }
@@ -456,10 +486,30 @@ public class CameraController {
         }
         final CameraDevice openingDevice = cameraDevice;
         try {
+            boolean wantHighSpeed = !photoMode
+                    && slowMoHighSpeedRequested
+                    && !highSpeedFallbackAttempted
+                    && activeProfile.supportsConstrainedHighSpeed
+                    && activeProfile.bestSlowMoSize != null
+                    && activeProfile.bestSlowMoFpsRange != null;
+            activeHighSpeedSession = wantHighSpeed;
+
             Size previewSize = activeProfile.bestVideo1080p;
-            if (!photoMode && use4KPreview && activeProfile.bestVideo4K != null) {
+            if (activeHighSpeedSession) {
+                previewSize = activeProfile.bestSlowMoSize;
+                activeCaptureFps = activeProfile.slowMoCaptureFps;
+            } else if (!photoMode && slowMoHighSpeedRequested && activeProfile.supports60Fps) {
+                previewSize = activeProfile.bestVideo1080p;
+                activeCaptureFps = 60;
+            } else if (!photoMode && use4KPreview && activeProfile.bestVideo4K != null) {
                 previewSize = activeProfile.bestVideo4K;
+                activeCaptureFps = (targetFps == 24 && activeProfile.supports24Fps) ? 24 : 30;
+            } else if (!photoMode) {
+                activeCaptureFps = (targetFps == 24 && activeProfile.supports24Fps) ? 24 : 30;
+            } else {
+                activeCaptureFps = 30;
             }
+
             if (callback != null) {
                 callback.onCameraOpened(activeProfile, previewSize);
             }
@@ -467,7 +517,7 @@ public class CameraController {
             List<Surface> targets = new ArrayList<>();
             targets.add(previewSurface);
 
-            if (photoMode) {
+            if (photoMode && !activeHighSpeedSession) {
                 Size jpegSize = (highRes48Mp && activeProfile.bestPhotoHighRes != null)
                         ? activeProfile.bestPhotoHighRes
                         : activeProfile.bestPhoto12Mp;
@@ -531,8 +581,11 @@ public class CameraController {
             for (Surface s : targets) {
                 outputs.add(new OutputConfiguration(s));
             }
+            int sessionType = activeHighSpeedSession
+                    ? SessionConfiguration.SESSION_HIGH_SPEED
+                    : SessionConfiguration.SESSION_REGULAR;
             SessionConfiguration sessionConfig = new SessionConfiguration(
-                    SessionConfiguration.SESSION_REGULAR,
+                    sessionType,
                     outputs,
                     cmd -> {
                         Handler h = camHandler;
@@ -558,12 +611,27 @@ public class CameraController {
 
                         @Override
                         public void onConfigureFailed(CameraCaptureSession session) {
+                            if (activeHighSpeedSession && !highSpeedFallbackAttempted) {
+                                Log.w(TAG, "High-speed session configure failed on cam " + activeProfile.cameraId
+                                        + ", falling back to regular session");
+                                highSpeedFallbackAttempted = true;
+                                activeHighSpeedSession = false;
+                                createSessionInternal();
+                                return;
+                            }
                             swapping = false;
                             if (callback != null) callback.onCameraError("Gagal konfigurasi sesi kamera");
                         }
                     });
             openingDevice.createCaptureSession(sessionConfig);
         } catch (Exception e) {
+            if (activeHighSpeedSession && !highSpeedFallbackAttempted) {
+                Log.w(TAG, "High-speed session threw exception, falling back to regular", e);
+                highSpeedFallbackAttempted = true;
+                activeHighSpeedSession = false;
+                createSessionInternal();
+                return;
+            }
             swapping = false;
             Log.e(TAG, "createSessionInternal failed", e);
         }
@@ -612,7 +680,13 @@ public class CameraController {
         if (captureSession == null || previewBuilder == null || activeProfile == null) return;
         try {
             configureBuilder(previewBuilder, false);
-            captureSession.setRepeatingRequest(previewBuilder.build(), repeatingCallback, camHandler);
+            if (activeHighSpeedSession && captureSession instanceof CameraConstrainedHighSpeedCaptureSession) {
+                CameraConstrainedHighSpeedCaptureSession hs = (CameraConstrainedHighSpeedCaptureSession) captureSession;
+                List<CaptureRequest> burst = hs.createHighSpeedRequestList(previewBuilder.build());
+                hs.setRepeatingBurst(burst, repeatingCallback, camHandler);
+            } else {
+                captureSession.setRepeatingRequest(previewBuilder.build(), repeatingCallback, camHandler);
+            }
             if (callback != null) {
                 callback.onIspZoomApplied(activeProfile, clampZoomForProfile(activeProfile, currentZoomRatio));
             }
@@ -700,8 +774,8 @@ public class CameraController {
         b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO);
         b.set(CaptureRequest.CONTROL_ZOOM_RATIO, clampZoomForProfile(activeProfile, currentZoomRatio));
 
-        // Hardware zero-CPU Face Detection for Cinematic Mode background blur tracking
-        if (cinematicMode && activeChars != null) {
+        // Hardware zero-CPU Face Detection for Cinematic/Portrait bokeh tracking (disabled on constrained high-speed)
+        if (cinematicMode && !activeHighSpeedSession && activeChars != null) {
             int[] fdModes = activeChars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES);
             int bestFd = CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF;
             if (fdModes != null) {
@@ -719,32 +793,42 @@ public class CameraController {
             b.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF);
         }
 
-        // Locked FPS in video mode
+        // Locked FPS in video / high-speed slow-motion mode
         if (!photoMode) {
-            Range<Integer> fpsRange = (targetFps == 24 && activeProfile.supports24Fps)
-                    ? new Range<>(24, 24)
-                    : new Range<>(30, 30);
+            Range<Integer> fpsRange;
+            if (activeHighSpeedSession && activeProfile.bestSlowMoFpsRange != null) {
+                fpsRange = activeProfile.bestSlowMoFpsRange;
+            } else if (slowMoHighSpeedRequested && activeProfile.supports60Fps) {
+                fpsRange = new Range<>(60, 60);
+            } else if (targetFps == 24 && activeProfile.supports24Fps) {
+                fpsRange = new Range<>(24, 24);
+            } else {
+                fpsRange = new Range<>(30, 30);
+            }
             b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange);
         }
 
-        // Hardware EIS (if ROM exposes it)
-        if (!photoMode && hwEisRequested && activeProfile.supportsHardwareEis) {
+        // Hardware EIS (if ROM exposes it — disabled on constrained high-speed sessions per Camera2 spec)
+        if (!photoMode && !activeHighSpeedSession && hwEisRequested && activeProfile.supportsHardwareEis) {
             b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON);
         } else {
             b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
         }
 
         // Semi-Pro Exposure (Manual ISO/Shutter OR Auto AE with EV compensation)
-        boolean useManualExposure = (manualIso != null || manualShutterNs != null) && activeProfile.supportsManualSensor;
+        boolean useManualExposure = !activeHighSpeedSession
+                && (manualIso != null || manualShutterNs != null)
+                && activeProfile.supportsManualSensor;
         if (useManualExposure) {
             b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF);
             int iso = manualIso != null ? manualIso : 200;
             iso = Math.max(activeProfile.isoRange.getLower(), Math.min(activeProfile.isoRange.getUpper(), iso));
-            long expNs = manualShutterNs != null ? manualShutterNs : (1_000_000_000L / Math.max(24, targetFps * 2));
+            int effFps = Math.max(24, activeCaptureFps);
+            long expNs = manualShutterNs != null ? manualShutterNs : (1_000_000_000L / (effFps * 2));
             expNs = Math.max(activeProfile.exposureTimeRangeNs.getLower(), Math.min(activeProfile.exposureTimeRangeNs.getUpper(), expNs));
             // In video mode cap shutter to frame duration so FPS stays locked!
             if (!photoMode) {
-                long maxVideoExp = 1_000_000_000L / Math.max(24, targetFps);
+                long maxVideoExp = 1_000_000_000L / effFps;
                 expNs = Math.min(expNs, maxVideoExp);
             }
             b.set(CaptureRequest.SENSOR_SENSITIVITY, iso);
@@ -828,6 +912,7 @@ public class CameraController {
             pendingRawImage = null;
         }
         previewBuilder = null;
+        activeHighSpeedSession = false;
     }
 
     private static float clampZoomForProfile(CameraProfile p, float z) {

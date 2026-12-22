@@ -33,7 +33,7 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
     private double targetLogZoom = 0.0;
     private double velocityLog = 0.0;
 
-    private float presetStiffness = 280.0f; // Normal responsive preset tap
+    private float presetStiffness = 165.0f; // Smooth iPhone-like progressive preset ramp (0.6->0.7->0.8->0.9->1.0)
     private boolean userDragging = false;
     private long lastFrameNs = 0L;
     private boolean running = false;
@@ -52,9 +52,9 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
 
     public void setZoomSpeedMode(int speedMode) {
         if (speedMode == AppSettings.ZOOM_SPEED_CINEMATIC) {
-            this.presetStiffness = 28.0f; // ~750ms silky cinematic ramp on preset taps
+            this.presetStiffness = 28.0f;  // ~750ms silky cinematic ramp on preset taps
         } else {
-            this.presetStiffness = 280.0f; // ~200ms responsive iPhone ramp on preset taps
+            this.presetStiffness = 165.0f; // ~270ms progressive iPhone ramp on preset taps
         }
     }
 
@@ -166,12 +166,12 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
         if (lockedToSingleLens) return lockedLensIsUltrawide;
         float target = getTargetGlobalZoom();
         if (activeLensIsUltrawide) {
-            // Smooth upward handoff into Main around 0.96x-0.98x
-            if (target >= 1.0f && globalZoom >= 0.95f) return false;
-            return globalZoom < 0.985f;
+            // Stay on ultrawide smoothly through 0.7x -> 0.8x -> 0.9x and hand off cleanly to Main at ~0.975x
+            if (target >= 1.0f && globalZoom >= 0.975f) return false;
+            return globalZoom < 0.99f;
         } else {
             // Wider downward hysteresis (0.90x-0.93x) prevents jittery bouncing right near 1.0x
-            if (target < 0.91f && globalZoom <= 0.96f) return true;
+            if (target < 0.91f && globalZoom <= 0.955f) return true;
             return globalZoom < 0.915f;
         }
     }
