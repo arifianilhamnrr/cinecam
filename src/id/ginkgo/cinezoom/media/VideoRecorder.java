@@ -93,8 +93,12 @@ public class VideoRecorder {
         } else if (maxDim <= 1300) {
             bitrate = (codecMode == AppSettings.CODEC_HEVC) ? 10_000_000 : 14_000_000;
         } else {
-            bitrate = (fps <= 24) ? 16_000_000 : 20_000_000;
-            if (codecMode == AppSettings.CODEC_HEVC) bitrate = (int) (bitrate * 0.78f);
+            if (fps >= 50) {
+                bitrate = (codecMode == AppSettings.CODEC_HEVC) ? 23_000_000 : 29_000_000;
+            } else {
+                bitrate = (fps <= 24) ? 16_000_000 : 20_000_000;
+                if (codecMode == AppSettings.CODEC_HEVC) bitrate = (int) (bitrate * 0.78f);
+            }
         }
 
         MediaFormat vFormat = MediaFormat.createVideoFormat(mime, encW, encH);

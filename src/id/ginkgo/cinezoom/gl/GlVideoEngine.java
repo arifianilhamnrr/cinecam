@@ -1055,8 +1055,10 @@ public class GlVideoEngine {
         buildSingleMatrix(liveMatrix, outW, outH, mirrorX, computeLiveMicroZoomScale(), rotateLandscape90);
         float frozenScale = 1.0f;
         if ((waitingForNewLensFrame || crossfading) && frozenBaseGlobalZoom > 0.4f) {
-            // Bidirectional FOV-matched scaling preserving UW's frozen zoom level across 0.6x <-> 1.0x!
-            frozenScale = Math.max(0.60f, Math.min(4.0f, frozenSourceScale * (liveGlobalZoom / frozenBaseGlobalZoom)));
+            float rawFrozen = frozenSourceScale * (liveGlobalZoom / frozenBaseGlobalZoom);
+            // Never shrink the frozen 1x Main frame down tiny before UW arrives!
+            float minFrozen = (frozenSourceScale <= 1.02f) ? 0.94f : 0.60f;
+            frozenScale = Math.max(minFrozen, Math.min(4.0f, rawFrozen));
         }
         buildSingleMatrix(frozenMatrix, outW, outH, mirrorX, frozenScale, rotateLandscape90);
     }

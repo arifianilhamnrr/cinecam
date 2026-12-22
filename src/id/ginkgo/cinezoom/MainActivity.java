@@ -62,6 +62,7 @@ import id.ginkgo.cinezoom.ui.GridOverlayView;
 import id.ginkgo.cinezoom.ui.LiquidGlassDrawable;
 import id.ginkgo.cinezoom.ui.ModeSwitcherView;
 import id.ginkgo.cinezoom.ui.ProDrawerView;
+import id.ginkgo.cinezoom.ui.ProRulerSliderView;
 import id.ginkgo.cinezoom.ui.SettingsGlassSheet;
 import id.ginkgo.cinezoom.ui.ZoomWheelView;
 import id.ginkgo.cinezoom.zoom.SmoothZoomController;
@@ -105,7 +106,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
     private TextView badgeRecTimer, badgeAeAfLock;
     private ImageView btnFlash;
     private ImageView btnSettings;
-    private TextView popRes1080, popRes4K, popFps24, popFps30, popStabOff, popStabGyro, popStabEis, popSpeedNorm, popSpeedCine;
+    private TextView popRes1080, popRes4K, popFps24, popFps30, popFps60, popStabOff, popStabGyro, popStabEis, popSpeedNorm, popSpeedCine;
 
     // iOS 27 6-Dot Controls Popover (Uniform Circular Icon Buttons + Style Bar + Contextual Slider/Speed)
     private LinearLayout controlsPopover;
@@ -130,6 +131,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
     private boolean isPortraitMode = false;
     private boolean isSlowMoMode = false;
     private boolean isTimeLapseMode = false;
+    private boolean isMacroMode = false;
     private boolean cinematicManualSubject = false;
     private boolean apertureDrawerVisible = false;
     private boolean controlsPopoverVisible = false;
@@ -349,8 +351,44 @@ public class MainActivity extends Activity implements CameraController.Callback,
     private CameraProfile getSelectedProfile() {
         if (cameraSet == null) return null;
         if (isFrontCamera && cameraSet.front != null) return cameraSet.front;
+        if (isMacroMode && cameraSet.hasMacroLens()) return cameraSet.macroBack;
         if (activeLensIsUltrawide && cameraSet.ultrawideBack != null) return cameraSet.ultrawideBack;
         return cameraSet.mainBack;
+    }
+
+    private boolean activeCameraSupports4K() {
+        if (cameraSet == null) return false;
+        if (isFrontCamera) {
+            return cameraSet.front != null && cameraSet.front.supports4KVideo;
+        }
+        // On rear camera, allow 4K whenever Main back lens supports 4K (UW upscales cleanly in GL for seamless 0.6x<->1x swaps!)
+        return cameraSet.mainBack != null && cameraSet.mainBack.supports4KVideo;
+    }
+
+    private boolean activeCameraSupports60Fps() {
+        if (cameraSet == null) return false;
+        if (isFrontCamera) {
+            return cameraSet.front != null && cameraSet.front.supports60Fps;
+        }
+        return cameraSet.mainBack != null && cameraSet.mainBack.supports60Fps;
+    }
+
+    private boolean isEffective4K() {
+        return !isPhotoMode && !isSlowMoMode && !isTimeLapseMode
+                && activeCameraSupports4K()
+                && settings.getVideoResolution() == AppSettings.RES_4K;
+    }
+
+    private int getEffectiveVideoFps() {
+        if (isSlowMoMode || isTimeLapseMode) return AppSettings.FPS_30;
+        if (isEffective4K()) {
+            // Snapdragon 665 4K caps at 30fps (24 or 30)
+            return settings.getVideoFps() == AppSettings.FPS_24 ? AppSettings.FPS_24 : AppSettings.FPS_30;
+        }
+        int wanted = settings.getVideoFps();
+        if (wanted == AppSettings.FPS_60 && activeCameraSupports60Fps()) return AppSettings.FPS_60;
+        if (wanted == AppSettings.FPS_24) return AppSettings.FPS_24;
+        return AppSettings.FPS_30;
     }
 
     private void reopenActiveCamera() {
@@ -365,16 +403,27 @@ public class MainActivity extends Activity implements CameraController.Callback,
         CameraProfile p = getSelectedProfile();
         if (p == null) return;
 
-        boolean useUw = !isFrontCamera && activeLensIsUltrawide && cameraSet.hasUltrawide();
+        boolean useDedicatedMacro = isMacroMode && !isFrontCamera && cameraSet.hasMacroLens();
+        boolean useUw = !isFrontCamera && !isMacroMode && activeLensIsUltrawide && cameraSet.hasUltrawide();
         float maxBackZoom = (cameraSet.mainBack != null) ? cameraSet.mainBack.maxZoomRatio : p.maxZoomRatio;
-        zoomController.configure(!isFrontCamera && cameraSet.hasUltrawide(), cameraSet.ultrawideZoomLabel,
-                isFrontCamera ? p.maxZoomRatio : maxBackZoom);
-        zoomWheel.configure(!isFrontCamera && cameraSet.hasUltrawide(), cameraSet.ultrawideZoomLabel,
-                isFrontCamera ? p.maxZoomRatio : maxBackZoom);
-        zoomWheel.setVisibility(isFrontCamera ? View.INVISIBLE : View.VISIBLE);
+        boolean allowUw = !isFrontCamera && !isMacroMode && cameraSet.hasUltrawide();
+        zoomController.configure(allowUw, cameraSet.ultrawideZoomLabel,
+                (isFrontCamera || useDedicatedMacro) ? p.maxZoomRatio : maxBackZoom);
+        zoomWheel.configure(allowUw, cameraSet.ultrawideZoomLabel,
+                (isFrontCamera || useDedicatedMacro) ? p.maxZoomRatio : maxBackZoom);
+        zoomWheel.setVisibility((isFrontCamera || useDedicatedMacro) ? View.INVISIBLE : View.VISIBLE);
 
-        float initGlobal = useUw ? cameraSet.ultrawideZoomLabel : Math.max(1.0f, zoomController.getCurrentGlobalZoom());
-        if (isFrontCamera) initGlobal = 1.0f;
+        float initGlobal;
+        if (isFrontCamera || useDedicatedMacro) {
+            initGlobal = 1.0f;
+        } else if (isMacroMode) {
+            // Main-lens macro fallback uses 2.0x magnification for close-up detail
+            initGlobal = Math.min(maxBackZoom, 2.0f);
+        } else if (useUw) {
+            initGlobal = cameraSet.ultrawideZoomLabel;
+        } else {
+            initGlobal = Math.max(1.0f, zoomController.getCurrentGlobalZoom());
+        }
         zoomController.snapToZoom(initGlobal);
         // Keep Ultrawide Camera2 sensor at native 1.0x while GlVideoEngine drives smooth 60fps GPU zoom 0.6x..0.99x!
         float localZoom = useUw ? 1.0f : Math.max(1.0f, initGlobal);
@@ -395,11 +444,11 @@ public class MainActivity extends Activity implements CameraController.Callback,
             focusOverlay.updateCinematicFaceBracket(false, 0.5f, 0.45f, 0.2f, 0.2f);
         }
 
-        // Open real 4K (3840x2160) Camera2 stream whenever 4K video is selected on Main Rear lens!
-        boolean use4K = !isPhotoMode && !isSlowMoMode && !isTimeLapseMode
-                && settings.getVideoResolution() == AppSettings.RES_4K
-                && p.supports4KVideo && !useUw && !isFrontCamera;
-        int openFps = (isSlowMoMode || isTimeLapseMode) ? AppSettings.FPS_30 : settings.getVideoFps();
+        // Open real 4K (3840x2160) Camera2 stream when 4K is active and current lens natively supports 4K!
+        boolean use4K = isEffective4K() && p.supports4KVideo && !useUw;
+        int openFps = getEffectiveVideoFps();
+        boolean useRaw = !useDedicatedMacro && settings.isRawPhotoEnabled();
+        boolean useHiRes = !useDedicatedMacro && settings.isHighRes48MpEnabled();
         cameraController.openCamera(
                 p,
                 isPhotoMode,
@@ -408,8 +457,8 @@ public class MainActivity extends Activity implements CameraController.Callback,
                 use4K,
                 isSlowMoMode,
                 hwEis,
-                settings.isRawPhotoEnabled(),
-                settings.isHighRes48MpEnabled(),
+                useRaw,
+                useHiRes,
                 settings.getFlashMode()
         );
         gridOverlay.setPhotoAspectFraming(isPhotoMode, settings.getPhotoAspectRatio());
@@ -423,12 +472,13 @@ public class MainActivity extends Activity implements CameraController.Callback,
     public void onZoomUpdated(float globalZoom, boolean wantUltrawide, float lensZoomRatio) {
         zoomWheel.setCurrentZoom(globalZoom);
         if (isFrontCamera || cameraController == null || cameraSet == null) return;
+        if (isMacroMode && cameraSet.hasMacroLens()) return;
 
         if (glEngine != null) {
             glEngine.setLiveGlobalZoom(globalZoom);
         }
 
-        if (wantUltrawide != activeLensIsUltrawide && cameraSet.hasUltrawide()) {
+        if (!isMacroMode && wantUltrawide != activeLensIsUltrawide && cameraSet.hasUltrawide()) {
             boolean wasUw = activeLensIsUltrawide;
             activeLensIsUltrawide = wantUltrawide;
             CameraProfile targetProfile = wantUltrawide ? cameraSet.ultrawideBack : cameraSet.mainBack;
@@ -457,6 +507,8 @@ public class MainActivity extends Activity implements CameraController.Callback,
         mainHandler.post(() -> {
             proDrawer.configureFromProfile(profile);
             updateTopBarLabels();
+            updateQuickPopoverHighlights();
+            updateControlsPopoverState();
         });
     }
 
@@ -470,6 +522,11 @@ public class MainActivity extends Activity implements CameraController.Callback,
             }
             glEngine.notifyNewLensReady();
         }
+        mainHandler.post(() -> {
+            if (zoomController != null) {
+                zoomController.notifyLensSwapSettled();
+            }
+        });
     }
 
     @Override
@@ -585,9 +642,8 @@ public class MainActivity extends Activity implements CameraController.Callback,
         int captureFps = (cameraController != null) ? cameraController.getActiveCaptureFps() : 30;
         boolean realHighSpeed = isSlowMoMode && captureFps >= 60;
 
-        boolean use4K = !isSlowMoMode && !isTimeLapseMode
-                && settings.getVideoResolution() == AppSettings.RES_4K
-                && p.supports4KVideo && !activeLensIsUltrawide && !isFrontCamera;
+        // Per-camera 4K: front camera stays 1080p if unsupported; rear keeps 4K container even on 0.6x for smooth 0.6x<->1x swaps!
+        boolean use4K = isEffective4K();
 
         int recW, recH;
         if (realHighSpeed && p.bestSlowMoSize != null && p.bestSlowMoSize.getWidth() <= 1300) {
@@ -601,7 +657,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
             recH = 1920;
         }
 
-        int playbackFps = (isSlowMoMode || isTimeLapseMode) ? AppSettings.FPS_30 : settings.getVideoFps();
+        int playbackFps = getEffectiveVideoFps();
         int orientHint = (deviceRotationDeg == 90 || deviceRotationDeg == 270) ? deviceRotationDeg : 0;
         boolean wantAudio = !isSlowMoMode && !isTimeLapseMode
                 && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
@@ -613,8 +669,6 @@ public class MainActivity extends Activity implements CameraController.Callback,
         int hsFrameSkip = 1;
         float hsPtsMul = 1.0f;
         if (realHighSpeed) {
-            // e.g. 120fps sensor: 4x -> skip=1 (120->30fps), 2x -> skip=2 (60->30fps)
-            // e.g. 60fps sensor:  2x -> skip=1 (60->30fps),  4x -> skip=1, ptsMul=2.0
             hsFrameSkip = Math.max(1, Math.round(captureFps / (30.0f * slowFactor)));
             hsPtsMul = Math.max(1.0f, (30.0f * slowFactor * hsFrameSkip) / (float) captureFps);
         }
@@ -636,7 +690,13 @@ public class MainActivity extends Activity implements CameraController.Callback,
                 zoomController.setSingleLensLock(true, activeLensIsUltrawide);
             }
 
-            // Hide flanking top pills during recording so red REC/SLO-MO badge NEVER collides!
+            // Clean recording chrome: hide top flanking pills & all bottom chrome EXCEPT Shutter + Zoom!
+            hideQuickPopover();
+            if (proVisible) {
+                proVisible = false;
+                proDrawer.setVisibility(View.GONE);
+                if (glEngine != null) glEngine.setFocusPeakingActive(false);
+            }
             formatPill.setVisibility(View.INVISIBLE);
             if (topRightRow != null) topRightRow.setVisibility(View.INVISIBLE);
             if (bokehHintBadge != null) bokehHintBadge.setVisibility(View.GONE);
@@ -700,13 +760,16 @@ public class MainActivity extends Activity implements CameraController.Callback,
     }
 
     private void setControlsEnabledWhileRecording(boolean enabled) {
+        int bottomVis = enabled ? View.VISIBLE : View.INVISIBLE;
         modeSwitcher.setEnabled(enabled);
-        modeSwitcher.setAlpha(enabled ? 1f : 0.35f);
+        modeSwitcher.setVisibility(bottomVis);
+        thumbBtn.setEnabled(enabled);
+        thumbBtn.setVisibility(bottomVis);
         flipBtn.setEnabled(enabled);
-        flipBtn.setAlpha(enabled ? 1f : 0.35f);
+        flipBtn.setVisibility(bottomVis);
         if (btnControlsDots != null) {
             btnControlsDots.setEnabled(enabled);
-            btnControlsDots.setAlpha(enabled ? 1f : 0.35f);
+            btnControlsDots.setVisibility(bottomVis);
         }
         formatPill.setEnabled(enabled);
         btnSettings.setEnabled(enabled);
@@ -1265,12 +1328,16 @@ public class MainActivity extends Activity implements CameraController.Callback,
                 settings.setPhotoAspectRatio(next);
                 gridOverlay.setPhotoAspectFraming(true, next);
             } else {
-                boolean to4K = settings.getVideoResolution() == AppSettings.RES_1080P;
-                if (to4K && cameraSet != null && cameraSet.mainBack != null && !cameraSet.mainBack.supports4KVideo) {
-                    Toast.makeText(this, "4K tidak didukung pada lensa ini", Toast.LENGTH_SHORT).show();
+                boolean to4K = !isEffective4K();
+                if (to4K && !activeCameraSupports4K()) {
+                    Toast.makeText(this, "Kamera ini hanya mendukung 1080p", Toast.LENGTH_SHORT).show();
                     return;
                 }
                 settings.setVideoResolution(to4K ? AppSettings.RES_4K : AppSettings.RES_1080P);
+                if (to4K && settings.getVideoFps() == AppSettings.FPS_60) {
+                    settings.setVideoFps(AppSettings.FPS_30);
+                    Toast.makeText(this, "4K aktif di 30 fps", Toast.LENGTH_SHORT).show();
+                }
                 updateQuickPopoverHighlights();
                 reopenActiveCamera();
             }
@@ -1433,13 +1500,20 @@ public class MainActivity extends Activity implements CameraController.Callback,
         boolean prevPhoto = isPhotoMode;
         boolean prevSlowMo = isSlowMoMode;
         boolean prevTimeLapse = isTimeLapseMode;
+        boolean prevMacro = isMacroMode;
         activeMode = mode;
         isTimeLapseMode = (mode == ModeSwitcherView.MODE_TIMELAPSE);
         isSlowMoMode = (mode == ModeSwitcherView.MODE_SLOMO);
         isCinematicMode = (mode == ModeSwitcherView.MODE_CINEMATIC);
         isPortraitMode = (mode == ModeSwitcherView.MODE_PORTRAIT);
-        isPhotoMode = (mode == ModeSwitcherView.MODE_PHOTO || isPortraitMode);
+        isMacroMode = (mode == ModeSwitcherView.MODE_MACRO);
+        isPhotoMode = (mode == ModeSwitcherView.MODE_PHOTO || isPortraitMode || isMacroMode);
         boolean bokehActive = isCinematicMode || isPortraitMode;
+
+        if (isMacroMode) {
+            isFrontCamera = false;
+            activeLensIsUltrawide = false;
+        }
 
         cinematicManualSubject = false;
         lastSubjIsFace = false;
@@ -1464,6 +1538,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         updateBokehHintVisibility();
         boolean needReopen = (prevPhoto != isPhotoMode)
                 || (prevSlowMo != isSlowMoMode)
+                || (prevMacro != isMacroMode)
                 || (prevTimeLapse != isTimeLapseMode && settings.getVideoResolution() == AppSettings.RES_4K);
         if (needReopen) {
             reopenActiveCamera();
@@ -1528,7 +1603,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
             ctrlAspectCircle.setText(aspText);
             styleCircleSlot(ctrlAspectWrap, ctrlAspectLbl, settings.getPhotoAspectRatio() != AppSettings.ASPECT_4_3, "Aspect", d, tint);
         } else {
-            boolean is4K = settings.getVideoResolution() == AppSettings.RES_4K;
+            boolean is4K = isEffective4K();
             ctrlAspectCircle.setText(is4K ? "4K" : "HD");
             styleCircleSlot(ctrlAspectWrap, ctrlAspectLbl, is4K, "Res", d, tint);
         }
@@ -1542,45 +1617,39 @@ public class MainActivity extends Activity implements CameraController.Callback,
         ctrlContextRow.removeAllViews();
         if (isCinematicMode || isPortraitMode) {
             ctrlContextRow.setVisibility(View.VISIBLE);
-            TextView lbl = new TextView(this);
-            lbl.setText(String.format(Locale.US, "f/%.1f", settings.getCinematicFStop()));
-            lbl.setTextColor(0xFFFFD60A);
-            lbl.setTextSize(12f);
-            lbl.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
-            lbl.setMinWidth(dp(40));
-
-            SeekBar sb = new SeekBar(this);
-            sb.setMax(33);
-            sb.setProgress(Math.max(0, Math.min(33, Math.round((settings.getCinematicFStop() - 1.4f) / 0.2f))));
-            sb.setProgressTintList(ColorStateList.valueOf(0xFFFFD60A));
-            sb.setThumbTintList(ColorStateList.valueOf(Color.WHITE));
-            sb.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-            sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            final float[] fStops = {1.4f, 1.6f, 1.8f, 2.0f, 2.2f, 2.5f, 2.8f, 3.2f, 3.5f, 4.0f, 4.5f, 5.0f, 5.6f, 6.3f, 7.1f, 8.0f};
+            String[] fLabels = new String[fStops.length];
+            int bestIdx = 3;
+            float bestDiff = 99f;
+            float curF = settings.getCinematicFStop();
+            for (int i = 0; i < fStops.length; i++) {
+                fLabels[i] = String.format(Locale.US, "f/%.1f", fStops[i]);
+                float df = Math.abs(fStops[i] - curF);
+                if (df < bestDiff) {
+                    bestDiff = df;
+                    bestIdx = i;
+                }
+            }
+            ProRulerSliderView fRuler = new ProRulerSliderView(this);
+            fRuler.configure(fLabels, 2, 3, bestIdx);
+            fRuler.setListener(new ProRulerSliderView.Listener() {
                 @Override
-                public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
-                    float fStop = 1.4f + progress * 0.2f;
+                public void onValueChanged(int index, boolean fromUser) {
+                    if (!fromUser) return;
+                    float fStop = fStops[Math.max(0, Math.min(fStops.length - 1, index))];
                     settings.setCinematicFStop(fStop);
                     String txt = String.format(Locale.US, "f/%.1f", fStop);
-                    lbl.setText(txt);
                     aperturePillText.setText(" " + txt);
                     apertureDrawerLabel.setText(txt);
-                    apertureSeekBar.setProgress(progress);
+                    apertureSeekBar.setProgress(Math.max(0, Math.min(33, Math.round((fStop - 1.4f) / 0.2f))));
                     if (glEngine != null) glEngine.setCinematicBokeh(isCinematicMode || isPortraitMode, fStop);
                 }
-                @Override public void onStartTrackingTouch(SeekBar seekBar) {}
-                @Override public void onStopTrackingTouch(SeekBar seekBar) {}
+
+                @Override
+                public void onInteractionChanged(boolean dragging) {}
             });
-
-            TextView endLbl = new TextView(this);
-            endLbl.setText("DEPTH");
-            endLbl.setTextColor(0x99FFFFFF);
-            endLbl.setTextSize(10f);
-            endLbl.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
-            endLbl.setPadding(dp(6), 0, dp(4), 0);
-
-            ctrlContextRow.addView(endLbl);
-            ctrlContextRow.addView(sb);
-            ctrlContextRow.addView(lbl);
+            ctrlContextRow.addView(fRuler, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         } else if (isSlowMoMode) {
             ctrlContextRow.setVisibility(View.VISIBLE);
             int cur = settings.getSlowMoFactor();
@@ -1659,10 +1728,9 @@ public class MainActivity extends Activity implements CameraController.Callback,
 
     private void syncGlassRectsToGl() {
         if (glEngine == null || surfaceView == null || surfaceView.getWidth() <= 0) return;
-        int[] svLoc = new int[2];
-        surfaceView.getLocationInWindow(svLoc);
-        float svX = svLoc[0];
-        float svY = svLoc[1];
+        float[] svPos = getUnrotatedPosInRoot(surfaceView);
+        float svX = svPos[0];
+        float svY = svPos[1];
 
         List<GlVideoEngine.GlassShape> list = new ArrayList<>();
 
@@ -1701,12 +1769,11 @@ public class MainActivity extends Activity implements CameraController.Callback,
             if (zoomWheel != null && zoomWheel.getVisibility() == View.VISIBLE && !zoomWheel.isWheelExpanded()) {
                 android.graphics.RectF cr = zoomWheel.getCapsuleLocalRect();
                 if (cr.width() > 4f && cr.height() > 4f) {
-                    int[] loc = new int[2];
-                    zoomWheel.getLocationInWindow(loc);
-                    float l = loc[0] - svX + cr.left;
-                    float t = loc[1] - svY + cr.top;
-                    float r = loc[0] - svX + cr.right;
-                    float b = loc[1] - svY + cr.bottom;
+                    float[] zwPos = getUnrotatedPosInRoot(zoomWheel);
+                    float l = zwPos[0] - svX + cr.left;
+                    float t = zwPos[1] - svY + cr.top;
+                    float r = zwPos[0] - svX + cr.right;
+                    float b = zwPos[1] - svY + cr.bottom;
                     list.add(new GlVideoEngine.GlassShape(l, t, r, b, (b - t) * 0.5f, 0x00000000));
                 }
             }
@@ -1721,12 +1788,28 @@ public class MainActivity extends Activity implements CameraController.Callback,
         glEngine.setGlassShapes(list.toArray(new GlVideoEngine.GlassShape[0]));
     }
 
+    /**
+     * Computes exact unrotated bounds inside rootLayout so rotated circular buttons (like flipBtn at 90/180/270 deg)
+     * NEVER drift off-center from their live GL Liquid Glass circles!
+     */
+    private float[] getUnrotatedPosInRoot(View v) {
+        float x = 0f;
+        float y = 0f;
+        View cur = v;
+        while (cur != null && cur != rootLayout) {
+            x += cur.getLeft() + cur.getTranslationX() - cur.getScrollX();
+            y += cur.getTop() + cur.getTranslationY() - cur.getScrollY();
+            android.view.ViewParent p = cur.getParent();
+            cur = (p instanceof View) ? (View) p : null;
+        }
+        return new float[]{x, y};
+    }
+
     private void addViewGlass(List<GlVideoEngine.GlassShape> list, View v, float svX, float svY, float radiusPx, int tintArgb) {
         if (v == null || v.getVisibility() != View.VISIBLE || v.getWidth() <= 0 || v.getHeight() <= 0) return;
-        int[] loc = new int[2];
-        v.getLocationInWindow(loc);
-        float l = loc[0] - svX;
-        float t = loc[1] - svY;
+        float[] pos = getUnrotatedPosInRoot(v);
+        float l = pos[0] - svX;
+        float t = pos[1] - svY;
         float r = l + v.getWidth();
         float b = t + v.getHeight();
         float rad = radiusPx < 0f ? Math.min(r - l, b - t) * 0.5f : radiusPx;
@@ -1746,10 +1829,12 @@ public class MainActivity extends Activity implements CameraController.Callback,
         popRes4K = makeGlassChip("4K");
         popFps24 = makeGlassChip("24 fps");
         popFps30 = makeGlassChip("30 fps");
+        popFps60 = makeGlassChip("60 fps");
         row1.addView(popRes1080);
         row1.addView(popRes4K);
         row1.addView(popFps24);
         row1.addView(popFps30);
+        row1.addView(popFps60);
         card.addView(row1);
 
         LinearLayout row2 = new LinearLayout(this);
@@ -1778,14 +1863,14 @@ public class MainActivity extends Activity implements CameraController.Callback,
     private TextView makeGlassChip(String label) {
         TextView tv = new TextView(this);
         tv.setText(label);
-        tv.setTextSize(11f);
+        tv.setTextSize(10.5f);
         tv.setSingleLine(true);
         tv.setTextColor(Color.WHITE);
         tv.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
         tv.setGravity(Gravity.CENTER);
-        tv.setPadding(dp(6), dp(8), dp(6), dp(8));
+        tv.setPadding(dp(4), dp(8), dp(4), dp(8));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(34), 1f);
-        lp.setMargins(dp(3), 0, dp(3), 0);
+        lp.setMargins(dp(2.5f), 0, dp(2.5f), 0);
         tv.setLayoutParams(lp);
         return tv;
     }
@@ -1836,11 +1921,15 @@ public class MainActivity extends Activity implements CameraController.Callback,
             reopenActiveCamera();
         });
         popRes4K.setOnClickListener(v -> {
-            if (cameraSet != null && cameraSet.mainBack != null && !cameraSet.mainBack.supports4KVideo) {
-                Toast.makeText(this, "4K tidak didukung pada lensa ini", Toast.LENGTH_SHORT).show();
+            if (!activeCameraSupports4K()) {
+                Toast.makeText(this, "Kamera ini hanya mendukung 1080p", Toast.LENGTH_SHORT).show();
                 return;
             }
             settings.setVideoResolution(AppSettings.RES_4K);
+            if (settings.getVideoFps() == AppSettings.FPS_60) {
+                settings.setVideoFps(AppSettings.FPS_30);
+                Toast.makeText(this, "4K aktif di 30 fps", Toast.LENGTH_SHORT).show();
+            }
             updateTopBarLabels();
             updateQuickPopoverHighlights();
             updateControlsPopoverState();
@@ -1856,6 +1945,21 @@ public class MainActivity extends Activity implements CameraController.Callback,
             settings.setVideoFps(AppSettings.FPS_30);
             updateTopBarLabels();
             updateQuickPopoverHighlights();
+            reopenActiveCamera();
+        });
+        popFps60.setOnClickListener(v -> {
+            if (!activeCameraSupports60Fps()) {
+                Toast.makeText(this, "60 fps tidak didukung pada kamera ini", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            if (settings.getVideoResolution() == AppSettings.RES_4K) {
+                settings.setVideoResolution(AppSettings.RES_1080P);
+                Toast.makeText(this, "60 fps aktif di 1080p", Toast.LENGTH_SHORT).show();
+            }
+            settings.setVideoFps(AppSettings.FPS_60);
+            updateTopBarLabels();
+            updateQuickPopoverHighlights();
+            updateControlsPopoverState();
             reopenActiveCamera();
         });
 
@@ -1910,11 +2014,21 @@ public class MainActivity extends Activity implements CameraController.Callback,
     }
 
     private void updateQuickPopoverHighlights() {
+        if (popRes1080 == null) return;
         float d = getResources().getDisplayMetrics().density;
-        styleChip(popRes1080, settings.getVideoResolution() == AppSettings.RES_1080P, d);
-        styleChip(popRes4K, settings.getVideoResolution() == AppSettings.RES_4K, d);
-        styleChip(popFps24, settings.getVideoFps() == AppSettings.FPS_24, d);
-        styleChip(popFps30, settings.getVideoFps() == AppSettings.FPS_30, d);
+        boolean can4K = activeCameraSupports4K();
+        boolean can60 = activeCameraSupports60Fps();
+        boolean eff4K = isEffective4K();
+        int effFps = getEffectiveVideoFps();
+
+        popRes4K.setVisibility(can4K ? View.VISIBLE : View.GONE);
+        popFps60.setVisibility(can60 ? View.VISIBLE : View.GONE);
+
+        styleChip(popRes1080, !eff4K, d);
+        styleChip(popRes4K, eff4K, d);
+        styleChip(popFps24, effFps == AppSettings.FPS_24, d);
+        styleChip(popFps30, effFps == AppSettings.FPS_30, d);
+        styleChip(popFps60, effFps == AppSettings.FPS_60, d);
         styleChip(popStabOff, settings.getStabilizationMode() == AppSettings.STAB_OFF, d);
         styleChip(popStabGyro, settings.getStabilizationMode() == AppSettings.STAB_GYRO_EIS, d);
         styleChip(popStabEis, settings.getStabilizationMode() == AppSettings.STAB_HW_EIS, d);
@@ -1951,7 +2065,9 @@ public class MainActivity extends Activity implements CameraController.Callback,
         String lensSummary = cameraSet != null
                 ? "Main: ID " + (cameraSet.mainBack != null ? cameraSet.mainBack.cameraId : "-")
                 + "  •  UW: ID " + (cameraSet.ultrawideBack != null ? cameraSet.ultrawideBack.cameraId : "N/A")
-                + "\nHW EIS: " + (cameraSet.mainBack != null && cameraSet.mainBack.supportsHardwareEis ? "Didukung" : "OFF (Pakai Gyro-EIS)")
+                + "  •  Macro: " + (cameraSet.macroBack != null ? ("ID " + cameraSet.macroBack.cameraId) : "2x Digital")
+                + "\n60fps: " + (cameraSet.mainBack != null && cameraSet.mainBack.supports60Fps ? "1080p 60" : "30 max")
+                + "  •  HW EIS: " + (cameraSet.mainBack != null && cameraSet.mainBack.supportsHardwareEis ? "Didukung" : "Gyro-EIS")
                 : "Redmi Note 8 (ginkgo)";
         CameraProfile mainP = cameraSet != null ? cameraSet.mainBack : null;
         boolean supports48Mp = mainP != null && mainP.supportsHighResPhoto();
@@ -2070,7 +2186,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception e) {
-            return "0.3.0";
+            return "0.4.0";
         }
     }
 
@@ -2210,6 +2326,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
                     float uiRot = (360 - snapped) % 360;
                     if (uiRot > 180) uiRot -= 360;
                     zoomWheel.setIconRotation(uiRot);
+                    gridOverlay.setDeviceOrientationDegrees(uiRot);
                     flipBtn.animate().rotation(uiRot).setDuration(180).start();
                     thumbBtn.animate().rotation(uiRot).setDuration(180).start();
                 }
@@ -2248,6 +2365,11 @@ public class MainActivity extends Activity implements CameraController.Callback,
             } else {
                 formatPill.setText("SLO-MO · " + settings.getSlowMoFactor() + "x");
             }
+        } else if (isMacroMode) {
+            String lensTag = (cameraSet != null && cameraSet.hasMacroLens() && !isFrontCamera) ? "2MP" : "2x";
+            String asp = formatAspectLabel(settings.getPhotoAspectRatio());
+            String tmr = settings.getPhotoTimerSeconds() > 0 ? (" · " + settings.getPhotoTimerSeconds() + "s") : "";
+            formatPill.setText("MACRO · " + lensTag + " · " + asp + tmr);
         } else if (isPortraitMode) {
             String asp = formatAspectLabel(settings.getPhotoAspectRatio());
             String tmr = settings.getPhotoTimerSeconds() > 0 ? (" · " + settings.getPhotoTimerSeconds() + "s") : "";
@@ -2259,12 +2381,12 @@ public class MainActivity extends Activity implements CameraController.Callback,
             String tmr = settings.getPhotoTimerSeconds() > 0 ? (" · " + settings.getPhotoTimerSeconds() + "s") : "";
             formatPill.setText(mp + asp + raw + tmr);
         } else if (isCinematicMode) {
-            String res = settings.getVideoResolution() == AppSettings.RES_4K ? "4K" : "1080p";
-            String fps = String.valueOf(settings.getVideoFps());
+            String res = isEffective4K() ? "4K" : "1080p";
+            String fps = String.valueOf(getEffectiveVideoFps());
             formatPill.setText("CINE · " + res + " · " + fps);
         } else {
-            String res = settings.getVideoResolution() == AppSettings.RES_4K ? "4K" : "1080p";
-            String fps = String.valueOf(settings.getVideoFps());
+            String res = isEffective4K() ? "4K" : "1080p";
+            String fps = String.valueOf(getEffectiveVideoFps());
             formatPill.setText(res + " · " + fps);
         }
 

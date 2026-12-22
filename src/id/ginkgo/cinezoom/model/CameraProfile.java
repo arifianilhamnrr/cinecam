@@ -20,6 +20,7 @@ public class CameraProfile {
     public final boolean supports24Fps;
     public final boolean supports30Fps;
     public final boolean supports60Fps;
+    public final Range<Integer> best60FpsRange;
     public final boolean supportsFlash;
 
     // Hardware High-Speed Slow-Motion capabilities (e.g. 720p@120fps / 1080p@120fps / 720p@240fps)
@@ -56,6 +57,7 @@ public class CameraProfile {
             boolean supports24Fps,
             boolean supports30Fps,
             boolean supports60Fps,
+            Range<Integer> best60FpsRange,
             boolean supportsFlash,
             boolean supportsConstrainedHighSpeed,
             Size bestSlowMoSize,
@@ -86,6 +88,7 @@ public class CameraProfile {
         this.supports24Fps = supports24Fps;
         this.supports30Fps = supports30Fps;
         this.supports60Fps = supports60Fps;
+        this.best60FpsRange = best60FpsRange;
         this.supportsFlash = supportsFlash;
         this.supportsConstrainedHighSpeed = supportsConstrainedHighSpeed;
         this.bestSlowMoSize = bestSlowMoSize;

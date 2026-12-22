@@ -501,6 +501,9 @@ public class CameraController {
             } else if (!photoMode && slowMoHighSpeedRequested && activeProfile.supports60Fps) {
                 previewSize = activeProfile.bestVideo1080p;
                 activeCaptureFps = 60;
+            } else if (!photoMode && targetFps == 60 && activeProfile.supports60Fps && !use4KPreview) {
+                previewSize = activeProfile.bestVideo1080p;
+                activeCaptureFps = 60;
             } else if (!photoMode && use4KPreview && activeProfile.bestVideo4K != null) {
                 previewSize = activeProfile.bestVideo4K;
                 activeCaptureFps = (targetFps == 24 && activeProfile.supports24Fps) ? 24 : 30;
@@ -793,13 +796,15 @@ public class CameraController {
             b.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF);
         }
 
-        // Locked FPS in video / high-speed slow-motion mode
+        // Locked FPS in video / high-speed slow-motion / 1080p 60fps mode
         if (!photoMode) {
             Range<Integer> fpsRange;
             if (activeHighSpeedSession && activeProfile.bestSlowMoFpsRange != null) {
                 fpsRange = activeProfile.bestSlowMoFpsRange;
-            } else if (slowMoHighSpeedRequested && activeProfile.supports60Fps) {
-                fpsRange = new Range<>(60, 60);
+            } else if ((slowMoHighSpeedRequested || (targetFps == 60 && !use4KPreview)) && activeProfile.supports60Fps) {
+                fpsRange = (activeProfile.best60FpsRange != null)
+                        ? activeProfile.best60FpsRange
+                        : new Range<>(60, 60);
             } else if (targetFps == 24 && activeProfile.supports24Fps) {
                 fpsRange = new Range<>(24, 24);
             } else {

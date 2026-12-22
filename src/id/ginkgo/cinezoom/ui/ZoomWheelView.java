@@ -155,7 +155,7 @@ public class ZoomWheelView extends View {
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
         int w = MeasureSpec.getSize(widthMeasureSpec);
-        int h = (int) dp(92f);
+        int h = (int) dp(106f);
         setMeasuredDimension(w, h);
     }
 
@@ -216,31 +216,34 @@ public class ZoomWheelView extends View {
 
     private void drawExpandedCurvedWheel(Canvas canvas, int w, int h) {
         float cx = w * 0.5f;
-        float wheelRadius = w * 0.92f;
-        float arcCenterY = h + wheelRadius - dp(54f);
+        float wheelRadius = w * 0.94f;
+        // Sit the arc cleanly in the lower 68dp so the floating readout pill ABOVE NEVER collides with the needle!
+        float arcTopY = h - dp(66f);
+        float arcCenterY = arcTopY + wheelRadius;
 
-        // Liquid Glass curved arc background
-        canvas.drawCircle(cx, arcCenterY, wheelRadius + dp(8f), dialBgPaint);
-        canvas.drawCircle(cx, arcCenterY, wheelRadius + dp(8f), dialRimPaint);
-
-        // Floating glass readout pill above needle (zoom + equivalent focal length mm)
+        // Floating glass readout pill cleanly above the curved arc (ALWAYS horizontal so it never overflows vertically!)
         int eqMm = Math.max(13, Math.round(currentZoom * 26f));
         String readout = formatZoomLabel(currentZoom, true) + " · " + eqMm + "mm";
-        float pillW = dp(94f);
         float pillH = dp(24f);
-        readoutRect.set(cx - pillW * 0.5f, dp(4f), cx + pillW * 0.5f, dp(4f) + pillH);
+        float pillW = Math.max(dp(98f), readoutPaint.measureText(readout) + dp(22f));
+        float pillBottom = arcTopY - dp(10f);
+        float pillTop = Math.max(dp(2f), pillBottom - pillH);
+        readoutRect.set(cx - pillW * 0.5f, pillTop, cx + pillW * 0.5f, pillTop + pillH);
         canvas.drawRoundRect(readoutRect, pillH * 0.5f, pillH * 0.5f, readoutBgPaint);
         canvas.drawRoundRect(readoutRect, pillH * 0.5f, pillH * 0.5f, readoutRimPaint);
 
-        canvas.save();
-        canvas.rotate(iconRotationDeg, cx, readoutRect.centerY());
         Paint.FontMetrics rfm = readoutPaint.getFontMetrics();
         canvas.drawText(readout, cx, readoutRect.centerY() - (rfm.ascent + rfm.descent) * 0.5f, readoutPaint);
-        canvas.restore();
+
+        // Liquid Glass curved rotary arc background (clipped cleanly inside view bottom)
+        canvas.save();
+        canvas.clipRect(0f, arcTopY - dp(8f), w, h);
+        canvas.drawCircle(cx, arcCenterY, wheelRadius + dp(4f), dialBgPaint);
+        canvas.drawCircle(cx, arcCenterY, wheelRadius + dp(4f), dialRimPaint);
 
         float curProg = zoomToProgress(currentZoom);
-        float maxAngleSpanDeg = 28f;
-        int totalTicks = 48;
+        float maxAngleSpanDeg = 27f;
+        int totalTicks = 60;
 
         for (int i = 0; i <= totalTicks; i++) {
             float p = i / (float) totalTicks;
@@ -250,8 +253,8 @@ public class ZoomWheelView extends View {
 
             double rad = Math.toRadians(angleDeg - 90.0);
             boolean major = (i % 6 == 0);
-            float outerR = wheelRadius;
-            float innerR = wheelRadius - (major ? dp(14f) : dp(8f));
+            float outerR = wheelRadius - dp(1f);
+            float innerR = outerR - (major ? dp(14f) : dp(7.5f));
 
             float x1 = cx + (float) Math.cos(rad) * innerR;
             float y1 = arcCenterY + (float) Math.sin(rad) * innerR;
@@ -262,27 +265,28 @@ public class ZoomWheelView extends View {
         }
 
         float[] keyMarks = new float[]{minZoom, 1.0f, 2.0f, 3.0f, 5.0f, maxZoom};
-        textPaint.setTextSize(sp(9.5f));
+        textPaint.setTextSize(sp(10.0f));
         for (float km : keyMarks) {
             if (km < minZoom - 0.01f || km > maxZoom + 0.01f) continue;
             float p = zoomToProgress(km);
             float angleDeg = (p - curProg) * 68f;
-            if (Math.abs(angleDeg) > maxAngleSpanDeg - 3f) continue;
+            if (Math.abs(angleDeg) > maxAngleSpanDeg - 3.5f) continue;
             double rad = Math.toRadians(angleDeg - 90.0);
-            float labelR = wheelRadius - dp(24f);
+            float labelR = wheelRadius - dp(26f);
             float lx = cx + (float) Math.cos(rad) * labelR;
             float ly = arcCenterY + (float) Math.sin(rad) * labelR;
-            textPaint.setColor(Math.abs(km - currentZoom) < 0.08f ? 0xFFFFD60A : 0xAAFFFFFF);
+            textPaint.setColor(Math.abs(km - currentZoom) < 0.08f ? 0xFFFFD60A : 0xCCFFFFFF);
             String markLabel = (km < 0.8f) ? "15mm"
                     : (Math.abs(km - 1.0f) < 0.05f ? "26mm"
-                    : (Math.abs(km - 2.0f) < 0.05f ? "52mm" : formatZoomLabel(km, false)));
-            canvas.drawText(markLabel, lx, ly + dp(3f), textPaint);
+                    : (Math.abs(km - 2.0f) < 0.05f ? "52mm" : formatZoomLabel(km, true)));
+            canvas.drawText(markLabel, lx, ly + dp(3.5f), textPaint);
         }
 
-        // Glowing gold center indicator needle
-        float needleTopY = arcCenterY - wheelRadius - dp(4f);
+        // Glowing gold center indicator needle strictly inside the arc rim
+        float needleTopY = arcCenterY - wheelRadius - dp(2f);
         float needleBotY = arcCenterY - wheelRadius + dp(16f);
         canvas.drawLine(cx, needleTopY, cx, needleBotY, needlePaint);
+        canvas.restore();
     }
 
     @Override
@@ -295,8 +299,9 @@ public class ZoomWheelView extends View {
                 draggingWheel = expanded;
                 if (!expanded) {
                     if (!isInsideCapsule(downX, event.getY())) return false;
-                    postDelayed(longPressExpandRunnable, 220);
+                    postDelayed(longPressExpandRunnable, 200);
                 }
+                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
                 return true;
 
             case MotionEvent.ACTION_MOVE:

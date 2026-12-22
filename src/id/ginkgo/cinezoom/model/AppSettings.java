@@ -9,8 +9,9 @@ public class AppSettings {
     public static final int RES_1080P = 0;
     public static final int RES_4K = 1;
 
-    public static final int FPS_30 = 30;
     public static final int FPS_24 = 24;
+    public static final int FPS_30 = 30;
+    public static final int FPS_60 = 60;
 
     public static final int STAB_OFF = 0;
     public static final int STAB_HW_EIS = 1;

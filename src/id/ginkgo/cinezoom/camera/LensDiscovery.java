@@ -23,6 +23,7 @@ public class LensDiscovery {
     public static class DeviceCameraSet {
         public final CameraProfile mainBack;
         public final CameraProfile ultrawideBack; // nullable
+        public final CameraProfile macroBack;     // nullable (e.g. Redmi Note 8 2MP Macro ID 22)
         public final CameraProfile front;         // nullable
         public final float ultrawideZoomLabel;    // e.g. 0.6f
         public final float ultrawideToMainRatio;  // e.g. 1.0 / 0.6 = 1.667f
@@ -31,12 +32,14 @@ public class LensDiscovery {
         public DeviceCameraSet(
                 CameraProfile mainBack,
                 CameraProfile ultrawideBack,
+                CameraProfile macroBack,
                 CameraProfile front,
                 float ultrawideZoomLabel,
                 float ultrawideToMainRatio,
                 boolean supportsConcurrentUwMain) {
             this.mainBack = mainBack;
             this.ultrawideBack = ultrawideBack;
+            this.macroBack = macroBack;
             this.front = front;
             this.ultrawideZoomLabel = ultrawideZoomLabel;
             this.ultrawideToMainRatio = ultrawideToMainRatio;
@@ -45,6 +48,10 @@ public class LensDiscovery {
 
         public boolean hasUltrawide() {
             return ultrawideBack != null;
+        }
+
+        public boolean hasMacroLens() {
+            return macroBack != null;
         }
     }
 
@@ -55,12 +62,11 @@ public class LensDiscovery {
 
         try {
             String[] ids = cm.getCameraIdList();
-            // Also probe well-known Qualcomm/Xiaomi aux ID "21" if not in getCameraIdList
+            // Probe well-known Qualcomm/Xiaomi aux IDs: 21 (Ultrawide) and 22 (Macro) on ginkgo!
             List<String> probeIds = new ArrayList<>();
             for (String id : ids) probeIds.add(id);
-            if (!probeIds.contains("21")) {
-                probeIds.add("21");
-            }
+            if (!probeIds.contains("21")) probeIds.add("21");
+            if (!probeIds.contains("22")) probeIds.add("22");
 
             for (String id : probeIds) {
                 try {
@@ -89,7 +95,6 @@ public class LensDiscovery {
             }
 
             // Find Ultrawide: different from mainBack, shorter focal length, >= 1920px video & >= 2500px photo
-            // This avoids picking 2MP depth (ID 20) or 2MP macro (ID 22) on Redmi Note 8 (ginkgo)
             CameraProfile ultrawide = null;
             if (mainBack != null) {
                 for (CameraProfile p : backProfiles) {
@@ -105,11 +110,32 @@ public class LensDiscovery {
                 }
             }
 
+            // Find dedicated Macro camera (exact ID "22" on Redmi Note 8 ginkgo, or auxiliary 1.5MP-5MP non-depth lens)
+            CameraProfile macro = null;
+            for (CameraProfile p : backProfiles) {
+                if ("22".equals(p.cameraId)) {
+                    macro = p;
+                    break;
+                }
+            }
+            if (macro == null && mainBack != null) {
+                for (CameraProfile p : backProfiles) {
+                    if (p.cameraId.equals(mainBack.cameraId)) continue;
+                    if (ultrawide != null && p.cameraId.equals(ultrawide.cameraId)) continue;
+                    if ("20".equals(p.cameraId)) continue; // skip 2MP depth sensor
+                    if (p.bestPhoto12Mp != null) {
+                        long px = (long) p.bestPhoto12Mp.getWidth() * p.bestPhoto12Mp.getHeight();
+                        if (px >= 1_200_000L && px <= 6_000_000L) {
+                            macro = p;
+                            break;
+                        }
+                    }
+                }
+            }
+
             float uwLabel = 0.6f;
             float uwToMain = 1.6667f;
             if (mainBack != null && ultrawide != null && mainBack.focalLength > 0f && ultrawide.focalLength > 0f) {
-                // Effective crop factor between 48MP(1/2") and 8MP UW(1/4") on ginkgo is ~0.6x
-                // Keep UI label clean at 0.6x (matching iPhone/MIUI), ratio 1.67x for FOV handoff
                 uwLabel = 0.6f;
                 uwToMain = 1.0f / uwLabel;
             }
@@ -130,14 +156,15 @@ public class LensDiscovery {
 
             Log.i(TAG, "Discovered cameras: main=" + (mainBack != null ? mainBack.cameraId : "null")
                     + " uw=" + (ultrawide != null ? ultrawide.cameraId : "null")
+                    + " macro=" + (macro != null ? macro.cameraId : "null")
                     + " front=" + (frontProfile != null ? frontProfile.cameraId : "null")
                     + " concurrentUwMain=" + concurrent
                     + " hwEis=" + (mainBack != null && mainBack.supportsHardwareEis));
 
-            return new DeviceCameraSet(mainBack, ultrawide, frontProfile, uwLabel, uwToMain, concurrent);
+            return new DeviceCameraSet(mainBack, ultrawide, macro, frontProfile, uwLabel, uwToMain, concurrent);
         } catch (Exception e) {
             Log.e(TAG, "Discovery failed", e);
-            return new DeviceCameraSet(null, null, null, 0.6f, 1.6667f, false);
+            return new DeviceCameraSet(null, null, null, null, 0.6f, 1.6667f, false);
         }
     }
 
@@ -193,12 +220,21 @@ public class LensDiscovery {
         boolean supports24 = false;
         boolean supports30 = false;
         boolean supports60 = false;
+        Range<Integer> best60Range = null;
         Range<Integer>[] fpsRanges = cc.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
         if (fpsRanges != null) {
             for (Range<Integer> r : fpsRanges) {
                 if (r.getLower() == 24 && r.getUpper() == 24) supports24 = true;
                 if (r.getUpper() == 30) supports30 = true;
-                if (r.getUpper() >= 60) supports60 = true;
+                if (r.getUpper() >= 60) {
+                    supports60 = true;
+                    // Prefer locked [60, 60] over variable [30, 60] or [15, 60]
+                    if (best60Range == null
+                            || (r.getUpper() == 60 && r.getLower() == 60)
+                            || (best60Range.getLower() < r.getLower() && r.getUpper() == 60)) {
+                        best60Range = r;
+                    }
+                }
             }
         }
 
@@ -284,17 +320,18 @@ public class LensDiscovery {
 
         if (!hasConstrainedHs && supports60) {
             bestSlowMoSize = best1080;
-            bestSlowMoRange = new Range<>(60, 60);
+            bestSlowMoRange = best60Range != null ? best60Range : new Range<>(60, 60);
             bestSlowMoFps = 60;
         }
 
         Log.i(TAG, "Cam " + id + ": 4K=" + supports4K + " 60fps=" + supports60
+                + (best60Range != null ? (" " + best60Range) : "")
                 + " HS=" + hasConstrainedHs
                 + (bestSlowMoSize != null ? (" " + bestSlowMoSize + "@" + bestSlowMoFps + "fps") : ""));
 
         return new CameraProfile(
                 id, facing, focal, maxDig, minZoom, maxZoom, hwLevel, orient,
-                hwEis, supportsRaw, supportsManual, supports4K, supports24, supports30, supports60, supportsFlash,
+                hwEis, supportsRaw, supportsManual, supports4K, supports24, supports30, supports60, best60Range, supportsFlash,
                 hasConstrainedHs, bestSlowMoSize, bestSlowMoRange, bestSlowMoFps,
                 isoRange, expRange, evRange, evStep, minFocus,
                 best1080, best4K, best12Mp, bestHighRes, bestRaw);

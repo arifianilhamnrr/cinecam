@@ -22,6 +22,8 @@ public class GridOverlayView extends View {
     private boolean showGrid = true;
     private boolean showLeveler = true;
     private float horizonDegrees = 0f;
+    private float targetBaseOrientDeg = 0f;
+    private float curBaseOrientDeg = 0f;
 
     private boolean photoFramingActive = false;
     private int photoAspectMode = AppSettings.ASPECT_4_3;
@@ -62,11 +64,25 @@ public class GridOverlayView extends View {
         }
     }
 
+    /** Sets device UI orientation in degrees (0=portrait, 90/-90=landscape, 180=upside-down) so leveler follows landscape! */
+    public void setDeviceOrientationDegrees(float uiRotDeg) {
+        this.targetBaseOrientDeg = uiRotDeg;
+        if (showLeveler) invalidate();
+    }
+
     public void setHorizonDegrees(float deg) {
-        if (Math.abs(this.horizonDegrees - deg) > 0.15f) {
+        boolean orientMoving = Math.abs(shortestAngleDiff(curBaseOrientDeg, targetBaseOrientDeg)) > 0.3f;
+        if (Math.abs(this.horizonDegrees - deg) > 0.15f || orientMoving) {
             this.horizonDegrees = deg;
             if (showLeveler) invalidate();
         }
+    }
+
+    private static float shortestAngleDiff(float fromDeg, float toDeg) {
+        float diff = (toDeg - fromDeg) % 360f;
+        if (diff > 180f) diff -= 360f;
+        if (diff < -180f) diff += 360f;
+        return diff;
     }
 
     @Override
@@ -106,10 +122,23 @@ public class GridOverlayView extends View {
         }
 
         if (showLeveler) {
+            // Smoothly glide base orientation when phone rotates Portrait <-> Landscape
+            float dAngle = shortestAngleDiff(curBaseOrientDeg, targetBaseOrientDeg);
+            if (Math.abs(dAngle) > 0.25f) {
+                curBaseOrientDeg += dAngle * 0.24f;
+                postInvalidateOnAnimation();
+            } else {
+                curBaseOrientDeg = targetBaseOrientDeg;
+            }
+
             float cx = w * 0.5f;
             float cy = (frameTop + frameBot) * 0.5f;
             float barHalf = dp(34f);
             float gap = dp(12f);
+
+            canvas.save();
+            // Rotate entire leveler assembly (guide ticks + level bar) to match Portrait / Landscape!
+            canvas.rotate(curBaseOrientDeg, cx, cy);
 
             canvas.drawLine(cx - barHalf - gap - dp(10f), cy, cx - barHalf - gap, cy, levelGuidePaint);
             canvas.drawLine(cx + barHalf + gap, cy, cx + barHalf + gap + dp(10f), cy, levelGuidePaint);
@@ -118,9 +147,11 @@ public class GridOverlayView extends View {
             levelPaint.setColor(isLevel ? 0xFFFFD60A : 0xCCFFFFFF);
 
             canvas.save();
-            // Positive rotation keeps bar parallel to real-world horizon!
+            // Positive rotation keeps bar parallel to real-world horizon in both Portrait & Landscape!
             canvas.rotate(isLevel ? 0f : horizonDegrees, cx, cy);
             canvas.drawLine(cx - barHalf, cy, cx + barHalf, cy, levelPaint);
+            canvas.restore();
+
             canvas.restore();
         }
     }

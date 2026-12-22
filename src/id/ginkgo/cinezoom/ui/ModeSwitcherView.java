@@ -26,14 +26,15 @@ public class ModeSwitcherView extends View {
     public static final int MODE_VIDEO = 3;
     public static final int MODE_PHOTO = 4;
     public static final int MODE_PORTRAIT = 5;
-    public static final int MODE_COUNT = 6;
+    public static final int MODE_MACRO = 6;
+    public static final int MODE_COUNT = 7;
 
     public interface Listener {
         void onModeSelected(int mode);
     }
 
     private static final String[] LABELS = {
-            "TIME-LAPSE", "SLO-MO", "CINEMATIC", "VIDEO", "PHOTO", "PORTRAIT"
+            "TIME-LAPSE", "SLO-MO", "CINEMATIC", "VIDEO", "PHOTO", "PORTRAIT", "MACRO"
     };
 
     private final Paint thumbFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);

@@ -2,10 +2,9 @@ package id.ginkgo.cinezoom.ui;
 
 import android.content.Context;
 import android.graphics.Color;
-import android.graphics.drawable.GradientDrawable;
+import android.graphics.Typeface;
 import android.view.Gravity;
 import android.widget.LinearLayout;
-import android.widget.SeekBar;
 import android.widget.TextView;
 
 import java.util.Locale;
@@ -13,8 +12,9 @@ import java.util.Locale;
 import id.ginkgo.cinezoom.model.CameraProfile;
 
 /**
- * Collapsible Semi-Pro Manual Control Drawer:
- * ISO | Shutter Speed | White Balance (Kelvin) | Manual Focus (with Focus Peaking trigger).
+ * Collapsible Professional Manual Control Drawer:
+ * ISO | Shutter Speed | White Balance (Kelvin) | Manual Focus (with Focus Peaking trigger)
+ * powered by a Cinema-Grade Tick-Grid Ruler Dial (ProRulerSliderView).
  */
 public class ProDrawerView extends LinearLayout {
 
@@ -32,11 +32,16 @@ public class ProDrawerView extends LinearLayout {
 
     private static final int[] ISO_STEPS = {100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1000, 1250, 1600, 2000, 2500, 3200};
     private static final int[] SHUTTER_DENOMS = {4000, 2000, 1000, 500, 250, 125, 100, 60, 50, 48, 30, 24, 15, 8, 4, 2};
+    private static final int[] WB_KELVINS = {
+            2400, 2600, 2800, 3000, 3200, 3400, 3600, 3800, 4000, 4200, 4400, 4600, 4800,
+            5000, 5200, 5400, 5600, 5800, 6000, 6200, 6400, 6600, 6800, 7000, 7200, 7600
+    };
+    private static final int FOCUS_STEPS = 25; // 0 = infinity .. 24 = closest macro
 
     private final Listener listener;
     private final TextView[] tabViews = new TextView[4];
     private final TextView autoBtn;
-    private final SeekBar seekBar;
+    private final ProRulerSliderView rulerSlider;
     private final TextView liveHint;
 
     private int selectedTab = TAB_ISO;
@@ -48,14 +53,13 @@ public class ProDrawerView extends LinearLayout {
     private int minIso = 100;
     private int maxIso = 3200;
     private float maxFocusDiopters = 10.0f;
-    private boolean updatingSeek = false;
 
     public ProDrawerView(Context context, Listener listener) {
         super(context);
         this.listener = listener;
         setOrientation(VERTICAL);
         int pad = dp(10);
-        setPadding(pad, dp(8), pad, dp(10));
+        setPadding(pad, dp(8), pad, dp(8));
         setBackgroundColor(Color.TRANSPARENT);
 
         // Top row: tabs + AUTO reset
@@ -63,12 +67,12 @@ public class ProDrawerView extends LinearLayout {
         tabRow.setOrientation(HORIZONTAL);
         tabRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        String[] names = {"ISO", "S", "WB", "MF"};
         for (int i = 0; i < 4; i++) {
             final int idx = i;
             TextView tv = new TextView(context);
             tv.setGravity(Gravity.CENTER);
-            tv.setTextSize(11f);
+            tv.setTextSize(10.5f);
+            tv.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
             tv.setPadding(dp(4), dp(5), dp(4), dp(5));
             LayoutParams lp = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f);
             lp.setMargins(dp(2), 0, dp(2), 0);
@@ -81,6 +85,7 @@ public class ProDrawerView extends LinearLayout {
         autoBtn = new TextView(context);
         autoBtn.setText("AUTO");
         autoBtn.setTextSize(10.5f);
+        autoBtn.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
         autoBtn.setTextColor(0xFFFFD60A);
         autoBtn.setGravity(Gravity.CENTER);
         autoBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
@@ -90,48 +95,39 @@ public class ProDrawerView extends LinearLayout {
 
         addView(tabRow);
 
-        // Bottom row: SeekBar + value hint
-        LinearLayout sliderRow = new LinearLayout(context);
-        sliderRow.setOrientation(HORIZONTAL);
-        sliderRow.setGravity(Gravity.CENTER_VERTICAL);
-        LayoutParams sLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        sLp.topMargin = dp(4);
-        sliderRow.setLayoutParams(sLp);
+        // Live active readout header centered above the tick-grid ruler
+        liveHint = new TextView(context);
+        liveHint.setTextColor(0xFFFFD60A);
+        liveHint.setTextSize(12f);
+        liveHint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        liveHint.setGravity(Gravity.CENTER);
+        LayoutParams lhLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+        lhLp.topMargin = dp(6);
+        addView(liveHint, lhLp);
 
-        seekBar = new SeekBar(context);
-        LayoutParams sbLp = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f);
-        seekBar.setLayoutParams(sbLp);
-        seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+        // Professional Camera Tick-Grid Ruler Dial (replaces plain SeekBar!)
+        rulerSlider = new ProRulerSliderView(context);
+        rulerSlider.setListener(new ProRulerSliderView.Listener() {
             @Override
-            public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
-                if (!fromUser || updatingSeek) return;
-                applyProgressForTab(progress, true);
+            public void onValueChanged(int index, boolean fromUser) {
+                if (!fromUser) return;
+                applyProgressForTab(index, true);
             }
 
             @Override
-            public void onStartTrackingTouch(SeekBar sb) {
+            public void onInteractionChanged(boolean dragging) {
                 if (selectedTab == TAB_FOCUS && listener != null) {
-                    applyProgressForTab(sb.getProgress(), true);
-                }
-            }
-
-            @Override
-            public void onStopTrackingTouch(SeekBar sb) {
-                if (selectedTab == TAB_FOCUS && listener != null) {
-                    listener.onFocusChanged(curFocus, false);
+                    if (dragging) {
+                        applyProgressForTab(rulerSlider.getSelectedIndex(), true);
+                    } else {
+                        listener.onFocusChanged(curFocus, false);
+                    }
                 }
             }
         });
-        sliderRow.addView(seekBar);
-
-        liveHint = new TextView(context);
-        liveHint.setTextColor(0xFFFFCC00);
-        liveHint.setTextSize(11.5f);
-        liveHint.setMinWidth(dp(58));
-        liveHint.setGravity(Gravity.END);
-        sliderRow.addView(liveHint);
-
-        addView(sliderRow);
+        LayoutParams rLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+        rLp.topMargin = dp(2);
+        addView(rulerSlider, rLp);
 
         refreshUi();
     }
@@ -179,31 +175,32 @@ public class ProDrawerView extends LinearLayout {
         refreshUi();
     }
 
-    private void applyProgressForTab(int progress, boolean adjusting) {
+    private void applyProgressForTab(int index, boolean adjusting) {
         switch (selectedTab) {
             case TAB_ISO: {
-                int idx = Math.max(0, Math.min(ISO_STEPS.length - 1, progress));
+                int idx = Math.max(0, Math.min(ISO_STEPS.length - 1, index));
                 int val = Math.max(minIso, Math.min(maxIso, ISO_STEPS[idx]));
                 curIso = val;
                 if (listener != null) listener.onIsoChanged(val);
                 break;
             }
             case TAB_SHUTTER: {
-                int idx = Math.max(0, Math.min(SHUTTER_DENOMS.length - 1, progress));
+                int idx = Math.max(0, Math.min(SHUTTER_DENOMS.length - 1, index));
                 long ns = 1_000_000_000L / SHUTTER_DENOMS[idx];
                 curShutterNs = ns;
                 if (listener != null) listener.onShutterChanged(ns);
                 break;
             }
             case TAB_WB: {
-                int kelvin = 2400 + progress * 100; // 2400K .. 7600K
+                int idx = Math.max(0, Math.min(WB_KELVINS.length - 1, index));
+                int kelvin = WB_KELVINS[idx];
                 curWb = kelvin;
                 if (listener != null) listener.onWbKelvinChanged(kelvin);
                 break;
             }
             case TAB_FOCUS: {
-                // 0 = infinity (0.0 diopters), 100 = closest macro (maxFocusDiopters)
-                float d = (progress / 100f) * maxFocusDiopters;
+                int idx = Math.max(0, Math.min(FOCUS_STEPS - 1, index));
+                float d = (idx / (float) (FOCUS_STEPS - 1)) * maxFocusDiopters;
                 curFocus = d;
                 if (listener != null) listener.onFocusChanged(d, adjusting);
                 break;
@@ -213,26 +210,36 @@ public class ProDrawerView extends LinearLayout {
     }
 
     private void refreshUi() {
-        updatingSeek = true;
         switch (selectedTab) {
-            case TAB_ISO:
-                seekBar.setMax(ISO_STEPS.length - 1);
-                seekBar.setProgress(curIso != null ? closestIsoIdx(curIso) : 3);
+            case TAB_ISO: {
+                String[] lbls = new String[ISO_STEPS.length];
+                for (int i = 0; i < ISO_STEPS.length; i++) lbls[i] = String.valueOf(ISO_STEPS[i]);
+                rulerSlider.configure(lbls, 2, 3, curIso != null ? closestIsoIdx(curIso) : 3);
                 break;
-            case TAB_SHUTTER:
-                seekBar.setMax(SHUTTER_DENOMS.length - 1);
-                seekBar.setProgress(curShutterNs != null ? closestShutterIdx(curShutterNs) : 7); // 1/60s default
+            }
+            case TAB_SHUTTER: {
+                String[] lbls = new String[SHUTTER_DENOMS.length];
+                for (int i = 0; i < SHUTTER_DENOMS.length; i++) lbls[i] = "1/" + SHUTTER_DENOMS[i];
+                rulerSlider.configure(lbls, 2, 3, curShutterNs != null ? closestShutterIdx(curShutterNs) : 7);
                 break;
-            case TAB_WB:
-                seekBar.setMax(52); // 2400..7600K step 100K
-                seekBar.setProgress(curWb != null ? Math.max(0, Math.min(52, (curWb - 2400) / 100)) : 28);
+            }
+            case TAB_WB: {
+                String[] lbls = new String[WB_KELVINS.length];
+                for (int i = 0; i < WB_KELVINS.length; i++) lbls[i] = WB_KELVINS[i] + "K";
+                rulerSlider.configure(lbls, 3, 2, curWb != null ? closestWbIdx(curWb) : 14);
                 break;
-            case TAB_FOCUS:
-                seekBar.setMax(100);
-                seekBar.setProgress(curFocus != null ? Math.round((curFocus / Math.max(0.1f, maxFocusDiopters)) * 100f) : 0);
+            }
+            case TAB_FOCUS: {
+                String[] lbls = new String[FOCUS_STEPS];
+                for (int i = 0; i < FOCUS_STEPS; i++) {
+                    float d = (i / (float) (FOCUS_STEPS - 1)) * maxFocusDiopters;
+                    lbls[i] = formatFocus(d);
+                }
+                int init = curFocus != null ? Math.round((curFocus / Math.max(0.1f, maxFocusDiopters)) * (FOCUS_STEPS - 1)) : 0;
+                rulerSlider.configure(lbls, 4, 2, init);
                 break;
+            }
         }
-        updatingSeek = false;
         refreshLabelsOnly();
     }
 
@@ -254,18 +261,31 @@ public class ProDrawerView extends LinearLayout {
 
         switch (selectedTab) {
             case TAB_ISO:
-                liveHint.setText(curIso == null ? "AUTO" : "ISO " + curIso);
+                liveHint.setText(curIso == null ? "ISO · AUTO" : "ISO " + curIso);
                 break;
             case TAB_SHUTTER:
-                liveHint.setText(curShutterNs == null ? "AUTO" : formatShutter(curShutterNs));
+                liveHint.setText(curShutterNs == null ? "SHUTTER · AUTO" : "SHUTTER  " + formatShutter(curShutterNs));
                 break;
             case TAB_WB:
-                liveHint.setText(curWb == null ? "AUTO" : curWb + "K");
+                liveHint.setText(curWb == null ? "WB · AUTO" : "WB  " + curWb + "K");
                 break;
             case TAB_FOCUS:
-                liveHint.setText(curFocus == null ? "AUTO" : formatFocus(curFocus));
+                liveHint.setText(curFocus == null ? "FOCUS · AUTO" : "FOCUS  " + formatFocus(curFocus));
                 break;
         }
+    }
+
+    private static int closestWbIdx(int kelvin) {
+        int best = 0;
+        int diff = Integer.MAX_VALUE;
+        for (int i = 0; i < WB_KELVINS.length; i++) {
+            int d = Math.abs(WB_KELVINS[i] - kelvin);
+            if (d < diff) {
+                diff = d;
+                best = i;
+            }
+        }
+        return best;
     }
 
     private static int closestIsoIdx(int iso) {

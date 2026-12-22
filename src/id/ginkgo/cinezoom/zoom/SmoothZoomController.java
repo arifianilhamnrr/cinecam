@@ -35,11 +35,17 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
 
     private float presetStiffness = 165.0f; // Smooth iPhone-like progressive preset ramp (0.6->0.7->0.8->0.9->1.0)
     private boolean userDragging = false;
+    private boolean awaitingUwSwap = false;
+    private long uwSwapHoldStartMs = 0L;
     private long lastFrameNs = 0L;
     private boolean running = false;
 
     public SmoothZoomController(Listener listener) {
         this.listener = listener;
+    }
+
+    public void notifyLensSwapSettled() {
+        awaitingUwSwap = false;
     }
 
     public void configure(boolean hasUltrawide, float ultrawideBase, float maxMainZoom) {
@@ -116,6 +122,7 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
         currentLogZoom = Math.log(clamped);
         targetLogZoom = currentLogZoom;
         velocityLog = 0.0;
+        awaitingUwSwap = false;
         activeLensIsUltrawide = decideWantUltrawide(clamped);
         dispatchCurrent();
     }
@@ -123,6 +130,9 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
     public void animateToZoom(float zoom) {
         float clamped = clampZoom(zoom);
         targetLogZoom = Math.log(clamped);
+        if (clamped >= 0.99f) {
+            awaitingUwSwap = false;
+        }
         ensureRunning();
     }
 
@@ -144,6 +154,7 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
     }
 
     public void stop() {
+        awaitingUwSwap = false;
         if (running) {
             running = false;
             Choreographer.getInstance().removeFrameCallback(this);
@@ -170,9 +181,9 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
             if (target >= 1.0f && globalZoom >= 0.975f) return false;
             return globalZoom < 0.99f;
         } else {
-            // Wider downward hysteresis (0.90x-0.93x) prevents jittery bouncing right near 1.0x
-            if (target < 0.91f && globalZoom <= 0.955f) return true;
-            return globalZoom < 0.915f;
+            // Switch into Ultrawide right at ~0.95x (0.9x) BEFORE dropping to 0.6x so 1x frame never shrinks tiny!
+            if (target < 0.95f && globalZoom <= 0.985f) return true;
+            return globalZoom < 0.94f;
         }
     }
 
@@ -196,6 +207,16 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
         double dt = (frameTimeNanos - lastFrameNs) / 1_000_000_000.0;
         lastFrameNs = frameTimeNanos;
         if (dt > 0.05) dt = 0.05; // clamp hitch
+
+        if (awaitingUwSwap) {
+            // Wait up to 420ms for Ultrawide's first live frame at 0.95x before smoothly gliding 0.9->0.8->0.7->0.6!
+            if (android.os.SystemClock.uptimeMillis() - uwSwapHoldStartMs < 420L) {
+                dispatchCurrent();
+                Choreographer.getInstance().postFrameCallback(this);
+                return;
+            }
+            awaitingUwSwap = false;
+        }
 
         // Silky critically damped tracking during active drags + cinematic/iPhone preset ramps
         double k = userDragging ? 520.0 : presetStiffness;
@@ -223,7 +244,17 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
 
     private void dispatchCurrent() {
         float gZoom = clampZoom((float) Math.exp(currentLogZoom));
+        boolean prevUw = activeLensIsUltrawide;
         boolean wantUw = decideWantUltrawide(gZoom);
+        if (!prevUw && wantUw && !lockedToSingleLens && getTargetGlobalZoom() < 0.94f) {
+            // Crossing 1.0x -> Ultrawide: snap handoff point to 0.95x and wait for live UW frame
+            // so the 1x frame never shrinks down; once UW arrives, it glides 0.95 -> 0.9 -> 0.8 -> 0.7 -> 0.6!
+            gZoom = Math.max(ultrawideBase, 0.95f);
+            currentLogZoom = Math.log(gZoom);
+            velocityLog = 0.0;
+            awaitingUwSwap = true;
+            uwSwapHoldStartMs = android.os.SystemClock.uptimeMillis();
+        }
         activeLensIsUltrawide = wantUw;
         float localRatio = wantUw ? Math.max(1.0f, gZoom / ultrawideBase) : Math.max(1.0f, gZoom);
         if (listener != null) {
