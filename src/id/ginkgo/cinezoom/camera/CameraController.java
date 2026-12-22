@@ -480,13 +480,18 @@ public class CameraController {
                         ByteBuffer buf = img.getPlanes()[0].getBuffer();
                         byte[] bytes = new byte[buf.remaining()];
                         buf.get(bytes);
-                        final PhotoPostProcessor.PhotoMeta metaCopy = pendingPhotoMeta;
+                        final PhotoPostProcessor.PhotoMeta metaCopy = pendingPhotoMeta != null
+                                ? pendingPhotoMeta.copy()
+                                : new PhotoPostProcessor.PhotoMeta();
                         new Thread(() -> {
                             try {
                                 Uri uri = PhotoPostProcessor.processAndSave(context, bytes, metaCopy);
                                 if (callback != null) callback.onPhotoSaved(uri, false);
-                            } catch (Exception ex) {
+                            } catch (Throwable ex) {
                                 Log.e(TAG, "Post-process JPEG failed", ex);
+                                if (callback != null) {
+                                    callback.onCameraError("Gagal memproses foto: " + ex.getMessage());
+                                }
                             }
                         }, "CineZoomPhotoProc").start();
                     } catch (Exception e) {

@@ -190,7 +190,7 @@ public class GalleryActivity extends Activity {
     private void showCurrentItem() {
         videoView.stopPlayback();
         if (items.isEmpty()) {
-            titleView.setText("Gallery · v1.6.0");
+            titleView.setText("Gallery · v" + getAppVersionName());
             emptyView.setVisibility(View.VISIBLE);
             imageView.setVisibility(View.GONE);
             videoView.setVisibility(View.GONE);
@@ -375,6 +375,14 @@ public class GalleryActivity extends Activity {
         iv.setPadding(dp(14), dp(8), dp(14), dp(8));
         iv.setLayoutParams(new LinearLayout.LayoutParams(dp(54), dp(36)));
         return iv;
+    }
+
+    private String getAppVersionName() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception e) {
+            return "0.1.0";
+        }
     }
 
     private int dp(int v) {

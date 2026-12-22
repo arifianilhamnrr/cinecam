@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- iOS 27 Camera Controls 6-dot grid icon (3x2 symmetrical dots) -->
+    <path android:fillColor="#FFFFFFFF" android:pathData="M6.5,8.5m-1.7,0a1.7,1.7 0,1 1,3.4 0a1.7,1.7 0,1 1,-3.4 0" />
+    <path android:fillColor="#FFFFFFFF" android:pathData="M12,8.5m-1.7,0a1.7,1.7 0,1 1,3.4 0a1.7,1.7 0,1 1,-3.4 0" />
+    <path android:fillColor="#FFFFFFFF" android:pathData="M17.5,8.5m-1.7,0a1.7,1.7 0,1 1,3.4 0a1.7,1.7 0,1 1,-3.4 0" />
+    <path android:fillColor="#FFFFFFFF" android:pathData="M6.5,15.5m-1.7,0a1.7,1.7 0,1 1,3.4 0a1.7,1.7 0,1 1,-3.4 0" />
+    <path android:fillColor="#FFFFFFFF" android:pathData="M12,15.5m-1.7,0a1.7,1.7 0,1 1,3.4 0a1.7,1.7 0,1 1,-3.4 0" />
+    <path android:fillColor="#FFFFFFFF" android:pathData="M17.5,15.5m-1.7,0a1.7,1.7 0,1 1,3.4 0a1.7,1.7 0,1 1,-3.4 0" />
+</vector>

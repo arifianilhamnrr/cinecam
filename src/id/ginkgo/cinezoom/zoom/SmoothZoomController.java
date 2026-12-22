@@ -166,12 +166,13 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
         if (lockedToSingleLens) return lockedLensIsUltrawide;
         float target = getTargetGlobalZoom();
         if (activeLensIsUltrawide) {
-            // Switch right around 0.96x-0.98x when heading into Main range
-            if (target >= 1.0f && globalZoom >= 0.93f) return false;
-            return globalZoom < 0.98f;
+            // Smooth upward handoff into Main around 0.96x-0.98x
+            if (target >= 1.0f && globalZoom >= 0.95f) return false;
+            return globalZoom < 0.985f;
         } else {
-            if (target < 0.94f && globalZoom <= 0.99f) return true;
-            return globalZoom < 0.94f;
+            // Wider downward hysteresis (0.90x-0.93x) prevents jittery bouncing right near 1.0x
+            if (target < 0.91f && globalZoom <= 0.96f) return true;
+            return globalZoom < 0.915f;
         }
     }
 
@@ -196,8 +197,8 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
         lastFrameNs = frameTimeNanos;
         if (dt > 0.05) dt = 0.05; // clamp hitch
 
-        // Tight tracking while user actively drags wheel/pinch; smooth spring on preset taps!
-        double k = userDragging ? 780.0 : presetStiffness;
+        // Silky critically damped tracking during active drags + cinematic/iPhone preset ramps
+        double k = userDragging ? 520.0 : presetStiffness;
         double c = 2.0 * Math.sqrt(k);
         double disp = currentLogZoom - targetLogZoom;
         double accel = -k * disp - c * velocityLog;

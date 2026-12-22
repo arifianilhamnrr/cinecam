@@ -31,7 +31,7 @@ import java.nio.FloatBuffer;
 public class GlVideoEngine {
     private static final String TAG = "CineZoom.GlEngine";
 
-    public static final int MAX_GLASS_SHAPES = 14;
+    public static final int MAX_GLASS_SHAPES = 20;
 
     private static final float[] FULL_QUAD = {
             -1f, -1f, 0f, 0f,
@@ -121,28 +121,34 @@ public class GlVideoEngine {
             "  float l = luma(c);\n" +
             "  float vigDist = length(uv - vec2(0.5)) * 1.414;\n" +
             "  if (mode < 1.5) {\n" +
-            "    // 1: LEICA VIBRANT (rich clean colors + gentle warm highlight lift)\n" +
-            "    vec3 sat = mix(vec3(l), c, 1.24);\n" +
-            "    sat = clamp((sat - 0.5) * 1.08 + 0.5, 0.0, 1.0);\n" +
-            "    sat.r = clamp(sat.r * 1.02, 0.0, 1.0);\n" +
-            "    float vig = 1.0 - smoothstep(0.65, 1.15, vigDist) * 0.14;\n" +
-            "    return sat * vig;\n" +
+            "    // 1: LEICA VIBRANT (luminous clean colors + punchy gentle contrast)\n" +
+            "    vec3 sat = mix(vec3(l), c, 1.26);\n" +
+            "    sat = clamp((sat - 0.5) * 1.09 + 0.5, 0.0, 1.0);\n" +
+            "    sat = vec3(sat.r * 1.025, sat.g * 1.005, sat.b * 0.99);\n" +
+            "    float vig = 1.0 - smoothstep(0.62, 1.15, vigDist) * 0.14;\n" +
+            "    return clamp(sat * vig, 0.0, 1.0);\n" +
             "  } else if (mode < 2.5) {\n" +
-            "    // 2: LEICA AUTHENTIC (moody deep shadows, rich micro-contrast, optical vignette)\n" +
-            "    vec3 sat = mix(vec3(l), c, 0.91);\n" +
-            "    sat = clamp((sat - 0.48) * 1.16 + 0.44, 0.0, 1.0);\n" +
-            "    sat = vec3(sat.r * 1.02, sat.g * 1.00, sat.b * 0.96);\n" +
-            "    float vig = 1.0 - smoothstep(0.48, 1.08, vigDist) * 0.34;\n" +
+            "    // 2: LEICA AUTHENTIC (filmic S-curve deep shadows, restrained natural color, cool shadow/warm highlight split, optical vignette)\n" +
+            "    vec3 sat = mix(vec3(l), c, 0.89);\n" +
+            "    // Filmic S-curve toe & shoulder for Leica M-style micro-contrast\n" +
+            "    vec3 sCurve = sat * sat * (3.0 - 2.0 * sat);\n" +
+            "    sat = mix(sat, sCurve, 0.36);\n" +
+            "    sat = clamp((sat - 0.48) * 1.16 + 0.43, 0.0, 1.0);\n" +
+            "    // Subtle cool shadows + warm ivory highlights\n" +
+            "    vec3 shTint = vec3(-0.014, 0.002, 0.016) * (1.0 - smoothstep(0.0, 0.45, l));\n" +
+            "    vec3 hlTint = vec3(0.022, 0.008, -0.018) * smoothstep(0.52, 1.0, l);\n" +
+            "    sat = clamp(sat + shTint + hlTint, 0.0, 1.0);\n" +
+            "    float vig = 1.0 - smoothstep(0.45, 1.06, vigDist) * 0.38;\n" +
             "    return clamp(sat * vig, 0.0, 1.0);\n" +
             "  } else if (mode < 3.5) {\n" +
             "    // 3: LEICA B&W NATURAL (filmic monochrome)\n" +
-            "    float bw = clamp((l - 0.49) * 1.14 + 0.47, 0.0, 1.0);\n" +
-            "    float vig = 1.0 - smoothstep(0.55, 1.12, vigDist) * 0.22;\n" +
+            "    float bw = clamp((l - 0.49) * 1.15 + 0.47, 0.0, 1.0);\n" +
+            "    float vig = 1.0 - smoothstep(0.54, 1.12, vigDist) * 0.22;\n" +
             "    return vec3(bw * vig);\n" +
             "  } else {\n" +
             "    // 4: LEICA B&W HIGH CONTRAST (dramatic street monochrome)\n" +
-            "    float bw = clamp((l - 0.49) * 1.46 + 0.46, 0.0, 1.0);\n" +
-            "    float vig = 1.0 - smoothstep(0.46, 1.05, vigDist) * 0.36;\n" +
+            "    float bw = clamp((l - 0.49) * 1.48 + 0.45, 0.0, 1.0);\n" +
+            "    float vig = 1.0 - smoothstep(0.45, 1.05, vigDist) * 0.38;\n" +
             "    return vec3(bw * vig);\n" +
             "  }\n" +
             "}\n" +
@@ -199,6 +205,7 @@ public class GlVideoEngine {
             "uniform float uRadius;\n" +
             "uniform vec2 uLightDir;\n" +
             "uniform vec4 uGlassTint;\n" +  // RGB + alpha (e.g. warm gold or neutral clear)
+            "uniform float uGlassOpacity;\n" + // iOS 27 transparency slider: 0.0=Ultraclear, 0.5=Default, 1.0=Tinted
             "varying vec2 vScreenUv;\n" +
             "float sdRoundedBox(vec2 p, vec2 b, float r) {\n" +
             "  vec2 q = abs(p) - b + r;\n" +
@@ -221,20 +228,20 @@ public class GlVideoEngine {
             "  n = (nLen > 0.0001) ? (n / nLen) : vec2(0.0, 1.0);\n" +
             "  // QWEA0 adaptiveLensScale & gravitational-lens inverse-power bevel profile (p = 2.0)\n" +
             "  float shortSide = min(b.x, b.y) * 2.0;\n" +
-            "  float bevel = clamp(shortSide * 0.30, 8.0, 36.0);\n" +
-            "  float refractPx = clamp(shortSide * 0.42, 10.0, 42.0);\n" +
+            "  float bevel = clamp(shortSide * 0.28, 8.0, 34.0);\n" +
+            "  float refractPx = clamp(shortSide * 0.36, 9.0, 38.0) * (1.10 - 0.45 * uGlassOpacity);\n" +
             "  float t = clamp(-d / max(bevel, 1.0), 0.0, 1.0);\n" +
             "  float gB = 0.04; // pow(5.0, -2.0)\n" +
             "  float invPow = 1.0 / ((1.0 + 4.0 * t) * (1.0 + 4.0 * t));\n" +
             "  float slope = clamp((invPow - gB) / (1.0 - gB), 0.0, 1.0);\n" +
-            "  // Inward sampling (iOS 26/27 compressed mirror rim) + RGB chromatic dispersion\n" +
+            "  // Inward sampling (iOS 27 uniform refraction) + subtle RGB chromatic dispersion\n" +
             "  vec2 offsetUv = (-n * (slope * refractPx)) / uViewport;\n" +
-            "  float disp = 0.16;\n" +
+            "  float disp = 0.14 * (1.0 - 0.4 * uGlassOpacity);\n" +
             "  vec2 uvR = clamp(vScreenUv + offsetUv * (1.0 - disp * slope), vec2(0.002), vec2(0.998));\n" +
             "  vec2 uvG = clamp(vScreenUv + offsetUv,                        vec2(0.002), vec2(0.998));\n" +
             "  vec2 uvB = clamp(vScreenUv + offsetUv * (1.0 + disp * slope), vec2(0.002), vec2(0.998));\n" +
-            "  // Blend frosted blur in interior with sharp refracted lens compression right at rim\n" +
-            "  float rimCrisp = smoothstep(0.25, 0.95, slope) * 0.55;\n" +
+            "  // iOS 27 stronger background diffusion + crisp refracted rim\n" +
+            "  float rimCrisp = smoothstep(0.28, 0.95, slope) * (0.48 - 0.20 * uGlassOpacity);\n" +
             "  vec3 blurCol = vec3(\n" +
             "    texture2D(uBackdropBlur, uvR).r,\n" +
             "    texture2D(uBackdropBlur, uvG).g,\n" +
@@ -251,24 +258,27 @@ public class GlVideoEngine {
             "  float satNow = max(col.r, max(col.g, col.b)) - min(col.r, min(col.g, col.b));\n" +
             "  float room = 1.0 - smoothstep(0.2, 0.85, satNow);\n" +
             "  float hl = 1.0 - smoothstep(0.75, 0.98, lum);\n" +
-            "  float vib = 1.0 + 0.35 * mix(0.3, 1.0, room * hl);\n" +
+            "  float vib = 1.0 + 0.34 * mix(0.3, 1.0, room * hl);\n" +
             "  col = clamp(mix(vec3(lum), col, vib), vec3(0.0), vec3(1.0));\n" +
-            "  // Adaptive dark camera glass legibility + optional glassTint (e.g. gold/crimson)\n" +
-            "  col = mix(col, vec3(0.08, 0.08, 0.11), 0.34);\n" +
+            "  // iOS 27 Liquid Glass transparency slider: 0.14 (Ultraclear) .. 0.42 (Default) .. 0.76 (Tinted)\n" +
+            "  float baseDark = mix(0.14, 0.76, clamp(uGlassOpacity, 0.0, 1.0));\n" +
+            "  col = mix(col, vec3(0.07, 0.07, 0.10), baseDark);\n" +
             "  if (uGlassTint.a > 0.005) {\n" +
             "    vec3 absorbed = col * mix(vec3(1.0), uGlassTint.rgb, 0.75);\n" +
-            "    vec3 scattered = uGlassTint.rgb * (0.42 * (1.0 - lum));\n" +
+            "    vec3 scattered = uGlassTint.rgb * (0.44 * (1.0 - lum));\n" +
             "    col = mix(col, clamp(absorbed + scattered, vec3(0.0), vec3(1.0)), uGlassTint.a);\n" +
             "  }\n" +
-            "  // QWEA0 Dual-Lobe Sensor-Driven Specular Rim Highlight (front + internal back reflection)\n" +
+            "  // iOS 27 darkened outer separation edge + brighter dual-lobe specular inner rim\n" +
+            "  float outerDark = clamp(1.0 - abs(d + 0.4) / 1.8, 0.0, 1.0) * cov;\n" +
+            "  col *= (1.0 - outerDark * 0.28);\n" +
             "  float facing = dot(n, -uLightDir);\n" +
             "  float lobeF = pow(max(facing, 0.0), 4.0);\n" +
             "  float lobeB = pow(max(-facing, 0.0), 4.0);\n" +
-            "  float bandW = clamp(bevel * 0.32, 2.0, 8.0);\n" +
-            "  float glowIn = clamp((-d - 1.0) / 2.0, 0.0, 1.0);\n" +
+            "  float bandW = clamp(bevel * 0.30, 2.0, 8.0);\n" +
+            "  float glowIn = clamp((-d - 1.2) / 2.2, 0.0, 1.0);\n" +
             "  float glow = glowIn * pow(clamp(1.0 - (-d - 3.0) / bandW, 0.0, 1.0), 1.5) * cov;\n" +
-            "  float hair = clamp(1.0 - abs(d + 1.0) / 2.2, 0.0, 1.0) * cov;\n" +
-            "  float spec = hair * 0.76 * (lobeF + lobeB) + glow * 0.16 * lobeF + hair * 0.12;\n" +
+            "  float hair = clamp(1.0 - abs(d + 1.4) / 2.1, 0.0, 1.0) * cov;\n" +
+            "  float spec = hair * 0.84 * (lobeF + lobeB) + glow * 0.18 * lobeF + hair * 0.16;\n" +
             "  col = clamp(col + vec3(spec), vec3(0.0), vec3(1.0));\n" +
             "  gl_FragColor = vec4(col, cov);\n" +
             "}\n";
@@ -338,17 +348,21 @@ public class GlVideoEngine {
     private final float[] frozenMatrix = new float[16];
     private final float[] identityMatrix = new float[16];
 
-    // Lens transition state
+    // Lens transition state (bidirectional FOV-matched optical crossfade)
     private boolean waitingForNewLensFrame = false;
+    private boolean newLensSignaled = false;
+    private int settleFramesRemaining = 0;
     private boolean crossfading = false;
     private long crossfadeStartMs = 0L;
-    private static final long CROSSFADE_DURATION_MS = 140L;
+    private static final long CROSSFADE_DURATION_MS = 220L;
     private float frozenBaseGlobalZoom = 1.0f;
     private volatile float liveGlobalZoom = 1.0f;
+    private volatile float appliedIspGlobalZoom = 1.0f;
 
-    // Focus peaking & Leica real-time color grading
+    // Focus peaking, Leica real-time color grading & iOS 27 Liquid Glass transparency slider
     private volatile boolean focusPeakingActive = false;
     private volatile int leicaFilterMode = 0;
+    private volatile float liquidGlassTint = 0.50f;
 
     // Cinematic Mode bokeh state
     private volatile boolean cinematicBokehEnabled = false;
@@ -363,12 +377,16 @@ public class GlVideoEngine {
     // QWEA0 Liquid Glass shapes rendered on Preview
     private volatile GlassShape[] glassShapes = new GlassShape[0];
 
-    // Encoder state
+    // Encoder state (supports normal, Time-Lapse frame decimation, and Slo-Mo PTS scaling)
     private Runnable onEncoderFrameRendered;
     private long recordingStartNs = 0L;
     private long lastEncoderWallNs = 0L;
     private long lastEncoderPtsNs = -1L;
     private int targetEncoderFps = 30;
+    private int timeLapseStride = 1;      // >1 for Time-Lapse (capture 1 of every N frames)
+    private int timeLapseFrameCounter = 0;
+    private long encodedFrameCount = 0L;
+    private float slowMoTimeScale = 1.0f; // >1.0f for Slo-Mo (e.g. 2.0f or 4.0f)
     private boolean bridgeTickerRunning = false;
 
     private final Runnable bridgeTickRunnable = new Runnable() {
@@ -468,6 +486,11 @@ public class GlVideoEngine {
     }
 
     public void attachEncoderSurface(Surface encoderSurface, int width, int height, int fps, long recordEpochNs, Runnable onFrameDrained) {
+        attachEncoderSurface(encoderSurface, width, height, fps, recordEpochNs, 1, 1.0f, onFrameDrained);
+    }
+
+    public void attachEncoderSurface(Surface encoderSurface, int width, int height, int fps, long recordEpochNs,
+                                     int timeLapseEveryN, float slowMoScale, Runnable onFrameDrained) {
         if (glHandler == null) return;
         glHandler.post(() -> {
             detachEncoderInternal();
@@ -475,6 +498,10 @@ public class GlVideoEngine {
                 encoderW = width;
                 encoderH = height;
                 targetEncoderFps = Math.max(24, fps);
+                timeLapseStride = Math.max(1, timeLapseEveryN);
+                slowMoTimeScale = Math.max(1.0f, slowMoScale);
+                timeLapseFrameCounter = 0;
+                encodedFrameCount = 0L;
                 onEncoderFrameRendered = onFrameDrained;
                 recordingStartNs = recordEpochNs > 0L ? recordEpochNs : System.nanoTime();
                 lastEncoderWallNs = 0L;
@@ -533,6 +560,14 @@ public class GlVideoEngine {
         this.liveGlobalZoom = Math.max(0.5f, globalZoom);
     }
 
+    public void setAppliedIspGlobalZoom(float appliedGlobalZoom) {
+        this.appliedIspGlobalZoom = Math.max(0.5f, appliedGlobalZoom);
+    }
+
+    public void setLiquidGlassTint(float level) {
+        this.liquidGlassTint = Math.max(0f, Math.min(1f, level));
+    }
+
     public void setGlassShapes(GlassShape[] shapes) {
         this.glassShapes = (shapes != null) ? shapes : new GlassShape[0];
     }
@@ -546,6 +581,8 @@ public class GlVideoEngine {
             frozenBaseGlobalZoom = Math.max(0.5f, currentGlobalZoom);
             liveGlobalZoom = frozenBaseGlobalZoom;
             waitingForNewLensFrame = true;
+            newLensSignaled = false;
+            settleFramesRemaining = 2;
             crossfading = false;
             if (!bridgeTickerRunning) {
                 bridgeTickerRunning = true;
@@ -557,10 +594,10 @@ public class GlVideoEngine {
     public void notifyNewLensReady() {
         if (glHandler == null) return;
         glHandler.post(() -> {
-            waitingForNewLensFrame = false;
-            bridgeTickerRunning = false;
-            crossfading = true;
-            crossfadeStartMs = SystemClock.uptimeMillis();
+            if (waitingForNewLensFrame) {
+                newLensSignaled = true;
+                settleFramesRemaining = 2;
+            }
         });
     }
 
@@ -633,6 +670,16 @@ public class GlVideoEngine {
             Log.w(TAG, "updateTexImage failed", e);
             return;
         }
+        if (waitingForNewLensFrame && newLensSignaled) {
+            settleFramesRemaining--;
+            if (settleFramesRemaining <= 0) {
+                waitingForNewLensFrame = false;
+                newLensSignaled = false;
+                bridgeTickerRunning = false;
+                crossfading = true;
+                crossfadeStartMs = SystemClock.uptimeMillis();
+            }
+        }
         renderAllOutputs(System.nanoTime());
     }
 
@@ -645,8 +692,10 @@ public class GlVideoEngine {
                 crossfading = false;
                 return 0f;
             }
-            float p = elapsed / (float) CROSSFADE_DURATION_MS;
-            return (1f - p) * (1f - p);
+            float p = Math.max(0f, Math.min(1f, elapsed / (float) CROSSFADE_DURATION_MS));
+            // Smooth cubic S-curve optical crossfade (zero harsh snap)
+            float smooth = p * p * (3f - 2f * p);
+            return 1f - smooth;
         }
         return 0f;
     }
@@ -669,7 +718,7 @@ public class GlVideoEngine {
         if ((cinematicBokehEnabled && frozenMix < 0.5f) || needGlass) {
             // 1. Capture display-aligned live frame into sharpTexId (360x640)
             //    When Cinematic Bokeh is ON, capture with identityMatrix so vTexFrozen aligns for both preview & encoder!
-            buildSingleMatrix(liveMatrix, previewW, previewH, frontMirrored, 1.0f);
+            buildSingleMatrix(liveMatrix, previewW, previewH, frontMirrored, computeLiveMicroZoomScale());
             captureLiveFrameToFbo(fboSharpId, BLUR_W, BLUR_H, cinematicBokehEnabled ? identityMatrix : liveMatrix);
 
             // Blur radius: wide creamy DSLR blur for Cinematic f/1.4-f/8.0, or crisp frosted glass blur for UI
@@ -680,7 +729,8 @@ public class GlVideoEngine {
                 stepScale = 1.15f + fFactor * 2.15f; // smooth 2-pass ~13px effective optical radius on 360x640!
                 hlBoost = 0.45f;
             } else {
-                stepScale = 1.65f; // crisp frosted Apple Liquid Glass backdrop blur
+                // iOS 27 diffuses busy backgrounds more uniformly (slightly softer frost)
+                stepScale = 1.85f;
                 hlBoost = 0.0f;
             }
 
@@ -690,7 +740,7 @@ public class GlVideoEngine {
             runSeparableBlurPass(blurTexAId, fboBlurBId, 0f, stepScale / BLUR_H, hlBoost);
         }
 
-        // 1. Render Preview (60fps, optional focus peaking, + live QWEA0 Liquid Glass UI pass!)
+        // 1. Render Preview (60fps, optional focus peaking, + live iOS 27 Liquid Glass UI pass!)
         if (previewEglSurface != null) {
             eglCore.makeCurrent(previewEglSurface);
             GLES20.glViewport(0, 0, previewW, previewH);
@@ -701,8 +751,8 @@ public class GlVideoEngine {
                 // If Cinematic mode captured identity-aligned sharpTex, also prepare preview-aligned backdrop for glass
                 if (cinematicBokehEnabled) {
                     captureLiveFrameToFbo(fboSharpId, BLUR_W, BLUR_H, liveMatrix);
-                    runSeparableBlurPass(sharpTexId, fboBlurAId, 1.6f / BLUR_W, 0f, 0f);
-                    runSeparableBlurPass(blurTexAId, fboBlurBId, 0f, 1.6f / BLUR_H, 0f);
+                    runSeparableBlurPass(sharpTexId, fboBlurAId, 1.85f / BLUR_W, 0f, 0f);
+                    runSeparableBlurPass(blurTexAId, fboBlurBId, 0f, 1.85f / BLUR_H, 0f);
                     eglCore.makeCurrent(previewEglSurface);
                     GLES20.glViewport(0, 0, previewW, previewH);
                 }
@@ -715,10 +765,32 @@ public class GlVideoEngine {
         if (encoderEglSurface != null) {
             long minIntervalNs = (long) (0.72 * (1_000_000_000L / Math.max(24, targetEncoderFps)));
             if (lastEncoderWallNs == 0L || (nowNs - lastEncoderWallNs) >= minIntervalNs) {
-                long relNs = Math.max(0L, nowNs - recordingStartNs);
-                long ptsNs = (lastEncoderPtsNs < 0L) ? relNs : Math.max(lastEncoderPtsNs + 1_000_000L, relNs);
                 lastEncoderWallNs = nowNs;
+
+                // Time-Lapse decimation: only encode 1 of every timeLapseStride frames
+                if (timeLapseStride > 1) {
+                    int idx = timeLapseFrameCounter++;
+                    if ((idx % timeLapseStride) != 0) {
+                        return;
+                    }
+                }
+
+                long ptsNs;
+                if (timeLapseStride > 1) {
+                    // Clean constant 30fps playback timeline for Time-Lapse
+                    long frameDurNs = 1_000_000_000L / Math.max(24, targetEncoderFps);
+                    ptsNs = encodedFrameCount * frameDurNs;
+                } else if (slowMoTimeScale > 1.05f) {
+                    // Stretch presentation timestamps cleanly for buttery slow-motion playback
+                    long relNs = Math.max(0L, nowNs - recordingStartNs);
+                    long scaledNs = (long) (relNs * slowMoTimeScale);
+                    ptsNs = (lastEncoderPtsNs < 0L) ? scaledNs : Math.max(lastEncoderPtsNs + 1_000_000L, scaledNs);
+                } else {
+                    long relNs = Math.max(0L, nowNs - recordingStartNs);
+                    ptsNs = (lastEncoderPtsNs < 0L) ? relNs : Math.max(lastEncoderPtsNs + 1_000_000L, relNs);
+                }
                 lastEncoderPtsNs = ptsNs;
+                encodedFrameCount++;
 
                 // Ensure blurTexB has identity-aligned bokeh if cinematic mode overwrote it for preview glass
                 if (cinematicBokehEnabled && needGlass && frozenMix < 0.5f) {
@@ -742,11 +814,25 @@ public class GlVideoEngine {
         }
     }
 
+    /**
+     * Subtle real-time GL zoom bridge between 30Hz Camera2 ISP zoom steps and 60fps Choreographer target,
+     * eliminating micro-stutter & FOV pops during continuous zoom or lens transitions.
+     */
+    private float computeLiveMicroZoomScale() {
+        if (waitingForNewLensFrame) return 1.0f;
+        float ispZ = appliedIspGlobalZoom;
+        if (ispZ <= 0.4f) return 1.0f;
+        float ratio = liveGlobalZoom / ispZ;
+        // Clamp to subtle positive zoom-in bridge (1.0 .. 1.38) so edges never expose blank borders
+        return Math.max(1.0f, Math.min(1.38f, ratio));
+    }
+
     private void buildMatrices(int outW, int outH, boolean mirrorX) {
-        buildSingleMatrix(liveMatrix, outW, outH, mirrorX, 1.0f);
+        buildSingleMatrix(liveMatrix, outW, outH, mirrorX, computeLiveMicroZoomScale());
         float frozenScale = 1.0f;
         if ((waitingForNewLensFrame || crossfading) && frozenBaseGlobalZoom > 0.4f) {
-            frozenScale = Math.max(1.0f, Math.min(4.0f, liveGlobalZoom / frozenBaseGlobalZoom));
+            // Bidirectional scaling: smoothly zooms BOTH in (0.6x -> 1x) AND out (1x -> 0.6x)!
+            frozenScale = Math.max(0.62f, Math.min(3.5f, liveGlobalZoom / frozenBaseGlobalZoom));
         }
         buildSingleMatrix(frozenMatrix, outW, outH, mirrorX, frozenScale);
     }
@@ -767,7 +853,7 @@ public class GlVideoEngine {
             scaleY = camAspect / outAspect;
         }
 
-        float totalZoom = gyroStabilizer.getCropScale() * Math.max(1.0f, extraScale);
+        float totalZoom = gyroStabilizer.getCropScale() * Math.max(0.60f, extraScale);
         float invZoom = 1.0f / totalZoom;
 
         float sx = scaleX * invZoom * (mirrorX ? -1f : 1f);
@@ -908,6 +994,7 @@ public class GlVideoEngine {
         int uRad = GLES20.glGetUniformLocation(liquidGlassProgram, "uRadius");
         int uLight = GLES20.glGetUniformLocation(liquidGlassProgram, "uLightDir");
         int uTint = GLES20.glGetUniformLocation(liquidGlassProgram, "uGlassTint");
+        int uOpacity = GLES20.glGetUniformLocation(liquidGlassProgram, "uGlassOpacity");
 
         if (uTexM >= 0) GLES20.glUniformMatrix4fv(uTexM, 1, false, identityMatrix, 0);
         if (uLiveM >= 0) GLES20.glUniformMatrix4fv(uLiveM, 1, false, identityMatrix, 0);
@@ -915,6 +1002,7 @@ public class GlVideoEngine {
         GLES20.glUniform2f(uVp, previewW, previewH);
         // Flip Y for GL bottom-left coordinate space
         GLES20.glUniform2f(uLight, gyroStabilizer.getLightDirX(), -gyroStabilizer.getLightDirY());
+        if (uOpacity >= 0) GLES20.glUniform1f(uOpacity, liquidGlassTint);
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, blurTexBId);

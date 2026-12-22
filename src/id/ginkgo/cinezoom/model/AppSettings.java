@@ -158,4 +158,32 @@ public class AppSettings {
     public void setLeicaWatermarkEnabled(boolean enabled) {
         prefs.edit().putBoolean("leica_watermark", enabled).apply();
     }
+
+    /** iOS 27 Liquid Glass transparency slider: 0.0f = Ultraclear, 0.5f = Default, 1.0f = Tinted */
+    public float getLiquidGlassTint() {
+        return prefs.getFloat("liquid_glass_tint", 0.50f);
+    }
+
+    public void setLiquidGlassTint(float level) {
+        float clamped = Math.max(0f, Math.min(1f, level));
+        prefs.edit().putFloat("liquid_glass_tint", clamped).apply();
+    }
+
+    /** Slow-Motion slowdown factor: 2 (2x slow) or 4 (4x slow) */
+    public int getSlowMoFactor() {
+        return prefs.getInt("slomo_factor", 2);
+    }
+
+    public void setSlowMoFactor(int factor) {
+        prefs.edit().putInt("slomo_factor", factor).apply();
+    }
+
+    /** Time-Lapse speedup multiplier: 5x, 15x, or 30x */
+    public int getTimeLapseSpeed() {
+        return prefs.getInt("timelapse_speed", 15);
+    }
+
+    public void setTimeLapseSpeed(int speed) {
+        prefs.edit().putInt("timelapse_speed", speed).apply();
+    }
 }

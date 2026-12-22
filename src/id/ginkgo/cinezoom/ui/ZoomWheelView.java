@@ -223,9 +223,10 @@ public class ZoomWheelView extends View {
         canvas.drawCircle(cx, arcCenterY, wheelRadius + dp(8f), dialBgPaint);
         canvas.drawCircle(cx, arcCenterY, wheelRadius + dp(8f), dialRimPaint);
 
-        // Floating glass readout pill above needle
-        String readout = formatZoomLabel(currentZoom, true);
-        float pillW = dp(56f);
+        // Floating glass readout pill above needle (zoom + equivalent focal length mm)
+        int eqMm = Math.max(13, Math.round(currentZoom * 26f));
+        String readout = formatZoomLabel(currentZoom, true) + " · " + eqMm + "mm";
+        float pillW = dp(94f);
         float pillH = dp(24f);
         readoutRect.set(cx - pillW * 0.5f, dp(4f), cx + pillW * 0.5f, dp(4f) + pillH);
         canvas.drawRoundRect(readoutRect, pillH * 0.5f, pillH * 0.5f, readoutBgPaint);
@@ -272,7 +273,10 @@ public class ZoomWheelView extends View {
             float lx = cx + (float) Math.cos(rad) * labelR;
             float ly = arcCenterY + (float) Math.sin(rad) * labelR;
             textPaint.setColor(Math.abs(km - currentZoom) < 0.08f ? 0xFFFFD60A : 0xAAFFFFFF);
-            canvas.drawText(formatZoomLabel(km, false), lx, ly + dp(3f), textPaint);
+            String markLabel = (km < 0.8f) ? "15mm"
+                    : (Math.abs(km - 1.0f) < 0.05f ? "26mm"
+                    : (Math.abs(km - 2.0f) < 0.05f ? "52mm" : formatZoomLabel(km, false)));
+            canvas.drawText(markLabel, lx, ly + dp(3f), textPaint);
         }
 
         // Glowing gold center indicator needle

@@ -13,22 +13,28 @@ import android.view.View;
 import android.view.animation.DecelerateInterpolator;
 
 /**
- * iOS 27 Liquid Glass floating 4-mode capsule switcher:
- * CINEMATIC | VIDEO | PHOTO | PORTRAIT
- * Supports BOTH tapping AND smooth finger dragging (thumb glides live under finger & snaps!).
+ * iOS 27 Liquid Glass floating scrollable 6-mode capsule switcher:
+ * TIME-LAPSE | SLO-MO | CINEMATIC | VIDEO | PHOTO | PORTRAIT
+ *
+ * The active mode always glides smoothly into the centered luminous glass pill,
+ * supporting both direct tap-to-jump and smooth finger dragging with haptic detents.
  */
 public class ModeSwitcherView extends View {
-    public static final int MODE_CINEMATIC = 0;
-    public static final int MODE_VIDEO = 1;
-    public static final int MODE_PHOTO = 2;
-    public static final int MODE_PORTRAIT = 3;
-    public static final int MODE_COUNT = 4;
+    public static final int MODE_TIMELAPSE = 0;
+    public static final int MODE_SLOMO = 1;
+    public static final int MODE_CINEMATIC = 2;
+    public static final int MODE_VIDEO = 3;
+    public static final int MODE_PHOTO = 4;
+    public static final int MODE_PORTRAIT = 5;
+    public static final int MODE_COUNT = 6;
 
     public interface Listener {
         void onModeSelected(int mode);
     }
 
-    private static final String[] LABELS = {"CINEMATIC", "VIDEO", "PHOTO", "PORTRAIT"};
+    private static final String[] LABELS = {
+            "TIME-LAPSE", "SLO-MO", "CINEMATIC", "VIDEO", "PHOTO", "PORTRAIT"
+    };
 
     private final Paint thumbFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint thumbRimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -38,22 +44,23 @@ public class ModeSwitcherView extends View {
 
     private Listener listener;
     private int activeMode = MODE_VIDEO;
-    private float thumbPos = 1f;
+    private float scrollPos = MODE_VIDEO; // continuous mode index centered in the capsule
     private ValueAnimator animator;
 
     private boolean dragging = false;
     private float downX = 0f;
+    private float dragStartPos = 0f;
     private int lastDragSnap = -1;
 
     public ModeSwitcherView(Context context) {
         super(context);
         thumbRimPaint.setStyle(Paint.Style.STROKE);
-        thumbRimPaint.setStrokeWidth(dp(0.9f));
+        thumbRimPaint.setStrokeWidth(dp(0.95f));
 
         textPaint.setTextAlign(Paint.Align.CENTER);
-        textPaint.setTextSize(dp(10.5f));
+        textPaint.setTextSize(dp(11.0f));
         textPaint.setFakeBoldText(true);
-        textPaint.setLetterSpacing(0.03f);
+        textPaint.setLetterSpacing(0.035f);
     }
 
     public void setListener(Listener listener) {
@@ -70,16 +77,16 @@ public class ModeSwitcherView extends View {
         float target = (float) clamped;
         if (animator != null) animator.cancel();
         if (animate) {
-            animator = ValueAnimator.ofFloat(thumbPos, target);
-            animator.setDuration(230);
-            animator.setInterpolator(new DecelerateInterpolator(2.2f));
+            animator = ValueAnimator.ofFloat(scrollPos, target);
+            animator.setDuration(240);
+            animator.setInterpolator(new DecelerateInterpolator(2.4f));
             animator.addUpdateListener(a -> {
-                thumbPos = (float) a.getAnimatedValue();
+                scrollPos = (float) a.getAnimatedValue();
                 invalidate();
             });
             animator.start();
         } else {
-            thumbPos = target;
+            scrollPos = target;
             invalidate();
         }
     }
@@ -87,15 +94,19 @@ public class ModeSwitcherView extends View {
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
         int availW = MeasureSpec.getSize(widthMeasureSpec);
-        int desired = (int) dp(328f);
-        setMeasuredDimension(availW > 0 ? Math.min(desired, availW) : desired, (int) dp(38f));
+        int desired = (int) dp(336f);
+        setMeasuredDimension(availW > 0 ? Math.min(desired, availW) : desired, (int) dp(40f));
     }
 
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
-        thumbFillPaint.setShader(new LinearGradient(0, 0, 0, h, 0x45FFFFFF, 0x22FFFFFF, Shader.TileMode.CLAMP));
-        thumbRimPaint.setShader(new LinearGradient(0, 0, 0, h, 0x8EFFFFFF, 0x28FFFFFF, Shader.TileMode.CLAMP));
+        thumbFillPaint.setShader(new LinearGradient(0, 0, 0, h, 0x4AFFFFFF, 0x22FFFFFF, Shader.TileMode.CLAMP));
+        thumbRimPaint.setShader(new LinearGradient(0, 0, 0, h, 0x9CFFFFFF, 0x2CFFFFFF, Shader.TileMode.CLAMP));
+    }
+
+    private float getItemSpacingPx() {
+        return dp(82f);
     }
 
     @Override
@@ -104,11 +115,15 @@ public class ModeSwitcherView extends View {
         int h = getHeight();
         if (w <= 0 || h <= 0) return;
 
-        // Outer capsule is rendered by live QWEA0 Liquid Glass refraction behind this view!
+        float cx = w * 0.5f;
         float pad = dp(3.5f);
-        float segW = (w - pad * 2f) / (float) MODE_COUNT;
-        float thumbLeft = pad + thumbPos * segW;
-        thumbRect.set(thumbLeft, pad, thumbLeft + segW, h - pad);
+        float itemStep = getItemSpacingPx();
+
+        // Dynamically size the centered Liquid Glass pill to fit the nearest active label nicely
+        int nearest = Math.max(0, Math.min(MODE_COUNT - 1, Math.round(scrollPos)));
+        float labelW = textPaint.measureText(LABELS[nearest]);
+        float pillW = Math.max(dp(74f), labelW + dp(26f));
+        thumbRect.set(cx - pillW * 0.5f, pad, cx + pillW * 0.5f, h - pad);
         float tr = thumbRect.height() * 0.5f;
         canvas.drawRoundRect(thumbRect, tr, tr, thumbFillPaint);
         canvas.drawRoundRect(thumbRect, tr, tr, thumbRimPaint);
@@ -116,36 +131,55 @@ public class ModeSwitcherView extends View {
         Paint.FontMetrics fm = textPaint.getFontMetrics();
         float textY = h * 0.5f - (fm.ascent + fm.descent) * 0.5f;
 
-        int nearest = Math.max(0, Math.min(MODE_COUNT - 1, Math.round(thumbPos)));
+        // Clip cleanly inside the capsule
+        canvas.save();
+        canvas.clipRect(dp(8f), 0f, w - dp(8f), h);
+
         for (int i = 0; i < MODE_COUNT; i++) {
-            textPaint.setColor(i == nearest ? 0xFFFFD60A : 0xEBFFFFFF);
-            canvas.drawText(LABELS[i], pad + segW * (i + 0.5f), textY, textPaint);
+            float offsetIdx = i - scrollPos;
+            float itemCx = cx + offsetIdx * itemStep;
+            if (itemCx < -itemStep || itemCx > w + itemStep) continue;
+
+            // Smooth edge alpha fade near the left/right edges of the floating glass capsule
+            float distFromCenter = Math.abs(itemCx - cx);
+            float maxVis = w * 0.48f;
+            float edgeFade = 1f - Math.max(0f, Math.min(1f, (distFromCenter - maxVis * 0.62f) / Math.max(1f, maxVis * 0.38f)));
+
+            boolean isSelected = (i == nearest);
+            int baseColor = isSelected ? 0xFFFFD60A : 0xD4FFFFFF;
+            int alpha = Math.round(((baseColor >>> 24) & 0xFF) * edgeFade);
+            textPaint.setColor((alpha << 24) | (baseColor & 0x00FFFFFF));
+            canvas.drawText(LABELS[i], itemCx, textY, textPaint);
         }
+        canvas.restore();
     }
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
         if (!isEnabled()) return false;
-        float pad = dp(3.5f);
-        float usableW = Math.max(1f, getWidth() - pad * 2f);
-        float segW = usableW / (float) MODE_COUNT;
+        int w = getWidth();
+        if (w <= 0) return false;
+        float itemStep = getItemSpacingPx();
 
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
-                if (animator != null) animator.cancel();
                 downX = event.getX();
+                dragStartPos = scrollPos;
                 dragging = false;
                 lastDragSnap = activeMode;
+                if (animator != null) animator.cancel();
                 return true;
 
             case MotionEvent.ACTION_MOVE: {
-                if (Math.abs(event.getX() - downX) > dp(6f)) {
+                float dx = event.getX() - downX;
+                if (Math.abs(dx) > dp(6f)) {
                     dragging = true;
                 }
                 if (dragging) {
-                    float rawPos = ((event.getX() - pad) / segW) - 0.5f;
-                    thumbPos = Math.max(0f, Math.min(MODE_COUNT - 1f, rawPos));
-                    int snap = Math.round(thumbPos);
+                    // Dragging finger right pulls earlier modes toward center (natural iOS rail physics)
+                    float raw = dragStartPos - (dx / itemStep);
+                    scrollPos = Math.max(0f, Math.min(MODE_COUNT - 1f, raw));
+                    int snap = Math.max(0, Math.min(MODE_COUNT - 1, Math.round(scrollPos)));
                     if (snap != lastDragSnap) {
                         lastDragSnap = snap;
                         performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
@@ -157,21 +191,21 @@ public class ModeSwitcherView extends View {
 
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL: {
-                int targetMode;
+                int target;
                 if (dragging) {
-                    targetMode = Math.max(0, Math.min(MODE_COUNT - 1, Math.round(thumbPos)));
+                    target = Math.max(0, Math.min(MODE_COUNT - 1, Math.round(scrollPos)));
                 } else {
-                    int tapped = (int) ((event.getX() - pad) / segW);
-                    targetMode = Math.max(0, Math.min(MODE_COUNT - 1, tapped));
+                    float tapOffset = (event.getX() - w * 0.5f) / itemStep;
+                    target = Math.max(0, Math.min(MODE_COUNT - 1, Math.round(scrollPos + tapOffset)));
                 }
                 dragging = false;
-                boolean changed = (targetMode != activeMode);
+                boolean changed = (target != activeMode);
                 if (changed) {
                     performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
                 }
-                setMode(targetMode, true);
+                setMode(target, true);
                 if (changed && listener != null) {
-                    listener.onModeSelected(targetMode);
+                    listener.onModeSelected(target);
                 }
                 return true;
             }

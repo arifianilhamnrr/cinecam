@@ -60,6 +60,7 @@ import id.ginkgo.cinezoom.ui.GridOverlayView;
 import id.ginkgo.cinezoom.ui.LiquidGlassDrawable;
 import id.ginkgo.cinezoom.ui.ModeSwitcherView;
 import id.ginkgo.cinezoom.ui.ProDrawerView;
+import id.ginkgo.cinezoom.ui.SettingsGlassSheet;
 import id.ginkgo.cinezoom.ui.ZoomWheelView;
 import id.ginkgo.cinezoom.zoom.SmoothZoomController;
 
@@ -75,6 +76,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
     private SmoothZoomController zoomController;
     private VideoRecorder videoRecorder;
 
+    private FrameLayout rootLayout;
     private SurfaceView surfaceView;
     private GridOverlayView gridOverlay;
     private FocusOverlayView focusOverlay;
@@ -82,11 +84,13 @@ public class MainActivity extends Activity implements CameraController.Callback,
     private ZoomWheelView zoomWheel;
     private ProDrawerView proDrawer;
     private ModeSwitcherView modeSwitcher;
+    private SettingsGlassSheet settingsSheet;
 
-    // iOS 27 Liquid Glass Top Islands + Popover + Cinematic Aperture Bar
+    // iOS 27 Liquid Glass Top Islands + Format Popover + Bottom 6-Dot Controls Popover
     private TextView formatPill;
     private LinearLayout rightIsland;
     private LinearLayout quickPopover;
+    private LinearLayout controlsPopover;
     private LinearLayout aperturePill;
     private TextView aperturePillText;
     private LinearLayout apertureDrawer;
@@ -96,6 +100,9 @@ public class MainActivity extends Activity implements CameraController.Callback,
     private TextView leicaPill;
     private LinearLayout leicaStrip;
     private TextView[] leicaChips = new TextView[5];
+    private TextView[] ctrlLeicaChips = new TextView[5];
+    private TextView ctrlGridChip, ctrlLevelChip, ctrlWmChip, ctrlProChip, ctrlSettingsChip;
+    private LinearLayout ctrlSpeedRow;
     private TextView popRes1080, popRes4K, popFps24, popFps30, popStabOff, popStabGyro, popStabEis, popSpeedNorm, popSpeedCine;
     private ImageView btnFlash;
     private TextView btnPro;
@@ -104,19 +111,23 @@ public class MainActivity extends Activity implements CameraController.Callback,
     // Center dynamic status badges
     private TextView badgeRecTimer, badgeLens, badgeAeAfLock;
 
-    // Bottom Capture Row
+    // Bottom Capture Row (Thumbnail | Shutter | iOS 27 6-Dot Controls | Flip)
     private ImageView thumbBtn;
     private FrameLayout shutterBtn;
     private View shutterInner;
+    private ImageView btnControlsDots;
     private ImageView flipBtn;
 
     private int activeMode = ModeSwitcherView.MODE_VIDEO;
     private boolean isPhotoMode = false;
     private boolean isCinematicMode = false;
     private boolean isPortraitMode = false;
+    private boolean isSlowMoMode = false;
+    private boolean isTimeLapseMode = false;
     private boolean cinematicManualSubject = false;
     private boolean apertureDrawerVisible = false;
     private boolean leicaStripVisible = false;
+    private boolean controlsPopoverVisible = false;
     private float lastSubjX = 0.5f, lastSubjY = 0.45f, lastSubjW = 0.28f, lastSubjH = 0.24f;
     private boolean lastSubjIsFace = false;
     private boolean isFrontCamera = false;
@@ -141,7 +152,8 @@ public class MainActivity extends Activity implements CameraController.Callback,
         public void run() {
             if (!isRecording) return;
             long sec = (SystemClock.uptimeMillis() - recStartUptimeMs) / 1000L;
-            badgeRecTimer.setText(String.format(Locale.US, "REC  %02d:%02d", sec / 60, sec % 60));
+            String prefix = isTimeLapseMode ? "LAPSE " : (isSlowMoMode ? "SLO-MO " : "REC  ");
+            badgeRecTimer.setText(String.format(Locale.US, "%s%02d:%02d", prefix, sec / 60, sec % 60));
             mainHandler.postDelayed(this, 250);
         }
     };
@@ -312,19 +324,23 @@ public class MainActivity extends Activity implements CameraController.Callback,
         boolean bokehActive = isCinematicMode || isPortraitMode;
         glEngine.setCinematicBokeh(bokehActive, settings.getCinematicFStop());
         glEngine.setLeicaFilter(settings.getLeicaFilter());
+        glEngine.setLiquidGlassTint(settings.getLiquidGlassTint());
+        glEngine.setAppliedIspGlobalZoom(initGlobal);
         cameraController.setCinematicMode(bokehActive);
         if (!bokehActive) {
             focusOverlay.updateCinematicFaceBracket(false, 0.5f, 0.45f, 0.2f, 0.2f);
         }
 
         // Keep preview at 1080p for silky 60fps UI & smooth zoom even when 4K is selected
-        boolean use4K = !isPhotoMode && isRecording && settings.getVideoResolution() == AppSettings.RES_4K
+        boolean use4K = !isPhotoMode && !isSlowMoMode && !isTimeLapseMode && isRecording
+                && settings.getVideoResolution() == AppSettings.RES_4K
                 && p.supports4KVideo && !useUw && !isFrontCamera;
+        int openFps = (isSlowMoMode || isTimeLapseMode) ? AppSettings.FPS_30 : settings.getVideoFps();
         cameraController.openCamera(
                 p,
                 isPhotoMode,
                 localZoom,
-                settings.getVideoFps(),
+                openFps,
                 use4K,
                 hwEis,
                 settings.isRawPhotoEnabled(),
@@ -379,12 +395,24 @@ public class MainActivity extends Activity implements CameraController.Callback,
     @Override
     public void onFirstFrameAfterSwap(float appliedLocalZoom) {
         if (glEngine != null) {
+            if (cameraSet != null && activeLensIsUltrawide) {
+                glEngine.setAppliedIspGlobalZoom(appliedLocalZoom * cameraSet.ultrawideZoomLabel);
+            } else {
+                glEngine.setAppliedIspGlobalZoom(appliedLocalZoom);
+            }
             glEngine.notifyNewLensReady();
         }
     }
 
     @Override
     public void onIspZoomApplied(CameraProfile profile, float appliedLocalZoom) {
+        if (glEngine == null || profile == null) return;
+        float appliedGlobal = appliedLocalZoom;
+        if (cameraSet != null && cameraSet.ultrawideBack != null
+                && profile.cameraId.equals(cameraSet.ultrawideBack.cameraId)) {
+            appliedGlobal = appliedLocalZoom * cameraSet.ultrawideZoomLabel;
+        }
+        glEngine.setAppliedIspGlobalZoom(appliedGlobal);
     }
 
     @Override
@@ -460,19 +488,26 @@ public class MainActivity extends Activity implements CameraController.Callback,
         CameraProfile p = getSelectedProfile();
         if (p == null) return;
 
-        boolean use4K = settings.getVideoResolution() == AppSettings.RES_4K && p.supports4KVideo && !activeLensIsUltrawide;
+        boolean use4K = !isSlowMoMode && !isTimeLapseMode
+                && settings.getVideoResolution() == AppSettings.RES_4K
+                && p.supports4KVideo && !activeLensIsUltrawide;
         int recW = use4K ? 2160 : 1080;
         int recH = use4K ? 3840 : 1920;
-        int fps = settings.getVideoFps();
+        int fps = (isSlowMoMode || isTimeLapseMode) ? AppSettings.FPS_30 : settings.getVideoFps();
 
         int orientHint = (deviceRotationDeg == 90 || deviceRotationDeg == 270) ? deviceRotationDeg : 0;
-        boolean hasAudioPerm = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+        boolean wantAudio = !isSlowMoMode && !isTimeLapseMode
+                && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+
+        int tlStride = isTimeLapseMode ? settings.getTimeLapseSpeed() : 1;
+        float sloScale = isSlowMoMode ? (float) settings.getSlowMoFactor() : 1.0f;
 
         try {
-            Surface encSurface = videoRecorder.start(recW, recH, fps, settings.getVideoCodec(), orientHint, hasAudioPerm);
+            Surface encSurface = videoRecorder.start(recW, recH, fps, settings.getVideoCodec(), orientHint, wantAudio);
             int actualW = videoRecorder.getActualWidth();
             int actualH = videoRecorder.getActualHeight();
-            glEngine.attachEncoderSurface(encSurface, actualW, actualH, fps, videoRecorder.getRecordStartNs(), () -> videoRecorder.drainVideo(false));
+            glEngine.attachEncoderSurface(encSurface, actualW, actualH, fps,
+                    videoRecorder.getRecordStartNs(), tlStride, sloScale, () -> videoRecorder.drainVideo(false));
 
             isRecording = true;
             recStartUptimeMs = SystemClock.uptimeMillis();
@@ -507,7 +542,10 @@ public class MainActivity extends Activity implements CameraController.Callback,
                 mainHandler.post(() -> {
                     refreshGalleryThumbnail();
                     if (saved != null) {
-                        Toast.makeText(this, "Video tersimpan di DCIM/CineZoom", Toast.LENGTH_SHORT).show();
+                        String msg = isTimeLapseMode ? "Time-Lapse tersimpan di DCIM/CineZoom"
+                                : (isSlowMoMode ? "Slo-Mo tersimpan di DCIM/CineZoom"
+                                : "Video tersimpan di DCIM/CineZoom");
+                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
                     }
                 });
             });
@@ -538,6 +576,10 @@ public class MainActivity extends Activity implements CameraController.Callback,
         modeSwitcher.setAlpha(enabled ? 1f : 0.35f);
         flipBtn.setEnabled(enabled);
         flipBtn.setAlpha(enabled ? 1f : 0.35f);
+        if (btnControlsDots != null) {
+            btnControlsDots.setEnabled(enabled);
+            btnControlsDots.setAlpha(enabled ? 1f : 0.35f);
+        }
         formatPill.setEnabled(enabled);
         formatPill.setAlpha(enabled ? 1f : 0.5f);
         btnSettings.setEnabled(enabled);
@@ -556,6 +598,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
     private void buildUi() {
         float d = getResources().getDisplayMetrics().density;
         FrameLayout root = new FrameLayout(this);
+        rootLayout = root;
         root.setBackgroundColor(Color.BLACK);
 
         // 1. Edge-to-edge full-bleed camera viewfinder
@@ -917,6 +960,14 @@ public class MainActivity extends Activity implements CameraController.Callback,
         proLp.bottomMargin = dp(6);
         bottomContainer.addView(proDrawer, proLp);
 
+        // iOS 27 Floating Liquid Glass Controls Popover (toggled by the 6-dot button next to Shutter!)
+        controlsPopover = buildControlsPopover(d);
+        controlsPopover.setVisibility(View.GONE);
+        LinearLayout.LayoutParams cpLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        cpLp.bottomMargin = dp(8);
+        bottomContainer.addView(controlsPopover, cpLp);
+
         // Liquid Glass Zoom Capsule / Curved Wheel
         zoomWheel = new ZoomWheelView(this);
         zoomWheel.setListener(new ZoomWheelView.Listener() {
@@ -938,25 +989,22 @@ public class MainActivity extends Activity implements CameraController.Callback,
         bottomContainer.addView(zoomWheel, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        // Capture Row: Circular Glass Thumbnail | Iconic iOS 27 Shutter | Circular Glass Flip
-        LinearLayout shutterRow = new LinearLayout(this);
-        shutterRow.setOrientation(LinearLayout.HORIZONTAL);
-        shutterRow.setGravity(Gravity.CENTER_VERTICAL);
+        // Capture Row (iOS 27 layout): Thumbnail | Large Shutter | 6-Dot Controls | Flip Camera
+        FrameLayout shutterRow = new FrameLayout(this);
         LinearLayout.LayoutParams srLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(78));
         srLp.topMargin = dp(4);
         srLp.bottomMargin = dp(14);
         shutterRow.setLayoutParams(srLp);
 
-        // Left: Circular Liquid Glass Thumbnail
-        FrameLayout leftSlot = new FrameLayout(this);
-        leftSlot.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        // Left: Rounded-square / Circular Liquid Glass Gallery Thumbnail
         thumbBtn = new ImageView(this);
         thumbBtn.setScaleType(ImageView.ScaleType.CENTER_CROP);
         GradientDrawable thumbCircle = new GradientDrawable();
-        thumbCircle.setShape(GradientDrawable.OVAL);
+        thumbCircle.setShape(GradientDrawable.RECTANGLE);
+        thumbCircle.setCornerRadius(dp(12));
         thumbCircle.setColor(0x661C1C24);
-        thumbCircle.setStroke(dp(1.5f), 0x88FFFFFF);
+        thumbCircle.setStroke(dp(1.3f), 0x88FFFFFF);
         thumbBtn.setBackground(thumbCircle);
         thumbBtn.setClipToOutline(true);
         thumbBtn.setOnClickListener(v -> {
@@ -964,12 +1012,11 @@ public class MainActivity extends Activity implements CameraController.Callback,
                 startActivity(new Intent(this, GalleryActivity.class));
             }
         });
-        leftSlot.addView(thumbBtn, new FrameLayout.LayoutParams(dp(50), dp(50), Gravity.CENTER));
-        shutterRow.addView(leftSlot);
+        FrameLayout.LayoutParams thLp = new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.START | Gravity.CENTER_VERTICAL);
+        thLp.leftMargin = dp(16);
+        shutterRow.addView(thumbBtn, thLp);
 
         // Center: Iconic iOS 27 Shutter Ring
-        FrameLayout centerSlot = new FrameLayout(this);
-        centerSlot.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         shutterBtn = new FrameLayout(this);
         GradientDrawable outerRing = new GradientDrawable();
         outerRing.setShape(GradientDrawable.OVAL);
@@ -981,16 +1028,31 @@ public class MainActivity extends Activity implements CameraController.Callback,
         shutterInner = new View(this);
         shutterBtn.addView(shutterInner, new FrameLayout.LayoutParams(dp(58), dp(58), Gravity.CENTER));
         shutterBtn.setOnClickListener(v -> onShutterPressed());
-        centerSlot.addView(shutterBtn, new FrameLayout.LayoutParams(dp(74), dp(74), Gravity.CENTER));
-        shutterRow.addView(centerSlot);
+        shutterRow.addView(shutterBtn, new FrameLayout.LayoutParams(dp(74), dp(74), Gravity.CENTER));
 
-        // Right: Circular Liquid Glass Flip Camera (authored SF vector)
-        FrameLayout rightSlot = new FrameLayout(this);
-        rightSlot.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        // Right cluster: iOS 27 6-Dot Controls button (thumb-reach next to Shutter) + Flip Camera button
+        LinearLayout rightActionCluster = new LinearLayout(this);
+        rightActionCluster.setOrientation(LinearLayout.HORIZONTAL);
+        rightActionCluster.setGravity(Gravity.CENTER_VERTICAL);
+
+        btnControlsDots = new ImageView(this);
+        btnControlsDots.setImageResource(R.drawable.ic_controls_dots);
+        btnControlsDots.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        btnControlsDots.setPadding(dp(11), dp(11), dp(11), dp(11));
+        btnControlsDots.setBackgroundColor(Color.TRANSPARENT);
+        btnControlsDots.setOnClickListener(v -> {
+            if (isRecording) return;
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            toggleControlsPopover();
+        });
+        LinearLayout.LayoutParams cdLp = new LinearLayout.LayoutParams(dp(44), dp(44));
+        cdLp.rightMargin = dp(10);
+        rightActionCluster.addView(btnControlsDots, cdLp);
+
         flipBtn = new ImageView(this);
         flipBtn.setImageResource(R.drawable.ic_flip_camera);
         flipBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        flipBtn.setPadding(dp(12), dp(12), dp(12), dp(12));
+        flipBtn.setPadding(dp(11), dp(11), dp(11), dp(11));
         flipBtn.setBackgroundColor(Color.TRANSPARENT);
         flipBtn.setOnClickListener(v -> {
             if (isRecording || cameraSet == null || cameraSet.front == null) return;
@@ -1000,12 +1062,18 @@ public class MainActivity extends Activity implements CameraController.Callback,
             activeLensIsUltrawide = false;
             reopenActiveCamera();
         });
-        rightSlot.addView(flipBtn, new FrameLayout.LayoutParams(dp(50), dp(50), Gravity.CENTER));
-        shutterRow.addView(rightSlot);
+        rightActionCluster.addView(flipBtn, new LinearLayout.LayoutParams(dp(44), dp(44)));
+
+        FrameLayout.LayoutParams racLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.END | Gravity.CENTER_VERTICAL);
+        racLp.rightMargin = dp(12);
+        shutterRow.addView(rightActionCluster, racLp);
 
         bottomContainer.addView(shutterRow);
 
-        // Bottommost: Signature iOS 27 Floating Liquid Glass 4-Mode Pill (CINEMATIC | VIDEO | PHOTO | PORTRAIT)
+        // Bottommost: Signature iOS 27 Floating Liquid Glass 6-Mode Rail
+        // TIME-LAPSE | SLO-MO | CINEMATIC | VIDEO | PHOTO | PORTRAIT
         modeSwitcher = new ModeSwitcherView(this);
         modeSwitcher.setElevation(dp(4));
         modeSwitcher.setListener(this::applyModeSwitch);
@@ -1021,6 +1089,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         updateShutterAppearance();
         updateTopBarLabels();
         updateLeicaChipHighlights();
+        updateControlsPopoverState();
     }
 
     private void applyModeSwitch(int mode) {
@@ -1028,6 +1097,8 @@ public class MainActivity extends Activity implements CameraController.Callback,
         hideQuickPopover();
         boolean prevPhoto = isPhotoMode;
         activeMode = mode;
+        isTimeLapseMode = (mode == ModeSwitcherView.MODE_TIMELAPSE);
+        isSlowMoMode = (mode == ModeSwitcherView.MODE_SLOMO);
         isCinematicMode = (mode == ModeSwitcherView.MODE_CINEMATIC);
         isPortraitMode = (mode == ModeSwitcherView.MODE_PORTRAIT);
         isPhotoMode = (mode == ModeSwitcherView.MODE_PHOTO || isPortraitMode);
@@ -1049,6 +1120,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         }
         updateShutterAppearance();
         updateTopBarLabels();
+        updateControlsPopoverState();
         if (prevPhoto != isPhotoMode) {
             reopenActiveCamera();
         } else {
@@ -1062,6 +1134,9 @@ public class MainActivity extends Activity implements CameraController.Callback,
         for (int i = 0; i < leicaChips.length; i++) {
             if (leicaChips[i] != null) {
                 styleChip(leicaChips[i], i == cur, d);
+            }
+            if (ctrlLeicaChips[i] != null) {
+                styleChip(ctrlLeicaChips[i], i == cur, d);
             }
         }
     }
@@ -1078,6 +1153,14 @@ public class MainActivity extends Activity implements CameraController.Callback,
         float svY = svLoc[1];
 
         List<GlVideoEngine.GlassShape> list = new ArrayList<>();
+
+        // When the iOS 27 Liquid Glass Settings sheet is open, devote the real-time GL glass refraction to it!
+        if (settingsSheet != null && settingsSheet.getVisibility() == View.VISIBLE) {
+            addViewGlass(list, settingsSheet.getGlassCardView(), svX, svY, dp(28), 0x00000000);
+            glEngine.setGlassShapes(list.toArray(new GlVideoEngine.GlassShape[0]));
+            return;
+        }
+
         addViewGlass(list, formatPill, svX, svY, -1f, 0x00000000);
         if (badgeLens != null && badgeLens.getVisibility() == View.VISIBLE) {
             addViewGlass(list, badgeLens, svX, svY, -1f, 0x00000000);
@@ -1102,6 +1185,9 @@ public class MainActivity extends Activity implements CameraController.Callback,
         if (proDrawer != null && proDrawer.getVisibility() == View.VISIBLE) {
             addViewGlass(list, proDrawer, svX, svY, dp(20), 0x00000000);
         }
+        if (controlsPopover != null && controlsPopover.getVisibility() == View.VISIBLE) {
+            addViewGlass(list, controlsPopover, svX, svY, dp(24), 0x00000000);
+        }
         if (zoomWheel != null && zoomWheel.getVisibility() == View.VISIBLE && !zoomWheel.isWheelExpanded()) {
             android.graphics.RectF cr = zoomWheel.getCapsuleLocalRect();
             if (cr.width() > 4f && cr.height() > 4f) {
@@ -1113,6 +1199,10 @@ public class MainActivity extends Activity implements CameraController.Callback,
                 float b = loc[1] - svY + cr.bottom;
                 list.add(new GlVideoEngine.GlassShape(l, t, r, b, (b - t) * 0.5f, 0x00000000));
             }
+        }
+        if (btnControlsDots != null) {
+            int ctrlTint = controlsPopoverVisible ? 0x48FFD60A : 0x00000000;
+            addViewGlass(list, btnControlsDots, svX, svY, -1f, ctrlTint);
         }
         addViewGlass(list, flipBtn, svX, svY, -1f, 0x00000000);
         addViewGlass(list, modeSwitcher, svX, svY, -1f, 0x00000000);
@@ -1176,6 +1266,217 @@ public class MainActivity extends Activity implements CameraController.Callback,
         return card;
     }
 
+    private LinearLayout buildControlsPopover(float density) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(12), dp(10), dp(12), dp(12));
+        card.setBackgroundColor(Color.TRANSPARENT);
+
+        // Grabber indicator
+        View grab = new View(this);
+        GradientDrawable gb = new GradientDrawable();
+        gb.setColor(0x50FFFFFF);
+        gb.setCornerRadius(dp(2));
+        grab.setBackground(gb);
+        LinearLayout.LayoutParams gLp = new LinearLayout.LayoutParams(dp(34), dp(3.5f));
+        gLp.gravity = Gravity.CENTER_HORIZONTAL;
+        gLp.bottomMargin = dp(8);
+        card.addView(grab, gLp);
+
+        // Row 1: Quick iOS 27 toggles (Grid | Level | Ginkgo WM | PRO | Settings)
+        LinearLayout toggleRow = new LinearLayout(this);
+        toggleRow.setOrientation(LinearLayout.HORIZONTAL);
+        toggleRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        ctrlGridChip = makeGlassChip("Grid");
+        ctrlGridChip.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            boolean next = !settings.isGridEnabled();
+            settings.setGridEnabled(next);
+            gridOverlay.setShowGrid(next);
+            updateControlsPopoverState();
+        });
+
+        ctrlLevelChip = makeGlassChip("Level");
+        ctrlLevelChip.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            boolean next = !settings.isLevelerEnabled();
+            settings.setLevelerEnabled(next);
+            gridOverlay.setShowLeveler(next);
+            updateControlsPopoverState();
+        });
+
+        ctrlWmChip = makeGlassChip("Ginkgo WM");
+        ctrlWmChip.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            boolean next = !settings.isLeicaWatermarkEnabled();
+            settings.setLeicaWatermarkEnabled(next);
+            updateTopBarLabels();
+            updateControlsPopoverState();
+        });
+
+        ctrlProChip = makeGlassChip("PRO");
+        ctrlProChip.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            hideQuickPopover();
+            proVisible = !proVisible;
+            proDrawer.setVisibility(proVisible ? View.VISIBLE : View.GONE);
+            if (!proVisible && glEngine != null) glEngine.setFocusPeakingActive(false);
+            updateTopBarLabels();
+            updateControlsPopoverState();
+            scheduleGlassSync();
+        });
+
+        ctrlSettingsChip = makeGlassChip("Setelan");
+        ctrlSettingsChip.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            hideQuickPopover();
+            showSettingsDialog();
+        });
+
+        toggleRow.addView(ctrlGridChip);
+        toggleRow.addView(ctrlLevelChip);
+        toggleRow.addView(ctrlWmChip);
+        toggleRow.addView(ctrlProChip);
+        toggleRow.addView(ctrlSettingsChip);
+        card.addView(toggleRow);
+
+        // Row 2: Integrated Leica Photographic Style strip inside Controls Popover
+        LinearLayout styleRow = new LinearLayout(this);
+        styleRow.setOrientation(LinearLayout.HORIZONTAL);
+        styleRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        stLp.topMargin = dp(8);
+        styleRow.setLayoutParams(stLp);
+        String[] styleLabels = {"OFF", "Vibrant", "Authentic", "B&W Nat", "B&W HC"};
+        for (int i = 0; i < 5; i++) {
+            final int filterIdx = i;
+            TextView chip = makeGlassChip(styleLabels[i]);
+            chip.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                settings.setLeicaFilter(filterIdx);
+                if (glEngine != null) glEngine.setLeicaFilter(filterIdx);
+                updateLeicaChipHighlights();
+                updateTopBarLabels();
+            });
+            ctrlLeicaChips[i] = chip;
+            styleRow.addView(chip);
+        }
+        card.addView(styleRow);
+
+        // Row 3: Mode-contextual speed/control row (Slo-Mo 2x/4x, Time-Lapse 5x/15x/30x, or Zoom Normal/Cinematic)
+        ctrlSpeedRow = new LinearLayout(this);
+        ctrlSpeedRow.setOrientation(LinearLayout.HORIZONTAL);
+        ctrlSpeedRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        spLp.topMargin = dp(8);
+        ctrlSpeedRow.setLayoutParams(spLp);
+        card.addView(ctrlSpeedRow);
+
+        return card;
+    }
+
+    private void toggleControlsPopover() {
+        if (popoverVisible) {
+            popoverVisible = false;
+            quickPopover.setVisibility(View.GONE);
+        }
+        if (leicaStripVisible) {
+            leicaStripVisible = false;
+            leicaStrip.setVisibility(View.GONE);
+        }
+        controlsPopoverVisible = !controlsPopoverVisible;
+        if (controlsPopoverVisible) {
+            proVisible = false;
+            proDrawer.setVisibility(View.GONE);
+            if (glEngine != null) glEngine.setFocusPeakingActive(false);
+        }
+        controlsPopover.setVisibility(controlsPopoverVisible ? View.VISIBLE : View.GONE);
+        updateControlsPopoverState();
+        updateLeicaChipHighlights();
+        updateTopBarLabels();
+        scheduleGlassSync();
+    }
+
+    private void updateControlsPopoverState() {
+        if (ctrlGridChip == null) return;
+        float d = getResources().getDisplayMetrics().density;
+        styleChip(ctrlGridChip, settings.isGridEnabled(), d);
+        styleChip(ctrlLevelChip, settings.isLevelerEnabled(), d);
+        styleChip(ctrlWmChip, settings.isLeicaWatermarkEnabled(), d);
+        styleChip(ctrlProChip, proVisible, d);
+        styleChip(ctrlSettingsChip, false, d);
+
+        if (ctrlSpeedRow == null) return;
+        ctrlSpeedRow.removeAllViews();
+        if (isSlowMoMode) {
+            ctrlSpeedRow.setVisibility(View.VISIBLE);
+            int cur = settings.getSlowMoFactor();
+            TextView c2 = makeGlassChip("Slo-Mo 2x (0.5x)");
+            TextView c4 = makeGlassChip("Slo-Mo 4x (0.25x)");
+            styleChip(c2, cur == 2, d);
+            styleChip(c4, cur == 4, d);
+            c2.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                settings.setSlowMoFactor(2);
+                updateTopBarLabels();
+                updateControlsPopoverState();
+            });
+            c4.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                settings.setSlowMoFactor(4);
+                updateTopBarLabels();
+                updateControlsPopoverState();
+            });
+            ctrlSpeedRow.addView(c2);
+            ctrlSpeedRow.addView(c4);
+        } else if (isTimeLapseMode) {
+            ctrlSpeedRow.setVisibility(View.VISIBLE);
+            int cur = settings.getTimeLapseSpeed();
+            int[] speeds = {5, 15, 30};
+            for (int spd : speeds) {
+                TextView ch = makeGlassChip("Lapse " + spd + "x");
+                styleChip(ch, cur == spd, d);
+                ch.setOnClickListener(v -> {
+                    v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                    settings.setTimeLapseSpeed(spd);
+                    updateTopBarLabels();
+                    updateControlsPopoverState();
+                });
+                ctrlSpeedRow.addView(ch);
+            }
+        } else if (!isPhotoMode) {
+            ctrlSpeedRow.setVisibility(View.VISIBLE);
+            boolean isCineZoom = settings.getZoomSpeed() == AppSettings.ZOOM_SPEED_CINEMATIC;
+            TextView zNorm = makeGlassChip("Zoom Normal");
+            TextView zCine = makeGlassChip("Cinematic Zoom");
+            styleChip(zNorm, !isCineZoom, d);
+            styleChip(zCine, isCineZoom, d);
+            zNorm.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                settings.setZoomSpeed(AppSettings.ZOOM_SPEED_NORMAL);
+                zoomController.setZoomSpeedMode(AppSettings.ZOOM_SPEED_NORMAL);
+                updateTopBarLabels();
+                updateQuickPopoverHighlights();
+                updateControlsPopoverState();
+            });
+            zCine.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                settings.setZoomSpeed(AppSettings.ZOOM_SPEED_CINEMATIC);
+                zoomController.setZoomSpeedMode(AppSettings.ZOOM_SPEED_CINEMATIC);
+                updateTopBarLabels();
+                updateQuickPopoverHighlights();
+                updateControlsPopoverState();
+            });
+            ctrlSpeedRow.addView(zNorm);
+            ctrlSpeedRow.addView(zCine);
+        } else {
+            ctrlSpeedRow.setVisibility(View.GONE);
+        }
+    }
+
     private TextView makeGlassChip(String label) {
         TextView tv = new TextView(this);
         tv.setText(label);
@@ -1201,6 +1502,11 @@ public class MainActivity extends Activity implements CameraController.Callback,
             leicaStrip.setVisibility(View.GONE);
             changed = true;
         }
+        if (controlsPopoverVisible) {
+            controlsPopoverVisible = false;
+            controlsPopover.setVisibility(View.GONE);
+            changed = true;
+        }
         if (changed) scheduleGlassSync();
     }
 
@@ -1211,6 +1517,14 @@ public class MainActivity extends Activity implements CameraController.Callback,
             if (isPhotoMode) {
                 showSettingsDialog();
                 return;
+            }
+            if (isSlowMoMode || isTimeLapseMode) {
+                toggleControlsPopover();
+                return;
+            }
+            if (controlsPopoverVisible) {
+                controlsPopoverVisible = false;
+                controlsPopover.setVisibility(View.GONE);
             }
             popoverVisible = !popoverVisible;
             quickPopover.setVisibility(popoverVisible ? View.VISIBLE : View.GONE);
@@ -1320,142 +1634,121 @@ public class MainActivity extends Activity implements CameraController.Callback,
     }
 
     private void showSettingsDialog() {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(20), dp(14), dp(20), dp(8));
-
-        addSwitchRow(box, "Auto-Switch 0.6x ↔ 1x saat rekam",
-                "Jika dimatikan, zoom dikunci di 1 lensa saat sedang merekam",
-                settings.isAutoSwitchLensWhileRecording(),
-                checked -> settings.setAutoSwitchLensWhileRecording(checked));
-
-        addSwitchRow(box, "Codec Video HEVC (H.265)",
-                "Ukuran file lebih kecil (default OFF = H.264 paling kompatibel)",
-                settings.getVideoCodec() == AppSettings.CODEC_HEVC,
-                checked -> settings.setVideoCodec(checked ? AppSettings.CODEC_HEVC : AppSettings.CODEC_H264));
-
-        addSwitchRow(box, "Grid 3×3",
-                "Garis komposisi Rule of Thirds di viewfinder",
-                settings.isGridEnabled(),
-                checked -> {
-                    settings.setGridEnabled(checked);
-                    gridOverlay.setShowGrid(checked);
-                });
-
-        addSwitchRow(box, "Horizon Leveler (Waterpass)",
-                "Indikator kemiringan di tengah layar",
-                settings.isLevelerEnabled(),
-                checked -> {
-                    settings.setLevelerEnabled(checked);
-                    gridOverlay.setShowLeveler(checked);
-                });
-
-        addSwitchRow(box, "Focus Peaking (Mode PRO MF)",
-                "Sorot hijau area tajam saat atur Manual Focus (tidak ikut terekam)",
-                settings.isFocusPeakingEnabled(),
-                checked -> settings.setFocusPeakingEnabled(checked));
-
-        addSwitchRow(box, "Watermark Frame Leica (Mode Foto & Portrait)",
-                "Tambahkan bingkai putih klasik + titik merah + data 26mm/f/Shutter/ISO di bawah foto",
-                settings.isLeicaWatermarkEnabled(),
-                checked -> {
-                    settings.setLeicaWatermarkEnabled(checked);
-                    updateTopBarLabels();
-                });
-
-        addSwitchRow(box, "Simpan RAW DNG (Mode Foto)",
-                "Simpan file .dng mentah bersamaan dengan JPEG",
-                settings.isRawPhotoEnabled(),
-                checked -> {
-                    settings.setRawPhotoEnabled(checked);
-                    if (isPhotoMode) reopenActiveCamera();
-                });
-
-        CameraProfile mainP = cameraSet != null ? cameraSet.mainBack : null;
-        if (mainP != null && mainP.supportsHighResPhoto()) {
-            addSwitchRow(box, "Foto Resolusi Tinggi 48MP",
-                    "Gunakan ukuran JPEG maksimal yang dibuka HAL",
-                    settings.isHighRes48MpEnabled(),
-                    checked -> {
-                        settings.setHighRes48MpEnabled(checked);
-                        if (isPhotoMode) reopenActiveCamera();
-                    });
+        if (rootLayout == null) return;
+        hideQuickPopover();
+        if (settingsSheet != null) {
+            rootLayout.removeView(settingsSheet);
+            settingsSheet = null;
         }
 
-        TextView verFooter = new TextView(this);
         String ver = getAppVersionName();
         String lensSummary = cameraSet != null
                 ? "Main: ID " + (cameraSet.mainBack != null ? cameraSet.mainBack.cameraId : "-")
-                + " • UW: ID " + (cameraSet.ultrawideBack != null ? cameraSet.ultrawideBack.cameraId : "N/A")
-                + " • HW EIS: " + (cameraSet.mainBack != null && cameraSet.mainBack.supportsHardwareEis ? "ON" : "OFF")
-                : "";
-        verFooter.setText("CineZoom v" + ver + " (iOS 27 Liquid Glass)\n" + lensSummary);
-        verFooter.setTextColor(0x99FFFFFF);
-        verFooter.setTextSize(11f);
-        verFooter.setPadding(0, dp(12), 0, dp(4));
-        box.addView(verFooter);
-
-        AlertDialog.Builder builder = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle("Pengaturan CineZoom v" + ver)
-                .setView(box)
-                .setPositiveButton("Tutup", null);
-
+                + "  •  UW: ID " + (cameraSet.ultrawideBack != null ? cameraSet.ultrawideBack.cameraId : "N/A")
+                + "\nHW EIS: " + (cameraSet.mainBack != null && cameraSet.mainBack.supportsHardwareEis ? "Didukung" : "OFF (Pakai Gyro-EIS)")
+                : "Redmi Note 8 (ginkgo)";
+        CameraProfile mainP = cameraSet != null ? cameraSet.mainBack : null;
+        boolean supports48Mp = mainP != null && mainP.supportsHighResPhoto();
         File crashFile = getExternalFilesDir(null) != null ? new File(getExternalFilesDir(null), "last_crash.txt") : null;
-        if (crashFile != null && crashFile.exists()) {
-            builder.setNeutralButton("Crash Log", (d, w) -> {
-                try {
-                    String txt = new String(Files.readAllBytes(crashFile.toPath()), StandardCharsets.UTF_8);
-                    new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                            .setTitle("Last Crash Log")
-                            .setMessage(txt)
-                            .setPositiveButton("OK", null)
-                            .setNegativeButton("Hapus", (d2, w2) -> crashFile.delete())
-                            .show();
-                } catch (Exception ignored) {
-                }
-            });
+        boolean hasCrash = crashFile != null && crashFile.exists();
+
+        settingsSheet = new SettingsGlassSheet(
+                this,
+                settings,
+                ver,
+                lensSummary,
+                supports48Mp,
+                hasCrash,
+                new SettingsGlassSheet.Callbacks() {
+                    @Override
+                    public void onLiquidGlassTintChanged(float tintLevel) {
+                        if (glEngine != null) glEngine.setLiquidGlassTint(tintLevel);
+                        updateQuickPopoverHighlights();
+                        updateLeicaChipHighlights();
+                        updateControlsPopoverState();
+                    }
+
+                    @Override
+                    public void onGridToggled(boolean enabled) {
+                        gridOverlay.setShowGrid(enabled);
+                        updateControlsPopoverState();
+                    }
+
+                    @Override
+                    public void onLevelerToggled(boolean enabled) {
+                        gridOverlay.setShowLeveler(enabled);
+                        updateControlsPopoverState();
+                    }
+
+                    @Override
+                    public void onWatermarkToggled(boolean enabled) {
+                        updateTopBarLabels();
+                        updateControlsPopoverState();
+                    }
+
+                    @Override
+                    public void onRawPhotoToggled(boolean enabled) {
+                        updateTopBarLabels();
+                        if (isPhotoMode) reopenActiveCamera();
+                    }
+
+                    @Override
+                    public void onHighRes48Toggled(boolean enabled) {
+                        updateTopBarLabels();
+                        if (isPhotoMode) reopenActiveCamera();
+                    }
+
+                    @Override
+                    public void onCrashLogRequested() {
+                        if (crashFile == null || !crashFile.exists()) return;
+                        try {
+                            String txt = new String(Files.readAllBytes(crashFile.toPath()), StandardCharsets.UTF_8);
+                            new AlertDialog.Builder(MainActivity.this, android.R.style.Theme_Material_Dialog_Alert)
+                                    .setTitle("Last Crash Log")
+                                    .setMessage(txt)
+                                    .setPositiveButton("OK", null)
+                                    .setNegativeButton("Hapus", (d2, w2) -> crashFile.delete())
+                                    .show();
+                        } catch (Exception ignored) {
+                        }
+                    }
+
+                    @Override
+                    public void onDismissed() {
+                        if (settingsSheet != null && rootLayout != null) {
+                            rootLayout.removeView(settingsSheet);
+                            settingsSheet = null;
+                        }
+                        scheduleGlassSync();
+                    }
+                });
+
+        rootLayout.addView(settingsSheet, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        settingsSheet.showAnimated();
+        settingsSheet.post(this::syncGlassRectsToGl);
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        if (settingsSheet != null && settingsSheet.getVisibility() == View.VISIBLE) {
+            settingsSheet.dismiss();
+            return;
         }
-        builder.show();
+        if (popoverVisible || leicaStripVisible || controlsPopoverVisible) {
+            hideQuickPopover();
+            return;
+        }
+        super.onBackPressed();
     }
 
     private String getAppVersionName() {
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception e) {
-            return "1.6.0";
+            return "0.1.0";
         }
-    }
-
-    private void addSwitchRow(LinearLayout parent, String title, String subtitle, boolean initial,
-                              java.util.function.Consumer<Boolean> onToggle) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, dp(8), 0, dp(8));
-
-        LinearLayout texts = new LinearLayout(this);
-        texts.setOrientation(LinearLayout.VERTICAL);
-        texts.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-
-        TextView t1 = new TextView(this);
-        t1.setText(title);
-        t1.setTextColor(Color.WHITE);
-        t1.setTextSize(14f);
-        texts.addView(t1);
-
-        TextView t2 = new TextView(this);
-        t2.setText(subtitle);
-        t2.setTextColor(0xAAFFFFFF);
-        t2.setTextSize(11.5f);
-        texts.addView(t2);
-
-        Switch sw = new Switch(this);
-        sw.setChecked(initial);
-        sw.setOnCheckedChangeListener((b, isChecked) -> onToggle.accept(isChecked));
-
-        row.addView(texts);
-        row.addView(sw);
-        parent.addView(row);
     }
 
     private void setupGestures() {
@@ -1472,7 +1765,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         gestureDetector = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
             @Override
             public boolean onSingleTapUp(MotionEvent e) {
-                if (popoverVisible) {
+                if (popoverVisible || leicaStripVisible || controlsPopoverVisible) {
                     hideQuickPopover();
                     return true;
                 }
@@ -1606,7 +1899,11 @@ public class MainActivity extends Activity implements CameraController.Callback,
             btnFlash.setImageResource(R.drawable.ic_flash_off);
         }
 
-        if (isPortraitMode) {
+        if (isTimeLapseMode) {
+            formatPill.setText("LAPSE · " + settings.getTimeLapseSpeed() + "x");
+        } else if (isSlowMoMode) {
+            formatPill.setText("SLO-MO · " + settings.getSlowMoFactor() + "x");
+        } else if (isPortraitMode) {
             String wm = settings.isLeicaWatermarkEnabled() ? " · WM" : "";
             formatPill.setText("PORTRAIT" + wm);
         } else if (isPhotoMode) {
