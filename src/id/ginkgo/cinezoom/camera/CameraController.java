@@ -1115,9 +1115,9 @@ public class CameraController {
     private static int computeJpegOrientation(CameraProfile p, int deviceRotDeg) {
         int sensor = p.sensorOrientation;
         if (p.lensFacing == CameraCharacteristics.LENS_FACING_FRONT) {
-            return (sensor + deviceRotDeg) % 360;
-        } else {
             return (sensor - deviceRotDeg + 360) % 360;
+        } else {
+            return (sensor + deviceRotDeg) % 360;
         }
     }
 
