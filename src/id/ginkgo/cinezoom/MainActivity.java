@@ -243,6 +243,19 @@ public class MainActivity extends Activity implements CameraController.Callback,
         setupGestures();
         setupOrientationListener();
 
+        if (settings.isRememberLastModeEnabled()) {
+            int saved = settings.getLastCameraMode();
+            if (saved >= 0 && saved < ModeSwitcherView.MODE_COUNT && saved != activeMode) {
+                restoringMode = true;
+                try {
+                    modeSwitcher.setMode(saved, false);
+                    applyModeSwitch(saved);
+                } finally {
+                    restoringMode = false;
+                }
+            }
+        }
+
         if (hasRequiredPermissions()) {
             initCameraPipeline();
         } else {
@@ -1775,8 +1788,11 @@ public class MainActivity extends Activity implements CameraController.Callback,
         return iv;
     }
 
+    private boolean restoringMode = false;
+
     private void applyModeSwitch(int mode) {
         if (isRecording) return;
+        if (!restoringMode) settings.setLastCameraMode(mode);
         cancelPhotoTimer();
         hideQuickPopover();
         boolean prevPhoto = isPhotoMode;
@@ -1822,7 +1838,9 @@ public class MainActivity extends Activity implements CameraController.Callback,
                 || (prevSlowMo != isSlowMoMode)
                 || (prevMacro != isMacroMode)
                 || (prevTimeLapse != isTimeLapseMode && settings.getVideoResolution() == AppSettings.RES_4K);
-        if (needReopen) {
+        if (restoringMode) {
+            // Pipeline belum ada; initCameraPipeline() akan memakai flag mode ini.
+        } else if (needReopen) {
             reopenActiveCamera();
         } else {
             syncLivePhotoBufferState();
@@ -2621,7 +2639,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception e) {
-            return "0.8.1";
+            return "0.8.2";
         }
     }
 

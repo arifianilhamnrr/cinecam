@@ -257,7 +257,12 @@ public class SettingsGlassSheet extends FrameLayout {
         addSwitchRow(capGroup, "Foto / Rekam dengan Tombol Volume",
                 "Tekan Volume Atas atau Bawah sebagai tombol shutter",
                 settings.isVolumeShutterEnabled(),
-                checked -> settings.setVolumeShutterEnabled(checked), false);
+                checked -> settings.setVolumeShutterEnabled(checked), true);
+
+        addSwitchRow(capGroup, "Ingat Mode Terakhir",
+                "Buka aplikasi langsung di mode kamera sebelum ditutup",
+                settings.isRememberLastModeEnabled(),
+                checked -> settings.setRememberLastModeEnabled(checked), false);
         contentStack.addView(capGroup);
 
         // --- Group C: Video & Lens Pipeline ---

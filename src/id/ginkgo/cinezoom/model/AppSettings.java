@@ -256,6 +256,22 @@ public class AppSettings {
     }
 
     /** Apple iPhone-style Live Photo (Android Motion Photo) capture in Photo/Portrait/Macro modes */
+    public boolean isRememberLastModeEnabled() {
+        return prefs.getBoolean("remember_last_mode", true);
+    }
+
+    public void setRememberLastModeEnabled(boolean enabled) {
+        prefs.edit().putBoolean("remember_last_mode", enabled).apply();
+    }
+
+    public int getLastCameraMode() {
+        return prefs.getInt("last_camera_mode", 3);
+    }
+
+    public void setLastCameraMode(int mode) {
+        prefs.edit().putInt("last_camera_mode", mode).apply();
+    }
+
     public boolean isLivePhotoEnabled() {
         return prefs.getBoolean("live_photo_enabled", false);
     }
