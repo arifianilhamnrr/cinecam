@@ -107,7 +107,7 @@ public class PhotoPostProcessor {
                 || meta.leicaFilter != AppSettings.LEICA_OFF
                 || hasLut
                 || meta.leicaWatermark
-                || (meta.isFront && meta.mirrorFront)
+                || meta.isFront
                 || needsCrop
                 || needsDigitalZoom;
 
@@ -179,8 +179,9 @@ public class PhotoPostProcessor {
                 LutManager.applyLutToBitmap(work, meta.composedLutRgba);
             }
 
-            // 2c. Optional selfie mirror (matches the mirrored live preview)
-            if (meta.isFront && meta.mirrorFront) {
+            // 2c. Selfie mirror: this device's front HAL already outputs the mirrored (preview-like) JPEG,
+            // so un-mirror it when the user wants a non-mirrored (rear-camera-like) result.
+            if (meta.isFront && !meta.mirrorFront) {
                 android.graphics.Matrix mm = new android.graphics.Matrix();
                 mm.postScale(-1f, 1f, work.getWidth() / 2f, work.getHeight() / 2f);
                 Bitmap mirrored = Bitmap.createBitmap(work, 0, 0, work.getWidth(), work.getHeight(), mm, true);
