@@ -54,6 +54,7 @@ import id.ginkgo.cinezoom.camera.LensDiscovery;
 import id.ginkgo.cinezoom.gl.GlVideoEngine;
 import id.ginkgo.cinezoom.gl.GyroStabilizer;
 import id.ginkgo.cinezoom.lut.LutManager;
+import id.ginkgo.cinezoom.media.LivePhotoBuffer;
 import id.ginkgo.cinezoom.media.MediaStoreHelper;
 import id.ginkgo.cinezoom.media.PhotoPostProcessor;
 import id.ginkgo.cinezoom.media.VideoRecorder;
@@ -86,6 +87,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
     private CameraController cameraController;
     private SmoothZoomController zoomController;
     private VideoRecorder videoRecorder;
+    private LivePhotoBuffer livePhotoBuffer;
 
     private FrameLayout rootLayout;
     private SurfaceView surfaceView;
@@ -112,11 +114,21 @@ public class MainActivity extends Activity implements CameraController.Callback,
     private SeekBar apertureSeekBar;
     private TextView rackFocusBadge;
     private TextView bokehHintBadge;
-    private TextView badgeRecTimer, badgeAeAfLock;
+    private TextView badgeRecTimer, badgeAeAfLock, badgeLiveCapturing;
+    private ImageView btnLivePhoto;
     private TextView btnLut;
     private ImageView btnFlash;
     private ImageView btnSettings;
     private TextView popRes1080, popRes4K, popFps24, popFps30, popFps60, popStabOff, popStabGyro, popStabEis, popSpeedNorm, popSpeedCine;
+
+    private final Runnable hideLiveBadgeRunnable = () -> {
+        if (badgeLiveCapturing != null) {
+            badgeLiveCapturing.animate().alpha(0f).setDuration(180).withEndAction(() -> {
+                badgeLiveCapturing.setVisibility(View.GONE);
+                badgeLiveCapturing.setAlpha(1f);
+            }).start();
+        }
+    };
 
     // iOS 27 6-Dot Controls Popover (Uniform Circular Icon Buttons + Style Bar + Contextual Slider/Speed)
     private LinearLayout controlsPopover;
@@ -219,6 +231,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         gyroStabilizer = new GyroStabilizer(this);
         zoomController = new SmoothZoomController(this);
         videoRecorder = new VideoRecorder(this);
+        livePhotoBuffer = new LivePhotoBuffer(this);
 
         buildUi();
         if (lutDrawer != null) {
@@ -280,9 +293,12 @@ public class MainActivity extends Activity implements CameraController.Callback,
         super.onPause();
         cancelPhotoTimer();
         endFrontScreenFlash();
+        mainHandler.removeCallbacks(hideLiveBadgeRunnable);
+        if (badgeLiveCapturing != null) badgeLiveCapturing.setVisibility(View.GONE);
         if (isRecording) {
             stopRecordingSync();
         }
+        stopLivePhotoBufferSync();
         zoomController.stop();
         mainHandler.removeCallbacks(levelerTick);
         mainHandler.removeCallbacks(recTimerTick);
@@ -491,7 +507,57 @@ public class MainActivity extends Activity implements CameraController.Callback,
         );
         gridOverlay.setPhotoAspectFraming(isPhotoMode, settings.getPhotoAspectRatio());
         updateBokehHintVisibility();
+        syncLivePhotoBufferState();
         scheduleGlassSync();
+    }
+
+    private void syncLivePhotoBufferState() {
+        if (livePhotoBuffer == null || settings == null) return;
+        boolean shouldRun = isPhotoMode
+                && !isRecording
+                && settings.isLivePhotoEnabled()
+                && glEngine != null
+                && cameraSurfaceReady
+                && (settingsSheet == null || settingsSheet.getVisibility() != View.VISIBLE);
+
+        if (shouldRun) {
+            if (!livePhotoBuffer.isRunning()) {
+                boolean wantAudio = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+                try {
+                    Surface liveSurf = livePhotoBuffer.start(wantAudio);
+                    if (liveSurf != null && glEngine != null) {
+                        glEngine.attachEncoderSurface(
+                                liveSurf,
+                                livePhotoBuffer.getActualWidth(),
+                                livePhotoBuffer.getActualHeight(),
+                                30,
+                                livePhotoBuffer.getStartEpochNs(),
+                                1,
+                                1.0f,
+                                livePhotoBuffer.isLandscapeRotated(),
+                                false,
+                                1,
+                                1.0f,
+                                () -> livePhotoBuffer.drainVideo());
+                    }
+                } catch (Exception e) {
+                    livePhotoBuffer.stop();
+                }
+            }
+        } else {
+            if (livePhotoBuffer.isRunning()) {
+                stopLivePhotoBufferSync();
+            }
+        }
+    }
+
+    private void stopLivePhotoBufferSync() {
+        if (livePhotoBuffer == null || !livePhotoBuffer.isRunning()) return;
+        if (glEngine != null) {
+            glEngine.detachEncoderSurfaceSync(() -> livePhotoBuffer.stop());
+        } else {
+            livePhotoBuffer.stop();
+        }
     }
 
     private boolean shouldUseGpuZoomOnMain() {
@@ -711,6 +777,11 @@ public class MainActivity extends Activity implements CameraController.Callback,
         meta.leicaWatermark = settings.isLeicaWatermarkEnabled();
         meta.photoAspectRatio = settings.getPhotoAspectRatio();
 
+        if (isPhotoMode && settings.isLivePhotoEnabled() && livePhotoBuffer != null && livePhotoBuffer.isRunning()) {
+            meta.livePhotoTicket = livePhotoBuffer.triggerCapture(deviceRotationDeg);
+            showLiveCapturingPill();
+        }
+
         if (isFrontCamera && settings.getFlashMode() == AppSettings.FLASH_ON) {
             startFrontScreenFlash();
             final int rot = deviceRotationDeg;
@@ -726,8 +797,18 @@ public class MainActivity extends Activity implements CameraController.Callback,
         }
     }
 
+    private void showLiveCapturingPill() {
+        if (badgeLiveCapturing == null) return;
+        mainHandler.removeCallbacks(hideLiveBadgeRunnable);
+        badgeLiveCapturing.animate().cancel();
+        badgeLiveCapturing.setAlpha(1f);
+        badgeLiveCapturing.setVisibility(View.VISIBLE);
+        mainHandler.postDelayed(hideLiveBadgeRunnable, LivePhotoBuffer.POST_SHUTTER_MS + 160L);
+    }
+
     private void startRecording() {
         if (isRecording || glEngine == null || cameraSet == null) return;
+        stopLivePhotoBufferSync();
         CameraProfile p = getSelectedProfile();
         if (p == null) return;
 
@@ -991,7 +1072,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         aperturePill = new LinearLayout(this);
         aperturePill.setOrientation(LinearLayout.HORIZONTAL);
         aperturePill.setGravity(Gravity.CENTER);
-        aperturePill.setPadding(dp(10), dp(0), dp(10), dp(0));
+        aperturePill.setPadding(dp(9), dp(0), dp(9), dp(0));
         aperturePill.setBackgroundColor(Color.TRANSPARENT);
         ImageView apIcon = new ImageView(this);
         apIcon.setImageResource(R.drawable.ic_aperture);
@@ -1012,8 +1093,29 @@ public class MainActivity extends Activity implements CameraController.Callback,
         });
         LinearLayout.LayoutParams apLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, dp(36));
-        apLp.rightMargin = dp(8);
+        apLp.rightMargin = dp(6);
         topRightRow.addView(aperturePill, apLp);
+
+        // Circular Live Photo Toggle Button (36dp x 36dp, visible in Photo / Portrait / Macro modes!)
+        btnLivePhoto = new ImageView(this);
+        btnLivePhoto.setImageResource(settings.isLivePhotoEnabled()
+                ? R.drawable.ic_live_photo_on : R.drawable.ic_live_photo_off);
+        btnLivePhoto.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        btnLivePhoto.setPadding(dp(7), dp(7), dp(7), dp(7));
+        btnLivePhoto.setBackgroundColor(Color.TRANSPARENT);
+        btnLivePhoto.setVisibility(View.GONE);
+        btnLivePhoto.setOnClickListener(v -> {
+            if (isRecording || !isPhotoMode) return;
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            boolean next = !settings.isLivePhotoEnabled();
+            settings.setLivePhotoEnabled(next);
+            updateTopBarLabels();
+            syncLivePhotoBufferState();
+            Toast.makeText(this, next ? "Live Photo Aktif" : "Live Photo Nonaktif", Toast.LENGTH_SHORT).show();
+        });
+        LinearLayout.LayoutParams lpLive = new LinearLayout.LayoutParams(dp(36), dp(36));
+        lpLive.rightMargin = dp(6);
+        topRightRow.addView(btnLivePhoto, lpLive);
 
         // 3D Cinema LUT Studio Pill Button (36dp height, shows "LUT" or "LUT+" when stacked)
         btnLut = new TextView(this);
@@ -1023,8 +1125,8 @@ public class MainActivity extends Activity implements CameraController.Callback,
         btnLut.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
         btnLut.setGravity(Gravity.CENTER);
         btnLut.setSingleLine(true);
-        btnLut.setMinWidth(dp(44));
-        btnLut.setPadding(dp(11), 0, dp(11), 0);
+        btnLut.setMinWidth(dp(42));
+        btnLut.setPadding(dp(10), 0, dp(10), 0);
         btnLut.setBackgroundColor(Color.TRANSPARENT);
         btnLut.setOnClickListener(v -> {
             if (isRecording) return;
@@ -1033,7 +1135,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         });
         LinearLayout.LayoutParams lutBtnLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, dp(36));
-        lutBtnLp.rightMargin = dp(8);
+        lutBtnLp.rightMargin = dp(6);
         topRightRow.addView(btnLut, lutBtnLp);
 
         // Circular Flash Button (36dp x 36dp)
@@ -1043,7 +1145,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         btnFlash.setPadding(dp(8), dp(8), dp(8), dp(8));
         btnFlash.setBackgroundColor(Color.TRANSPARENT);
         LinearLayout.LayoutParams flLp = new LinearLayout.LayoutParams(dp(36), dp(36));
-        flLp.rightMargin = dp(8);
+        flLp.rightMargin = dp(6);
         topRightRow.addView(btnFlash, flLp);
 
         // Circular Settings Button (36dp x 36dp)
@@ -1060,7 +1162,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
 
         topArea.addView(topBar);
 
-        // Clean centered sub-status row below topBar (AE/AF Lock, Rack Focus, or subtle Bokeh Subject Hint)
+        // Clean centered sub-status row below topBar (LIVE Capturing, AE/AF Lock, Rack Focus, or Bokeh Subject Hint)
         LinearLayout subStatusRow = new LinearLayout(this);
         subStatusRow.setOrientation(LinearLayout.HORIZONTAL);
         subStatusRow.setGravity(Gravity.CENTER);
@@ -1068,6 +1170,23 @@ public class MainActivity extends Activity implements CameraController.Callback,
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         subLp.topMargin = dp(6);
         subStatusRow.setLayoutParams(subLp);
+
+        // iPhone-style Golden "LIVE" pill during ~1.1s post-shutter Motion Photo capture tail
+        badgeLiveCapturing = new TextView(this);
+        badgeLiveCapturing.setText("◉ LIVE");
+        badgeLiveCapturing.setTextColor(Color.BLACK);
+        badgeLiveCapturing.setTextSize(10.5f);
+        badgeLiveCapturing.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        badgeLiveCapturing.setPadding(dp(11), dp(4), dp(11), dp(4));
+        GradientDrawable livePillBg = new GradientDrawable();
+        livePillBg.setColor(0xF5FFD60A);
+        livePillBg.setCornerRadius(dp(14));
+        badgeLiveCapturing.setBackground(livePillBg);
+        badgeLiveCapturing.setVisibility(View.GONE);
+        LinearLayout.LayoutParams liveCapLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        liveCapLp.rightMargin = dp(6);
+        subStatusRow.addView(badgeLiveCapturing, liveCapLp);
 
         badgeAeAfLock = new TextView(this);
         badgeAeAfLock.setText("AE/AF LOCK");
@@ -1701,6 +1820,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         if (needReopen) {
             reopenActiveCamera();
         } else {
+            syncLivePhotoBufferState();
             scheduleGlassSync();
         }
     }
@@ -1908,6 +2028,10 @@ public class MainActivity extends Activity implements CameraController.Callback,
             if (topRightRow != null && topRightRow.getVisibility() == View.VISIBLE) {
                 if (aperturePill != null && aperturePill.getVisibility() == View.VISIBLE) {
                     addViewGlass(list, aperturePill, svX, svY, -1f, 0x44FFD60A);
+                }
+                if (btnLivePhoto != null && btnLivePhoto.getVisibility() == View.VISIBLE) {
+                    int liveTint = settings.isLivePhotoEnabled() ? 0x44FFD60A : 0x00000000;
+                    addViewGlass(list, btnLivePhoto, svX, svY, -1f, liveTint);
                 }
                 if (btnLut != null && btnLut.getVisibility() == View.VISIBLE) {
                     int lutTint = (lutDrawerVisible || isAnyLutActive()) ? 0x44FFD60A : 0x00000000;
@@ -2357,6 +2481,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         if (rootLayout == null) return;
         cancelPhotoTimer();
         hideQuickPopover();
+        stopLivePhotoBufferSync();
         if (settingsSheet != null) {
             rootLayout.removeView(settingsSheet);
             settingsSheet = null;
@@ -2458,6 +2583,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
                             settingsSheet = null;
                         }
                         setCameraChromeVisible(true);
+                        syncLivePhotoBufferState();
                         scheduleGlassSync();
                     }
                 });
@@ -2490,7 +2616,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception e) {
-            return "0.7.2";
+            return "0.8.0";
         }
     }
 
@@ -2654,6 +2780,12 @@ public class MainActivity extends Activity implements CameraController.Callback,
             btnFlash.setImageResource(R.drawable.ic_flash_auto);
         } else {
             btnFlash.setImageResource(R.drawable.ic_flash_off);
+        }
+
+        if (btnLivePhoto != null) {
+            btnLivePhoto.setVisibility(isPhotoMode ? View.VISIBLE : View.GONE);
+            btnLivePhoto.setImageResource(settings.isLivePhotoEnabled()
+                    ? R.drawable.ic_live_photo_on : R.drawable.ic_live_photo_off);
         }
 
         if (isTimeLapseMode) {

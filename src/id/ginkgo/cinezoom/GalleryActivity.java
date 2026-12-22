@@ -41,6 +41,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 import android.widget.VideoView;
 
+import java.io.File;
 import java.io.InputStream;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -52,6 +53,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
+import id.ginkgo.cinezoom.media.LivePhotoBuffer;
 import id.ginkgo.cinezoom.media.MediaStoreHelper;
 import id.ginkgo.cinezoom.model.AppSettings;
 import id.ginkgo.cinezoom.model.MediaItem;
@@ -62,6 +64,7 @@ import id.ginkgo.cinezoom.ui.ZoomableImageView;
  * iOS 27 Liquid Glass Gallery & Media Viewer for DCIM/CineZoom:
  * 1. Full-screen Viewer:
  *    - Pinch-to-zoom (1x..5x), Double-tap zoom (1x <-> 2.6x), and Pan on photos (ZoomableImageView)
+ *    - iPhone Photos-style Live Photo playback (Press-and-hold photo or tap floating "◉ LIVE" pill)
  *    - Single-tap anywhere to hide/show all UI buttons (immersive full-screen)
  *    - Authentic iOS floating Liquid Glass Video Player scrubber bar (Play/Pause, timeline, Mute)
  *    - Inset-safe Liquid Glass EXIF/Video Info Sheet & detached two-block Delete Sheet (zero overlap!)
@@ -92,11 +95,14 @@ public class GalleryActivity extends Activity {
     private boolean chromeVisible = true;
     private final Set<Long> selectedIds = new HashSet<>();
 
-    // iOS Video Player state
+    // iOS Video Player & Live Photo Playback state
     private MediaPlayer activeMediaPlayer = null;
     private boolean videoMuted = false;
     private boolean videoSeeking = false;
     private int videoDurationMs = 0;
+    private File currentLiveMp4File = null;
+    private boolean playingLivePhoto = false;
+    private boolean liveTriggeredByHold = false;
 
     private final ExecutorService thumbExecutor = Executors.newFixedThreadPool(3);
     private LruCache<Long, Bitmap> thumbCache;
@@ -109,6 +115,7 @@ public class GalleryActivity extends Activity {
     private FrameLayout videoStage;
     private VideoView videoView;
     private TextView centerPlayBadge;
+    private TextView livePhotoBadge;
     private TextView emptyView;
     private FrameLayout viewerTopBar;
     private TextView titleView;
@@ -186,7 +193,9 @@ public class GalleryActivity extends Activity {
     protected void onPause() {
         super.onPause();
         mainHandler.removeCallbacks(videoProgressTick);
-        if (videoView != null && videoView.isPlaying()) {
+        if (playingLivePhoto) {
+            stopLivePhotoPlaybackImmediate();
+        } else if (videoView != null && videoView.isPlaying()) {
             videoView.pause();
             updateVideoPlayUi(false);
         }
@@ -198,6 +207,22 @@ public class GalleryActivity extends Activity {
         mainHandler.removeCallbacks(videoProgressTick);
         thumbExecutor.shutdownNow();
         if (thumbCache != null) thumbCache.evictAll();
+        cleanupLivePhotoCache();
+    }
+
+    private void cleanupLivePhotoCache() {
+        try {
+            File[] files = getCacheDir().listFiles();
+            if (files != null) {
+                for (File f : files) {
+                    if (f != null && f.getName().startsWith("live_play_") && f.getName().endsWith(".mp4")) {
+                        //noinspection ResultOfMethodCallIgnored
+                        f.delete();
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     @Override
@@ -273,6 +298,13 @@ public class GalleryActivity extends Activity {
         if (viewerTopBar != null) {
             viewerTopBar.setPadding(dp(14), topPad, dp(14), dp(10));
         }
+        if (livePhotoBadge != null) {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) livePhotoBadge.getLayoutParams();
+            if (lp != null) {
+                lp.topMargin = topPad + dp(50);
+                livePhotoBadge.setLayoutParams(lp);
+            }
+        }
         if (viewerBottomDeck != null) {
             FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) viewerBottomDeck.getLayoutParams();
             if (lp != null) {
@@ -306,11 +338,15 @@ public class GalleryActivity extends Activity {
         viewerLayer = new FrameLayout(this);
         viewerLayer.setBackgroundColor(Color.BLACK);
 
-        // Edge-to-edge Photo Viewer (Pinch-to-zoom, Double-tap zoom, Pan, Single-tap immersive toggle!)
+        // Edge-to-edge Photo Viewer (Pinch-to-zoom, Double-tap zoom, Pan, Press-and-Hold Live Photo!)
         imageView = new ZoomableImageView(this);
         imageView.setInteractionListener(new ZoomableImageView.InteractionListener() {
             @Override
             public void onSingleTap() {
+                if (playingLivePhoto) {
+                    stopLivePhotoPlayback();
+                    return;
+                }
                 toggleViewerChrome();
             }
 
@@ -329,11 +365,25 @@ public class GalleryActivity extends Activity {
                     showCurrentItem();
                 }
             }
+
+            @Override
+            public void onLongPressStart() {
+                if (currentLiveMp4File != null && !playingLivePhoto) {
+                    startLivePhotoPlayback(true);
+                }
+            }
+
+            @Override
+            public void onLongPressEnd() {
+                if (playingLivePhoto && liveTriggeredByHold) {
+                    stopLivePhotoPlayback();
+                }
+            }
         });
         viewerLayer.addView(imageView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        // Edge-to-edge Video Stage (Custom iOS Player — NO ugly Android MediaController!)
+        // Edge-to-edge Video Stage (Custom iOS Player + Live Photo Motion Playback!)
         videoStage = new FrameLayout(this);
         videoStage.setBackgroundColor(Color.BLACK);
 
@@ -357,19 +407,24 @@ public class GalleryActivity extends Activity {
         videoGestureDetector = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
             @Override
             public boolean onSingleTapConfirmed(MotionEvent e) {
+                if (playingLivePhoto) {
+                    stopLivePhotoPlayback();
+                    return true;
+                }
                 toggleViewerChrome();
                 return true;
             }
 
             @Override
             public boolean onDoubleTap(MotionEvent e) {
+                if (playingLivePhoto) return true;
                 toggleVideoPlayPause();
                 return true;
             }
 
             @Override
             public boolean onFling(MotionEvent e1, MotionEvent e2, float vx, float vy) {
-                if (allItems.size() <= 1) return false;
+                if (playingLivePhoto || allItems.size() <= 1) return false;
                 if (Math.abs(vx) > Math.abs(vy) * 1.2f && Math.abs(vx) > 250f) {
                     if (vx < 0 && currentIndex < allItems.size() - 1) {
                         currentIndex++;
@@ -385,6 +440,13 @@ public class GalleryActivity extends Activity {
             }
         });
         videoStage.setOnTouchListener((v, ev) -> {
+            if (playingLivePhoto && liveTriggeredByHold) {
+                int act = ev.getActionMasked();
+                if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                    stopLivePhotoPlayback();
+                }
+                return true;
+            }
             videoGestureDetector.onTouchEvent(ev);
             return true;
         });
@@ -433,6 +495,33 @@ public class GalleryActivity extends Activity {
 
         viewerLayer.addView(viewerTopBar, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP));
+
+        // iPhone Photos-style Floating Liquid Glass "◉ LIVE" Badge (top-left below top bar; tap or hold photo to play!)
+        livePhotoBadge = new TextView(this);
+        livePhotoBadge.setText("◉ LIVE");
+        livePhotoBadge.setTextColor(Color.WHITE);
+        livePhotoBadge.setTextSize(11f);
+        livePhotoBadge.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        livePhotoBadge.setGravity(Gravity.CENTER);
+        livePhotoBadge.setPadding(dp(11), dp(5), dp(11), dp(5));
+        livePhotoBadge.setBackground(LiquidGlassDrawable.pill(d, false, false, glassTint));
+        livePhotoBadge.setElevation(dp(6));
+        livePhotoBadge.setVisibility(View.GONE);
+        livePhotoBadge.setOnClickListener(v -> {
+            if (currentLiveMp4File == null) return;
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            if (playingLivePhoto) {
+                stopLivePhotoPlayback();
+            } else {
+                startLivePhotoPlayback(false);
+            }
+        });
+        FrameLayout.LayoutParams lbLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.START);
+        lbLp.leftMargin = dp(16);
+        lbLp.topMargin = dp(90);
+        viewerLayer.addView(livePhotoBadge, lbLp);
 
         // Floating Bottom Deck: [ iOS Liquid Glass Video Player Capsule (Videos only!) ] + [ Action Pill ]
         viewerBottomDeck = new LinearLayout(this);
@@ -600,16 +689,134 @@ public class GalleryActivity extends Activity {
             viewerTopBar.animate().alpha(1f).setDuration(180).start();
             viewerBottomDeck.setVisibility(View.VISIBLE);
             viewerBottomDeck.animate().alpha(1f).setDuration(180).start();
+            if (livePhotoBadge != null && currentLiveMp4File != null) {
+                livePhotoBadge.setVisibility(View.VISIBLE);
+                livePhotoBadge.animate().alpha(1f).setDuration(180).start();
+            }
         } else {
             viewerTopBar.animate().alpha(0f).setDuration(160)
                     .withEndAction(() -> viewerTopBar.setVisibility(View.GONE)).start();
             viewerBottomDeck.animate().alpha(0f).setDuration(160)
                     .withEndAction(() -> viewerBottomDeck.setVisibility(View.GONE)).start();
+            if (livePhotoBadge != null && !playingLivePhoto && livePhotoBadge.getVisibility() == View.VISIBLE) {
+                livePhotoBadge.animate().alpha(0f).setDuration(160)
+                        .withEndAction(() -> livePhotoBadge.setVisibility(View.GONE)).start();
+            }
+        }
+    }
+
+    private void startLivePhotoPlayback(boolean byHold) {
+        if (currentLiveMp4File == null || !currentLiveMp4File.exists() || gridOpen) return;
+        playingLivePhoto = true;
+        liveTriggeredByHold = byHold;
+
+        float d = getResources().getDisplayMetrics().density;
+        if (livePhotoBadge != null) {
+            livePhotoBadge.performHapticFeedback(byHold ? HapticFeedbackConstants.LONG_PRESS : HapticFeedbackConstants.CLOCK_TICK);
+            livePhotoBadge.setVisibility(View.VISIBLE);
+            livePhotoBadge.setAlpha(1f);
+            livePhotoBadge.setTextColor(0xFFFFD60A);
+            livePhotoBadge.setBackground(LiquidGlassDrawable.pill(d, true, true, glassTint));
+            livePhotoBadge.animate().scaleX(1.06f).scaleY(1.06f).setDuration(140)
+                    .withEndAction(() -> livePhotoBadge.animate().scaleX(1f).scaleY(1f).setDuration(140).start()).start();
+        }
+
+        mainHandler.removeCallbacks(videoProgressTick);
+        videoPlayerBar.setVisibility(View.GONE);
+        centerPlayBadge.setVisibility(View.GONE);
+
+        videoStage.animate().cancel();
+        videoStage.setAlpha(0f);
+        videoStage.setScaleX(1.0f);
+        videoStage.setScaleY(1.0f);
+        videoStage.setVisibility(View.VISIBLE);
+
+        videoView.stopPlayback();
+        videoView.setVideoPath(currentLiveMp4File.getAbsolutePath());
+        videoView.setOnPreparedListener(mp -> {
+            if (!playingLivePhoto) return;
+            activeMediaPlayer = mp;
+            mp.setLooping(false);
+            try {
+                mp.setVolume(1f, 1f);
+            } catch (Exception ignored) {
+            }
+            videoView.start();
+            videoStage.animate().alpha(1f).setDuration(140).start();
+            videoStage.animate().scaleX(1.03f).scaleY(1.03f).setDuration(2200)
+                    .setInterpolator(new DecelerateInterpolator(1.2f)).start();
+        });
+        videoView.setOnCompletionListener(mp -> {
+            if (playingLivePhoto) {
+                stopLivePhotoPlayback();
+            }
+        });
+        videoView.setOnErrorListener((mp, what, extra) -> {
+            if (playingLivePhoto) {
+                stopLivePhotoPlayback();
+            }
+            return true;
+        });
+    }
+
+    private void stopLivePhotoPlayback() {
+        if (!playingLivePhoto) return;
+        playingLivePhoto = false;
+        liveTriggeredByHold = false;
+        activeMediaPlayer = null;
+        try {
+            videoView.stopPlayback();
+        } catch (Exception ignored) {
+        }
+        resetLiveBadgeAppearance();
+
+        videoStage.animate().cancel();
+        videoStage.animate()
+                .alpha(0f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(170)
+                .withEndAction(() -> {
+                    if (!playingLivePhoto) {
+                        videoStage.setVisibility(View.GONE);
+                        videoStage.setAlpha(1f);
+                        videoStage.setScaleX(1f);
+                        videoStage.setScaleY(1f);
+                    }
+                }).start();
+    }
+
+    private void stopLivePhotoPlaybackImmediate() {
+        playingLivePhoto = false;
+        liveTriggeredByHold = false;
+        activeMediaPlayer = null;
+        if (videoView != null) {
+            try {
+                videoView.stopPlayback();
+            } catch (Exception ignored) {
+            }
+        }
+        if (videoStage != null) {
+            videoStage.animate().cancel();
+            videoStage.setAlpha(1f);
+            videoStage.setScaleX(1f);
+            videoStage.setScaleY(1f);
+        }
+        resetLiveBadgeAppearance();
+    }
+
+    private void resetLiveBadgeAppearance() {
+        if (livePhotoBadge == null) return;
+        float d = getResources().getDisplayMetrics().density;
+        livePhotoBadge.setTextColor(Color.WHITE);
+        livePhotoBadge.setBackground(LiquidGlassDrawable.pill(d, false, false, glassTint));
+        if (currentLiveMp4File == null || !chromeVisible) {
+            livePhotoBadge.setVisibility(View.GONE);
         }
     }
 
     private void toggleVideoPlayPause() {
-        if (videoView == null || videoStage.getVisibility() != View.VISIBLE) return;
+        if (playingLivePhoto || videoView == null || videoStage.getVisibility() != View.VISIBLE) return;
         try {
             if (videoView.isPlaying()) {
                 videoView.pause();
@@ -894,7 +1101,9 @@ public class GalleryActivity extends Activity {
         if (gridOpen) return;
         gridOpen = true;
         mainHandler.removeCallbacks(videoProgressTick);
-        if (videoView != null && videoView.isPlaying()) {
+        if (playingLivePhoto) {
+            stopLivePhotoPlaybackImmediate();
+        } else if (videoView != null && videoView.isPlaying()) {
             videoView.pause();
             updateVideoPlayUi(false);
         }
@@ -1009,8 +1218,9 @@ public class GalleryActivity extends Activity {
 
     private void showCurrentItem() {
         mainHandler.removeCallbacks(videoProgressTick);
-        activeMediaPlayer = null;
-        videoView.stopPlayback();
+        stopLivePhotoPlaybackImmediate();
+        currentLiveMp4File = null;
+        if (livePhotoBadge != null) livePhotoBadge.setVisibility(View.GONE);
         imageView.resetZoom();
 
         if (allItems.isEmpty()) {
@@ -1037,7 +1247,9 @@ public class GalleryActivity extends Activity {
         }
 
         MediaItem item = allItems.get(currentIndex);
-        titleView.setText((currentIndex + 1) + " / " + allItems.size() + " · " + (item.isVideo ? "VIDEO" : "FOTO") + " ▾");
+        boolean isLiveNamed = !item.isVideo && item.displayName != null && item.displayName.startsWith("MVIMG_");
+        titleView.setText((currentIndex + 1) + " / " + allItems.size() + " · "
+                + (item.isVideo ? "VIDEO" : (isLiveNamed ? "LIVE" : "FOTO")) + " ▾");
 
         if (item.isVideo) {
             imageView.setVisibility(View.GONE);
@@ -1051,8 +1263,11 @@ public class GalleryActivity extends Activity {
             applyVideoMuteState();
             updateVideoPlayUi(true);
 
+            videoView.setOnCompletionListener(null);
+            videoView.setOnErrorListener(null);
             videoView.setVideoURI(item.uri);
             videoView.setOnPreparedListener(mp -> {
+                if (playingLivePhoto) return;
                 activeMediaPlayer = mp;
                 mp.setLooping(true);
                 videoDurationMs = Math.max(1, mp.getDuration());
@@ -1073,7 +1288,28 @@ public class GalleryActivity extends Activity {
             videoPlayerBar.setVisibility(View.GONE);
             imageView.setVisibility(View.VISIBLE);
             loadPhotoAsync(item);
+            detectLivePhotoAsync(item);
         }
+    }
+
+    private void detectLivePhotoAsync(final MediaItem item) {
+        final long targetId = item.id;
+        thumbExecutor.execute(() -> {
+            File mp4 = LivePhotoBuffer.extractEmbeddedMp4(this, item.uri, item.id);
+            if (mp4 == null || !mp4.exists()) return;
+            runOnUiThread(() -> {
+                if (allItems.isEmpty() || currentIndex >= allItems.size() || allItems.get(currentIndex).id != targetId) {
+                    return;
+                }
+                currentLiveMp4File = mp4;
+                titleView.setText((currentIndex + 1) + " / " + allItems.size() + " · LIVE ▾");
+                if (livePhotoBadge != null && chromeVisible) {
+                    livePhotoBadge.setAlpha(0f);
+                    livePhotoBadge.setVisibility(View.VISIBLE);
+                    livePhotoBadge.animate().alpha(1f).setDuration(200).start();
+                }
+            });
+        });
     }
 
     private void loadPhotoAsync(MediaItem item) {
@@ -1398,7 +1634,11 @@ public class GalleryActivity extends Activity {
                 }
             }
         } else {
-            spec.cameraTitle = "Xiaomi Redmi Note 8 (ginkgo)";
+            boolean isLivePhoto = (currentLiveMp4File != null)
+                    || (item.displayName != null && item.displayName.startsWith("MVIMG_"));
+            spec.cameraTitle = isLivePhoto
+                    ? "◉ LIVE PHOTO · Redmi Note 8 (ginkgo)"
+                    : "Xiaomi Redmi Note 8 (ginkgo)";
             spec.chipLabels = new String[]{"ISO", "SHUTTER", "APERTURE", "FOCAL"};
             spec.chipValues = new String[]{"Auto", "Auto", "f/1.8", "26 mm"};
 
@@ -1407,7 +1647,7 @@ public class GalleryActivity extends Activity {
                     ExifInterface exif = new ExifInterface(is);
                     String model = exif.getAttribute(ExifInterface.TAG_MODEL);
                     if (model != null && !model.trim().isEmpty()) {
-                        spec.cameraTitle = model.trim() + " · Ginkgo Optics";
+                        spec.cameraTitle = (isLivePhoto ? "◉ LIVE PHOTO · " : "") + model.trim() + " · Ginkgo Optics";
                     }
                     String iso = exif.getAttribute("PhotographicSensitivity");
                     if (iso == null) iso = exif.getAttribute("ISOSpeedRatings");
@@ -1653,6 +1893,9 @@ public class GalleryActivity extends Activity {
             if (viewerBottomDeck != null && (!visible || (chromeVisible && !allItems.isEmpty()))) {
                 viewerBottomDeck.setVisibility(vis);
             }
+            if (livePhotoBadge != null && currentLiveMp4File != null && (!visible || chromeVisible)) {
+                livePhotoBadge.setVisibility(vis);
+            }
         } else {
             if (selectionMode) {
                 if (gridSelectActionPill != null) gridSelectActionPill.setVisibility(vis);
@@ -1797,6 +2040,7 @@ public class GalleryActivity extends Activity {
         private final ImageView thumb;
         private final View bottomScrim;
         private final TextView durText;
+        private final TextView liveGridBadge;
         private final View activeRing;
         private final TextView checkBadge;
 
@@ -1823,6 +2067,22 @@ public class GalleryActivity extends Activity {
             dLp.rightMargin = dp(6);
             dLp.bottomMargin = dp(4);
             addView(durText, dLp);
+
+            liveGridBadge = new TextView(GalleryActivity.this);
+            liveGridBadge.setText("◉ LIVE");
+            liveGridBadge.setTextColor(Color.WHITE);
+            liveGridBadge.setTextSize(8.5f);
+            liveGridBadge.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+            liveGridBadge.setPadding(dp(5), dp(2), dp(5), dp(2));
+            GradientDrawable lgBg = new GradientDrawable();
+            lgBg.setColor(0x78000000);
+            lgBg.setCornerRadius(dp(8));
+            liveGridBadge.setBackground(lgBg);
+            liveGridBadge.setVisibility(GONE);
+            LayoutParams lLp = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
+            lLp.leftMargin = dp(5);
+            lLp.topMargin = dp(5);
+            addView(liveGridBadge, lLp);
 
             activeRing = new View(GalleryActivity.this);
             GradientDrawable ring = new GradientDrawable();
@@ -1858,6 +2118,9 @@ public class GalleryActivity extends Activity {
                 bottomScrim.setVisibility(GONE);
                 durText.setVisibility(GONE);
             }
+
+            boolean isLive = !item.isVideo && item.displayName != null && item.displayName.startsWith("MVIMG_");
+            liveGridBadge.setVisibility((isLive && !inSelectMode) ? VISIBLE : GONE);
 
             activeRing.setVisibility((isCurrent && !inSelectMode) ? VISIBLE : GONE);
 

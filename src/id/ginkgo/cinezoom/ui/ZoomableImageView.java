@@ -25,6 +25,8 @@ public class ZoomableImageView extends ImageView {
         void onSingleTap();
         void onSwipeNext();
         void onSwipePrev();
+        default void onLongPressStart() {}
+        default void onLongPressEnd() {}
     }
 
     private static final float MIN_SCALE = 1.0f;
@@ -43,6 +45,7 @@ public class ZoomableImageView extends ImageView {
     private final GestureDetector gestureDetector;
     private final PointF lastTouch = new PointF();
     private boolean dragging = false;
+    private boolean longPressActive = false;
     private ValueAnimator zoomAnimator;
     private InteractionListener listener;
 
@@ -53,6 +56,10 @@ public class ZoomableImageView extends ImageView {
         scaleDetector = new ScaleGestureDetector(context, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
             @Override
             public boolean onScale(ScaleGestureDetector detector) {
+                if (longPressActive) {
+                    longPressActive = false;
+                    if (listener != null) listener.onLongPressEnd();
+                }
                 float factor = detector.getScaleFactor();
                 float targetZoom = Math.max(MIN_SCALE, Math.min(MAX_SCALE, currentZoom * factor));
                 float applied = targetZoom / Math.max(0.001f, currentZoom);
@@ -79,8 +86,16 @@ public class ZoomableImageView extends ImageView {
             }
 
             @Override
+            public void onLongPress(MotionEvent e) {
+                if (!isZoomed() && !scaleDetector.isInProgress() && listener != null) {
+                    longPressActive = true;
+                    listener.onLongPressStart();
+                }
+            }
+
+            @Override
             public boolean onFling(MotionEvent e1, MotionEvent e2, float vx, float vy) {
-                if (currentZoom > 1.06f) return false;
+                if (currentZoom > 1.06f || longPressActive) return false;
                 if (Math.abs(vx) > Math.abs(vy) * 1.2f && Math.abs(vx) > 260f) {
                     if (vx < 0) {
                         if (listener != null) listener.onSwipeNext();
@@ -214,21 +229,31 @@ public class ZoomableImageView extends ImageView {
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
+        int action = event.getActionMasked();
         if (bmpW <= 0 || bmpH <= 0) {
             gestureDetector.onTouchEvent(event);
+            if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) && longPressActive) {
+                longPressActive = false;
+                if (listener != null) listener.onLongPressEnd();
+            }
             return true;
         }
         scaleDetector.onTouchEvent(event);
         gestureDetector.onTouchEvent(event);
 
+        if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) && longPressActive) {
+            longPressActive = false;
+            if (listener != null) listener.onLongPressEnd();
+        }
+
         if (!scaleDetector.isInProgress()) {
-            switch (event.getActionMasked()) {
+            switch (action) {
                 case MotionEvent.ACTION_DOWN:
                     lastTouch.set(event.getX(), event.getY());
                     dragging = true;
                     break;
                 case MotionEvent.ACTION_MOVE:
-                    if (dragging && event.getPointerCount() == 1 && currentZoom > 1.02f) {
+                    if (dragging && !longPressActive && event.getPointerCount() == 1 && currentZoom > 1.02f) {
                         float dx = event.getX() - lastTouch.x;
                         float dy = event.getY() - lastTouch.y;
                         matrix.postTranslate(dx, dy);

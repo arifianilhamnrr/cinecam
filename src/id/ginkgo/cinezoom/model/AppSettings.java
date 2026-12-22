@@ -254,4 +254,13 @@ public class AppSettings {
     public void setLut2Intensity(int pct) {
         prefs.edit().putInt("lut2_intensity", Math.max(0, Math.min(100, pct))).apply();
     }
+
+    /** Apple iPhone-style Live Photo (Android Motion Photo) capture in Photo/Portrait/Macro modes */
+    public boolean isLivePhotoEnabled() {
+        return prefs.getBoolean("live_photo_enabled", false);
+    }
+
+    public void setLivePhotoEnabled(boolean enabled) {
+        prefs.edit().putBoolean("live_photo_enabled", enabled).apply();
+    }
 }

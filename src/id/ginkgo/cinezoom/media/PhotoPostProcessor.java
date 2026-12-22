@@ -68,6 +68,7 @@ public class PhotoPostProcessor {
         public byte[] composedLutRgba = null;
         public boolean leicaWatermark = true;
         public int photoAspectRatio = AppSettings.ASPECT_4_3;
+        public LivePhotoBuffer.CaptureTicket livePhotoTicket = null;
 
         public PhotoMeta copy() {
             PhotoMeta m = new PhotoMeta();
@@ -90,6 +91,7 @@ public class PhotoPostProcessor {
             m.composedLutRgba = this.composedLutRgba;
             m.leicaWatermark = this.leicaWatermark;
             m.photoAspectRatio = this.photoAspectRatio;
+            m.livePhotoTicket = this.livePhotoTicket;
             return m;
         }
     }
@@ -106,9 +108,8 @@ public class PhotoPostProcessor {
                 || needsCrop
                 || needsDigitalZoom;
 
-        String name = MediaStoreHelper.timestampName(meta.portraitBokeh ? "PRT" : "IMG", "jpg");
         if (!needsProcessing) {
-            return MediaStoreHelper.savePhotoBytes(ctx, jpegBytes, name, "image/jpeg");
+            return finalizeAndSave(ctx, jpegBytes, meta);
         }
 
         // Read EXIF orientation so watermark & portrait bokeh always align upright
@@ -126,7 +127,7 @@ public class PhotoPostProcessor {
         bounds.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.length, bounds);
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-            return MediaStoreHelper.savePhotoBytes(ctx, jpegBytes, name, "image/jpeg");
+            return finalizeAndSave(ctx, jpegBytes, meta);
         }
 
         // Cap >4096px so 48MP photos never OOM on 3GB/4GB RAM devices
@@ -139,7 +140,7 @@ public class PhotoPostProcessor {
         try {
             work = decodeAndOrientSafely(jpegBytes, sample, exifOrientation);
             if (work == null) {
-                return MediaStoreHelper.savePhotoBytes(ctx, jpegBytes, name, "image/jpeg");
+                return finalizeAndSave(ctx, jpegBytes, meta);
             }
 
             // 0a. Ultrawide GPU-matched digital zoom crop (e.g. 0.7x / 0.8x / 0.9x)
@@ -187,7 +188,7 @@ public class PhotoPostProcessor {
             // Encode JPEG with embedded EXIF in cache temp file BEFORE committing to MediaStore
             // (eliminates Android 11-16 Scoped Storage ExifInterface post-commit write failures)
             byte[] outBytes = compressWithExif(ctx, work, meta);
-            return MediaStoreHelper.savePhotoBytes(ctx, outBytes, name, "image/jpeg");
+            return finalizeAndSave(ctx, outBytes, meta);
         } catch (OutOfMemoryError oom) {
             Log.e(TAG, "OOM during photo post-process, falling back to original JPEG", oom);
             if (work != null && !work.isRecycled()) {
@@ -195,12 +196,26 @@ public class PhotoPostProcessor {
                 work = null;
             }
             System.gc();
-            return MediaStoreHelper.savePhotoBytes(ctx, jpegBytes, name, "image/jpeg");
+            return finalizeAndSave(ctx, jpegBytes, meta);
         } finally {
             if (work != null && !work.isRecycled()) {
                 work.recycle();
             }
         }
+    }
+
+    private static Uri finalizeAndSave(Context ctx, byte[] finalJpeg, PhotoMeta meta) throws Exception {
+        if (meta != null && meta.livePhotoTicket != null) {
+            LivePhotoBuffer.CaptureResultData live = meta.livePhotoTicket.await(2600L);
+            if (live != null && live.mp4Bytes != null && live.mp4Bytes.length >= 4096) {
+                byte[] motionPhotoBytes = LivePhotoBuffer.packageMotionPhotoJpeg(
+                        finalJpeg, live.mp4Bytes, live.presentationTimestampUs);
+                String mvName = MediaStoreHelper.timestampName("MVIMG", "jpg");
+                return MediaStoreHelper.savePhotoBytes(ctx, motionPhotoBytes, mvName, "image/jpeg");
+            }
+        }
+        String name = MediaStoreHelper.timestampName((meta != null && meta.portraitBokeh) ? "PRT" : "IMG", "jpg");
+        return MediaStoreHelper.savePhotoBytes(ctx, finalJpeg, name, "image/jpeg");
     }
 
     private static Bitmap decodeAndOrientSafely(byte[] jpegBytes, int initialSample, int exifOrientation) {
