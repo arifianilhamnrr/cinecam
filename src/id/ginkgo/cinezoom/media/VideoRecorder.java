@@ -65,17 +65,17 @@ public class VideoRecorder {
         int finalOrientHint = orientationHint;
         try {
             MediaCodecInfo.VideoCapabilities vc = videoCodec.getCodecInfo().getCapabilitiesForType(mime).getVideoCapabilities();
-            if (!vc.isSizeSupported(encW, encH)) {
-                // Hardware encoders (e.g. Snapdragon 665 4K) often support 3840x2160 landscape but reject 2160x3840 portrait!
-                if (encW < encH && vc.isSizeSupported(encH, encW)) {
+            if (!vc.areSizeAndRateSupported(encW, encH, fps)) {
+                // Hardware encoders (e.g. Snapdragon 665 4K & 1080p60) often require landscape buffers (1920x1080 / 3840x2160)!
+                if (encW < encH && vc.areSizeAndRateSupported(encH, encW, fps)) {
                     int tmp = encW;
                     encW = encH;
                     encH = tmp;
                     landscapeRotated = true;
                     finalOrientHint = (orientationHint + 90) % 360;
-                    Log.i(TAG, "Encoder requires landscape for " + width + "x" + height
+                    Log.i(TAG, "Encoder requires landscape for " + width + "x" + height + "@" + fps
                             + " -> using " + encW + "x" + encH + " orientHint=" + finalOrientHint);
-                } else {
+                } else if (!vc.isSizeSupported(encW, encH)) {
                     Log.w(TAG, "Encoder does not support " + encW + "x" + encH + ", falling back to 1080x1920");
                     encW = 1080;
                     encH = 1920;

@@ -220,7 +220,9 @@ public class LensDiscovery {
         boolean supports24 = false;
         boolean supports30 = false;
         boolean supports60 = false;
+        boolean highSpeed60Required = false;
         Range<Integer> best60Range = null;
+        Size best60Size = null;
         Range<Integer>[] fpsRanges = cc.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
         if (fpsRanges != null) {
             for (Range<Integer> r : fpsRanges) {
@@ -238,7 +240,7 @@ public class LensDiscovery {
             }
         }
 
-        // Discover real hardware Constrained High-Speed Slow-Mo modes (e.g. 1280x720@120fps, 1920x1080@120fps)
+        // Discover real hardware Constrained High-Speed Slow-Mo AND High-Speed 1080p 60fps (Qualcomm/Xiaomi ginkgo!)
         boolean supportsHighSpeedCap = false;
         if (caps != null) {
             for (int c : caps) {
@@ -263,6 +265,19 @@ public class LensDiscovery {
                         for (Range<Integer> r : hsRanges) {
                             int upper = r.getUpper();
                             if (upper < 60) continue;
+
+                            // Check for 1080p 60fps advertised inside Constrained High-Speed Video!
+                            if (!supports60 && hs.getWidth() >= 1920 && hs.getHeight() >= 1080 && upper == 60) {
+                                boolean betterRange = (best60Range == null)
+                                        || (r.getLower() == 60 && best60Range.getLower() < 60)
+                                        || (r.getLower() > best60Range.getLower());
+                                if (betterRange) {
+                                    best60Range = r;
+                                    best60Size = hs;
+                                    highSpeed60Required = true;
+                                }
+                            }
+
                             // Prefer 120fps (clean 4x slow-mo at 30fps) at 1080p > 720p, or 240fps > 60fps;
                             // strongly prefer locked [upper, upper] range for constant slow-mo speed!
                             int fpsScore = (upper == 120) ? 300 : (upper >= 240 ? 280 : 180);
@@ -281,6 +296,9 @@ public class LensDiscovery {
             } catch (Exception e) {
                 Log.w(TAG, "High-speed video probe skipped for camera " + id, e);
             }
+        }
+        if (!supports60 && best60Range != null && best60Size != null) {
+            supports60 = true;
         }
         boolean hasConstrainedHs = (bestSlowMoSize != null && bestSlowMoRange != null);
 
@@ -307,6 +325,31 @@ public class LensDiscovery {
         Size best4K = pickExactOrNearSize(videoSizes, 3840, 2160);
         boolean supports4K = best4K != null;
 
+        // Check 3: SurfaceTexture 1080p minFrameDuration <= 17.5ms (hardware sensor supports 60fps stream!)
+        if (!supports60 && best1080 != null) {
+            try {
+                long minDurNs = map.getOutputMinFrameDuration(SurfaceTexture.class, best1080);
+                if (minDurNs > 0L && minDurNs <= 17_500_000L) {
+                    supports60 = true;
+                    highSpeed60Required = false;
+                    best60Range = new Range<>(60, 60);
+                    best60Size = best1080;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        // Check 4: Rear main camera with 4K + High-Speed capability (e.g. Redmi Note 8 ginkgo AOSP/MIUI HAL)
+        if (!supports60 && facing == CameraCharacteristics.LENS_FACING_BACK
+                && "0".equals(id) && supports4K && hasConstrainedHs && best1080 != null) {
+            supports60 = true;
+            highSpeed60Required = false;
+            best60Range = new Range<>(60, 60);
+            best60Size = best1080;
+        }
+        if (best60Size == null) {
+            best60Size = best1080;
+        }
+
         Size[] jpegSizes = map.getOutputSizes(ImageFormat.JPEG);
         Size best12Mp = pickBestPhotoSize(jpegSizes, 24_000_000L);
         Size bestHighRes = pickHighResPhotoSize(jpegSizes, 24_000_000L);
@@ -325,13 +368,15 @@ public class LensDiscovery {
         }
 
         Log.i(TAG, "Cam " + id + ": 4K=" + supports4K + " 60fps=" + supports60
+                + (highSpeed60Required ? " (HS)" : "")
                 + (best60Range != null ? (" " + best60Range) : "")
                 + " HS=" + hasConstrainedHs
                 + (bestSlowMoSize != null ? (" " + bestSlowMoSize + "@" + bestSlowMoFps + "fps") : ""));
 
         return new CameraProfile(
                 id, facing, focal, maxDig, minZoom, maxZoom, hwLevel, orient,
-                hwEis, supportsRaw, supportsManual, supports4K, supports24, supports30, supports60, best60Range, supportsFlash,
+                hwEis, supportsRaw, supportsManual, supports4K, supports24, supports30,
+                supports60, best60Range, highSpeed60Required, best60Size, supportsFlash,
                 hasConstrainedHs, bestSlowMoSize, bestSlowMoRange, bestSlowMoFps,
                 isoRange, expRange, evRange, evStep, minFocus,
                 best1080, best4K, best12Mp, bestHighRes, bestRaw);

@@ -616,18 +616,30 @@ public class CameraController {
         }
         final CameraDevice openingDevice = cameraDevice;
         try {
-            boolean wantHighSpeed = !photoMode
+            boolean wantHighSpeedSlowMo = !photoMode
                     && slowMoHighSpeedRequested
                     && !highSpeedFallbackAttempted
                     && activeProfile.supportsConstrainedHighSpeed
                     && activeProfile.bestSlowMoSize != null
                     && activeProfile.bestSlowMoFpsRange != null;
-            activeHighSpeedSession = wantHighSpeed;
+            boolean wantHighSpeed60 = !photoMode
+                    && !slowMoHighSpeedRequested
+                    && !use4KPreview
+                    && targetFps == 60
+                    && activeProfile.supports60Fps
+                    && activeProfile.highSpeed60Required
+                    && !highSpeedFallbackAttempted
+                    && activeProfile.best60FpsSize != null
+                    && activeProfile.best60FpsRange != null;
+            activeHighSpeedSession = wantHighSpeedSlowMo || wantHighSpeed60;
 
             Size previewSize = activeProfile.bestVideo1080p;
-            if (activeHighSpeedSession) {
+            if (wantHighSpeedSlowMo) {
                 previewSize = activeProfile.bestSlowMoSize;
                 activeCaptureFps = activeProfile.slowMoCaptureFps;
+            } else if (wantHighSpeed60) {
+                previewSize = activeProfile.best60FpsSize;
+                activeCaptureFps = 60;
             } else if (!photoMode && slowMoHighSpeedRequested && activeProfile.supports60Fps) {
                 previewSize = activeProfile.bestVideo1080p;
                 activeCaptureFps = 60;
@@ -936,8 +948,14 @@ public class CameraController {
         // Locked FPS in video / high-speed slow-motion / 1080p 60fps mode
         if (!photoMode) {
             Range<Integer> fpsRange;
-            if (activeHighSpeedSession && activeProfile.bestSlowMoFpsRange != null) {
-                fpsRange = activeProfile.bestSlowMoFpsRange;
+            if (activeHighSpeedSession) {
+                if (slowMoHighSpeedRequested && activeProfile.bestSlowMoFpsRange != null) {
+                    fpsRange = activeProfile.bestSlowMoFpsRange;
+                } else if (activeProfile.best60FpsRange != null) {
+                    fpsRange = activeProfile.best60FpsRange;
+                } else {
+                    fpsRange = new Range<>(60, 60);
+                }
             } else if ((slowMoHighSpeedRequested || (targetFps == 60 && !use4KPreview)) && activeProfile.supports60Fps) {
                 fpsRange = (activeProfile.best60FpsRange != null)
                         ? activeProfile.best60FpsRange
