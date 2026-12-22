@@ -59,9 +59,9 @@ public class ModeSwitcherView extends View {
         thumbRimPaint.setStrokeWidth(dp(0.95f));
 
         textPaint.setTextAlign(Paint.Align.CENTER);
-        textPaint.setTextSize(dp(11.0f));
+        textPaint.setTextSize(dp(10.5f));
         textPaint.setFakeBoldText(true);
-        textPaint.setLetterSpacing(0.035f);
+        textPaint.setLetterSpacing(0.03f);
     }
 
     public void setListener(Listener listener) {
@@ -95,8 +95,8 @@ public class ModeSwitcherView extends View {
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
         int availW = MeasureSpec.getSize(widthMeasureSpec);
-        int desired = (int) dp(336f);
-        setMeasuredDimension(availW > 0 ? Math.min(desired, availW) : desired, (int) dp(40f));
+        int desired = (int) dp(256f);
+        setMeasuredDimension(availW > 0 ? Math.min(desired, availW) : desired, (int) dp(36f));
     }
 
     @Override
@@ -107,7 +107,7 @@ public class ModeSwitcherView extends View {
     }
 
     private float getItemSpacingPx() {
-        return dp(82f);
+        return dp(68f);
     }
 
     @Override
@@ -117,13 +117,13 @@ public class ModeSwitcherView extends View {
         if (w <= 0 || h <= 0) return;
 
         float cx = w * 0.5f;
-        float pad = dp(3.5f);
+        float pad = dp(3.0f);
         float itemStep = getItemSpacingPx();
 
         // Dynamically size the centered Liquid Glass pill to fit the nearest active label nicely
         int nearest = Math.max(0, Math.min(MODE_COUNT - 1, Math.round(scrollPos)));
         float labelW = textPaint.measureText(LABELS[nearest]);
-        float pillW = Math.max(dp(74f), labelW + dp(26f));
+        float pillW = Math.max(dp(62f), labelW + dp(20f));
         thumbRect.set(cx - pillW * 0.5f, pad, cx + pillW * 0.5f, h - pad);
         float tr = thumbRect.height() * 0.5f;
         canvas.drawRoundRect(thumbRect, tr, tr, thumbFillPaint);

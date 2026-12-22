@@ -62,19 +62,20 @@ public class ProDrawerView extends LinearLayout {
         setPadding(pad, dp(8), pad, dp(8));
         setBackgroundColor(Color.TRANSPARENT);
 
-        // Top row: tabs + AUTO reset
+        // Top row: 4 Pro tabs + AUTO reset — ALL 5 buttons identical uniform size (42dp height, equal width)
         LinearLayout tabRow = new LinearLayout(context);
         tabRow.setOrientation(HORIZONTAL);
         tabRow.setGravity(Gravity.CENTER_VERTICAL);
 
+        int btnH = dp(42);
         for (int i = 0; i < 4; i++) {
             final int idx = i;
             TextView tv = new TextView(context);
             tv.setGravity(Gravity.CENTER);
             tv.setTextSize(10.5f);
             tv.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
-            tv.setPadding(dp(4), dp(5), dp(4), dp(5));
-            LayoutParams lp = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f);
+            tv.setPadding(dp(4), dp(4), dp(4), dp(4));
+            LayoutParams lp = new LayoutParams(0, btnH, 1f);
             lp.setMargins(dp(2), 0, dp(2), 0);
             tv.setLayoutParams(lp);
             tv.setOnClickListener(v -> selectTab(idx));
@@ -83,15 +84,17 @@ public class ProDrawerView extends LinearLayout {
         }
 
         autoBtn = new TextView(context);
-        autoBtn.setText("AUTO");
+        autoBtn.setText("RESET\nAUTO");
         autoBtn.setTextSize(10.5f);
         autoBtn.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
         autoBtn.setTextColor(0xFFFFD60A);
         autoBtn.setGravity(Gravity.CENTER);
-        autoBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
+        autoBtn.setPadding(dp(4), dp(4), dp(4), dp(4));
         autoBtn.setBackground(LiquidGlassDrawable.pill(getResources().getDisplayMetrics().density, false, true));
         autoBtn.setOnClickListener(v -> setCurrentTabAuto());
-        tabRow.addView(autoBtn);
+        LayoutParams autoLp = new LayoutParams(0, btnH, 1f);
+        autoLp.setMargins(dp(2), 0, dp(2), 0);
+        tabRow.addView(autoBtn, autoLp);
 
         addView(tabRow);
 
