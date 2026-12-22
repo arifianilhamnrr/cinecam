@@ -596,8 +596,8 @@ public class CameraController {
     private void scheduleRepeatingUpdate() {
         if (!repeatingPending && camHandler != null) {
             repeatingPending = true;
-            // Pace Camera2 repeating requests cleanly to 30fps (~32ms) so ISP never stalls in 1080p or 4K!
-            long minIntervalMs = 32L;
+            // Pace Camera2 repeating requests cleanly (~45Hz / 22ms) for smooth ISP zoom without choking pipeline
+            long minIntervalMs = 22L;
             long elapsed = android.os.SystemClock.uptimeMillis() - lastRepeatingMs;
             long delay = Math.max(0L, minIntervalMs - elapsed);
             if (delay == 0L) {
@@ -676,11 +676,11 @@ public class CameraController {
         float sw = fb.width() / (float) ref.width();
         float sh = fb.height() / (float) ref.height();
 
-        // Map landscape sensor -> portrait screen normalized [0..1] (top-left origin)
+        // Map landscape sensor -> portrait preview screen normalized [0..1] (top-left origin)
         float screenX, screenY;
         if (activeProfile.lensFacing == CameraCharacteristics.LENS_FACING_FRONT) {
-            // Front camera (270 deg sensor + mirrored preview)
-            screenX = sy;
+            // Front camera (270 deg sensor + horizontal preview mirror -> flip X!)
+            screenX = 1.0f - sy;
             screenY = 1.0f - sx;
         } else {
             // Back camera (90 deg sensor)

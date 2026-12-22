@@ -5,8 +5,10 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.camera2.CameraCharacteristics;
 import android.net.Uri;
@@ -19,6 +21,7 @@ import android.util.Size;
 import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.OrientationEventListener;
 import android.view.ScaleGestureDetector;
@@ -31,7 +34,6 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.SeekBar;
-import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -81,37 +83,39 @@ public class MainActivity extends Activity implements CameraController.Callback,
     private GridOverlayView gridOverlay;
     private FocusOverlayView focusOverlay;
     private View shutterFlashOverlay;
+    private TextView timerCountdownView;
+    private LinearLayout topArea;
+    private LinearLayout bottomContainer;
     private ZoomWheelView zoomWheel;
     private ProDrawerView proDrawer;
     private ModeSwitcherView modeSwitcher;
     private SettingsGlassSheet settingsSheet;
 
-    // iOS 27 Liquid Glass Top Islands + Format Popover + Bottom 6-Dot Controls Popover
+    // iOS 27 Top Bar (Single Clean Row: Format Pill | Active Status Only | Individual Circular Glass Buttons)
     private TextView formatPill;
-    private LinearLayout rightIsland;
     private LinearLayout quickPopover;
-    private LinearLayout controlsPopover;
     private LinearLayout aperturePill;
     private TextView aperturePillText;
     private LinearLayout apertureDrawer;
     private TextView apertureDrawerLabel;
     private SeekBar apertureSeekBar;
     private TextView rackFocusBadge;
-    private TextView leicaPill;
-    private LinearLayout leicaStrip;
-    private TextView[] leicaChips = new TextView[5];
-    private TextView[] ctrlLeicaChips = new TextView[5];
-    private TextView ctrlGridChip, ctrlLevelChip, ctrlWmChip, ctrlProChip, ctrlSettingsChip;
-    private LinearLayout ctrlSpeedRow;
-    private TextView popRes1080, popRes4K, popFps24, popFps30, popStabOff, popStabGyro, popStabEis, popSpeedNorm, popSpeedCine;
+    private TextView badgeRecTimer, badgeAeAfLock;
     private ImageView btnFlash;
-    private TextView btnPro;
     private ImageView btnSettings;
+    private TextView popRes1080, popRes4K, popFps24, popFps30, popStabOff, popStabGyro, popStabEis, popSpeedNorm, popSpeedCine;
 
-    // Center dynamic status badges
-    private TextView badgeRecTimer, badgeLens, badgeAeAfLock;
+    // iOS 27 6-Dot Controls Popover (Uniform Circular Icon Buttons + Style Bar + Contextual Slider/Speed)
+    private LinearLayout controlsPopover;
+    private ImageView ctrlFlashIcon, ctrlTimerIcon, ctrlGridIcon, ctrlLevelIcon, ctrlProIcon;
+    private TextView ctrlAspectCircle;
+    private TextView ctrlFlashLbl, ctrlTimerLbl, ctrlAspectLbl, ctrlGridLbl, ctrlLevelLbl, ctrlProLbl;
+    private FrameLayout ctrlFlashWrap, ctrlTimerWrap, ctrlAspectWrap, ctrlGridWrap, ctrlLevelWrap, ctrlProWrap;
+    private TextView[] styleLabels = new TextView[5];
+    private View[] styleDots = new View[5];
+    private LinearLayout ctrlContextRow;
 
-    // Bottom Capture Row (Thumbnail | Shutter | iOS 27 6-Dot Controls | Flip)
+    // Bottom Capture Row (Thumbnail | Large Shutter | 6-Dot Controls | Flip Camera)
     private ImageView thumbBtn;
     private FrameLayout shutterBtn;
     private View shutterInner;
@@ -126,7 +130,6 @@ public class MainActivity extends Activity implements CameraController.Callback,
     private boolean isTimeLapseMode = false;
     private boolean cinematicManualSubject = false;
     private boolean apertureDrawerVisible = false;
-    private boolean leicaStripVisible = false;
     private boolean controlsPopoverVisible = false;
     private float lastSubjX = 0.5f, lastSubjY = 0.45f, lastSubjW = 0.28f, lastSubjH = 0.24f;
     private boolean lastSubjIsFace = false;
@@ -136,6 +139,28 @@ public class MainActivity extends Activity implements CameraController.Callback,
     private boolean proVisible = false;
     private boolean popoverVisible = false;
     private boolean cameraSurfaceReady = false;
+
+    // Photo countdown timer state
+    private int timerRemainingSec = 0;
+    private final Runnable timerCountdownTick = new Runnable() {
+        @Override
+        public void run() {
+            if (timerRemainingSec <= 0) {
+                timerCountdownView.setVisibility(View.GONE);
+                capturePhotoNow();
+                return;
+            }
+            timerCountdownView.setText(String.valueOf(timerRemainingSec));
+            timerCountdownView.setVisibility(View.VISIBLE);
+            timerCountdownView.setScaleX(1.25f);
+            timerCountdownView.setScaleY(1.25f);
+            timerCountdownView.setAlpha(1f);
+            timerCountdownView.animate().scaleX(1f).scaleY(1f).setDuration(240).start();
+            timerCountdownView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            timerRemainingSec--;
+            mainHandler.postDelayed(this, 1000L);
+        }
+    };
 
     private long recStartUptimeMs = 0L;
     private int deviceRotationDeg = 0;
@@ -231,6 +256,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
     @Override
     protected void onPause() {
         super.onPause();
+        cancelPhotoTimer();
         if (isRecording) {
             stopRecordingSync();
         }
@@ -250,6 +276,19 @@ public class MainActivity extends Activity implements CameraController.Callback,
             glEngine = null;
             cameraSurfaceReady = false;
         }
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if ((keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
+                && settings != null && settings.isVolumeShutterEnabled()
+                && (settingsSheet == null || settingsSheet.getVisibility() != View.VISIBLE)) {
+            if (event.getRepeatCount() == 0) {
+                onShutterPressed();
+            }
+            return true;
+        }
+        return super.onKeyDown(keyCode, event);
     }
 
     private void initCameraPipeline() {
@@ -331,7 +370,6 @@ public class MainActivity extends Activity implements CameraController.Callback,
             focusOverlay.updateCinematicFaceBracket(false, 0.5f, 0.45f, 0.2f, 0.2f);
         }
 
-        // Keep preview at 1080p for silky 60fps UI & smooth zoom even when 4K is selected
         boolean use4K = !isPhotoMode && !isSlowMoMode && !isTimeLapseMode && isRecording
                 && settings.getVideoResolution() == AppSettings.RES_4K
                 && p.supports4KVideo && !useUw && !isFrontCamera;
@@ -347,7 +385,8 @@ public class MainActivity extends Activity implements CameraController.Callback,
                 settings.isHighRes48MpEnabled(),
                 settings.getFlashMode()
         );
-        updateLensBadge();
+        gridOverlay.setPhotoAspectFraming(isPhotoMode, settings.getPhotoAspectRatio());
+        scheduleGlassSync();
     }
 
     // ==================== SmoothZoomController.Listener ====================
@@ -369,7 +408,6 @@ public class MainActivity extends Activity implements CameraController.Callback,
             }
             cameraController.swapLens(targetProfile, lensZoomRatio);
             proDrawer.configureFromProfile(targetProfile);
-            updateLensBadge();
         } else {
             cameraController.setZoomRatio(lensZoomRatio);
         }
@@ -388,7 +426,6 @@ public class MainActivity extends Activity implements CameraController.Callback,
         mainHandler.post(() -> {
             proDrawer.configureFromProfile(profile);
             updateTopBarLabels();
-            updateLensBadge();
         });
     }
 
@@ -427,9 +464,9 @@ public class MainActivity extends Activity implements CameraController.Callback,
                 lastSubjH = normH;
             } else {
                 lastSubjX = 0.5f;
-                lastSubjY = 0.45f;
+                lastSubjY = 0.42f;
                 lastSubjW = 0.34f;
-                lastSubjH = 0.32f;
+                lastSubjH = 0.30f;
             }
             if (glEngine != null) {
                 glEngine.setCinematicSubject(lastSubjX, lastSubjY, lastSubjW, lastSubjH, hasFace);
@@ -458,21 +495,17 @@ public class MainActivity extends Activity implements CameraController.Callback,
     private void onShutterPressed() {
         shutterBtn.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
         hideQuickPopover();
+        if (timerRemainingSec > 0 || (timerCountdownView != null && timerCountdownView.getVisibility() == View.VISIBLE)) {
+            cancelPhotoTimer();
+            return;
+        }
         if (isPhotoMode) {
-            triggerShutterFlash();
-            if (cameraController != null) {
-                PhotoPostProcessor.PhotoMeta meta = new PhotoPostProcessor.PhotoMeta();
-                meta.isUltrawide = activeLensIsUltrawide;
-                meta.portraitBokeh = isPortraitMode;
-                meta.portraitFStop = settings.getCinematicFStop();
-                meta.subjectNormX = lastSubjX;
-                meta.subjectNormY = lastSubjY;
-                meta.subjectNormW = lastSubjW;
-                meta.subjectNormH = lastSubjH;
-                meta.isFaceTracked = lastSubjIsFace;
-                meta.leicaFilter = settings.getLeicaFilter();
-                meta.leicaWatermark = settings.isLeicaWatermarkEnabled();
-                cameraController.capturePhoto(deviceRotationDeg, meta);
+            int timerSec = settings.getPhotoTimerSeconds();
+            if (timerSec > 0) {
+                timerRemainingSec = timerSec;
+                mainHandler.post(timerCountdownTick);
+            } else {
+                capturePhotoNow();
             }
         } else {
             if (isRecording) {
@@ -480,6 +513,33 @@ public class MainActivity extends Activity implements CameraController.Callback,
             } else {
                 startRecording();
             }
+        }
+    }
+
+    private void cancelPhotoTimer() {
+        mainHandler.removeCallbacks(timerCountdownTick);
+        timerRemainingSec = 0;
+        if (timerCountdownView != null) {
+            timerCountdownView.setVisibility(View.GONE);
+        }
+    }
+
+    private void capturePhotoNow() {
+        triggerShutterFlash();
+        if (cameraController != null) {
+            PhotoPostProcessor.PhotoMeta meta = new PhotoPostProcessor.PhotoMeta();
+            meta.isUltrawide = activeLensIsUltrawide;
+            meta.portraitBokeh = isPortraitMode;
+            meta.portraitFStop = settings.getCinematicFStop();
+            meta.subjectNormX = lastSubjX;
+            meta.subjectNormY = lastSubjY;
+            meta.subjectNormW = lastSubjW;
+            meta.subjectNormH = lastSubjH;
+            meta.isFaceTracked = lastSubjIsFace;
+            meta.leicaFilter = settings.getLeicaFilter();
+            meta.leicaWatermark = settings.isLeicaWatermarkEnabled();
+            meta.photoAspectRatio = settings.getPhotoAspectRatio();
+            cameraController.capturePhoto(deviceRotationDeg, meta);
         }
     }
 
@@ -517,7 +577,6 @@ public class MainActivity extends Activity implements CameraController.Callback,
             }
 
             badgeRecTimer.setVisibility(View.VISIBLE);
-            badgeLens.setVisibility(View.GONE);
             mainHandler.post(recTimerTick);
             updateShutterAppearance();
             setControlsEnabledWhileRecording(false);
@@ -531,7 +590,6 @@ public class MainActivity extends Activity implements CameraController.Callback,
         isRecording = false;
         mainHandler.removeCallbacks(recTimerTick);
         badgeRecTimer.setVisibility(View.GONE);
-        badgeLens.setVisibility(View.VISIBLE);
         zoomController.setSingleLensLock(false, activeLensIsUltrawide);
         updateShutterAppearance();
         setControlsEnabledWhileRecording(true);
@@ -559,7 +617,6 @@ public class MainActivity extends Activity implements CameraController.Callback,
         isRecording = false;
         mainHandler.removeCallbacks(recTimerTick);
         badgeRecTimer.setVisibility(View.GONE);
-        badgeLens.setVisibility(View.VISIBLE);
         zoomController.setSingleLensLock(false, activeLensIsUltrawide);
         updateShutterAppearance();
         setControlsEnabledWhileRecording(true);
@@ -615,6 +672,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
             public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
                 if (glEngine != null) {
                     glEngine.setPreviewSurface(holder.getSurface(), width, height);
+                    scheduleGlassSync();
                 }
             }
 
@@ -628,14 +686,15 @@ public class MainActivity extends Activity implements CameraController.Callback,
         root.addView(surfaceView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        // 2. Hairline Grid + Horizon Leveler Overlay
+        // 2. Hairline Grid + Horizon Leveler + Photo Aspect Ratio Framing Overlay
         gridOverlay = new GridOverlayView(this);
         gridOverlay.setShowGrid(settings.isGridEnabled());
         gridOverlay.setShowLeveler(settings.isLevelerEnabled());
+        gridOverlay.setPhotoAspectFraming(isPhotoMode, settings.getPhotoAspectRatio());
         root.addView(gridOverlay, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        // 3. Tap-to-Focus + EV Sun Slider Overlay
+        // 3. Tap-to-Focus + EV Sun Slider + Face Bracket Overlay
         focusOverlay = new FocusOverlayView(this);
         root.addView(focusOverlay, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
@@ -647,177 +706,64 @@ public class MainActivity extends Activity implements CameraController.Callback,
         root.addView(shutterFlashOverlay, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        // 5. iOS 27 Floating Top Liquid Glass Islands
-        LinearLayout topArea = new LinearLayout(this);
+        // 4b. Centered Photo Timer Countdown Overlay ("3", "2", "1")
+        timerCountdownView = new TextView(this);
+        timerCountdownView.setTextColor(Color.WHITE);
+        timerCountdownView.setTextSize(80f);
+        timerCountdownView.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        timerCountdownView.setShadowLayer(dp(12), 0f, dp(3), 0xAA000000);
+        timerCountdownView.setGravity(Gravity.CENTER);
+        timerCountdownView.setVisibility(View.GONE);
+        root.addView(timerCountdownView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+
+        // 5. iOS 27 Top Bar — Single Ultra-Clean Row matching approved mockup
+        topArea = new LinearLayout(this);
         topArea.setOrientation(LinearLayout.VERTICAL);
-        topArea.setPadding(dp(14), dp(38), dp(14), dp(8));
+        topArea.setPadding(dp(16), dp(42), dp(16), dp(8));
 
         FrameLayout topBar = new FrameLayout(this);
         topBar.setLayoutParams(new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(40)));
 
-        // Left Liquid Glass Island: Format Pill ("1080p · 30" / "4K · 30")
+        // Top-Left: Sleek Liquid Glass Format Pill ("4K · 30" / "12MP · 4:3" / "SLO-MO · 2x")
         formatPill = new TextView(this);
         formatPill.setText("1080p · 30");
         formatPill.setTextColor(Color.WHITE);
         formatPill.setTextSize(12.5f);
-        formatPill.setTypeface(null, android.graphics.Typeface.BOLD);
+        formatPill.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
         formatPill.setGravity(Gravity.CENTER);
         formatPill.setPadding(dp(14), dp(8), dp(14), dp(8));
         formatPill.setBackgroundColor(Color.TRANSPARENT);
         topBar.addView(formatPill, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, dp(36), Gravity.START | Gravity.CENTER_VERTICAL));
 
-        // Center Dynamic Island Pill (REC timer or subtle active lens)
-        LinearLayout centerPillBox = new LinearLayout(this);
-        centerPillBox.setOrientation(LinearLayout.HORIZONTAL);
-        centerPillBox.setGravity(Gravity.CENTER);
+        // Top-Center: ONLY active state badges (REC timer / AE-AF Lock / Rack Lock — clean & empty when idle!)
+        LinearLayout centerStatusBox = new LinearLayout(this);
+        centerStatusBox.setOrientation(LinearLayout.HORIZONTAL);
+        centerStatusBox.setGravity(Gravity.CENTER);
 
         badgeRecTimer = new TextView(this);
         badgeRecTimer.setText("REC  00:00");
         badgeRecTimer.setTextColor(Color.WHITE);
         badgeRecTimer.setTextSize(12f);
-        badgeRecTimer.setTypeface(null, android.graphics.Typeface.BOLD);
+        badgeRecTimer.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
         badgeRecTimer.setPadding(dp(12), dp(6), dp(12), dp(6));
         GradientDrawable recBg = new GradientDrawable();
-        recBg.setColor(0xE6FF3B30);
+        recBg.setColor(0xE8FF3B30);
         recBg.setCornerRadius(dp(18));
         badgeRecTimer.setBackground(recBg);
         badgeRecTimer.setVisibility(View.GONE);
-
-        badgeLens = new TextView(this);
-        badgeLens.setText("1x · v" + getAppVersionName());
-        badgeLens.setTextColor(0xEBFFFFFF);
-        badgeLens.setTextSize(11f);
-        badgeLens.setPadding(dp(12), dp(6), dp(12), dp(6));
-        badgeLens.setBackgroundColor(Color.TRANSPARENT);
-
-        centerPillBox.addView(badgeRecTimer);
-        centerPillBox.addView(badgeLens);
-        topBar.addView(centerPillBox, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
-
-        // Right Liquid Glass Island: Flash + PRO + Settings (live GL QWEA0 Liquid Glass behind!)
-        rightIsland = new LinearLayout(this);
-        rightIsland.setOrientation(LinearLayout.HORIZONTAL);
-        rightIsland.setGravity(Gravity.CENTER_VERTICAL);
-        rightIsland.setPadding(dp(4), dp(3), dp(4), dp(3));
-        rightIsland.setBackgroundColor(Color.TRANSPARENT);
-
-        btnFlash = new ImageView(this);
-        btnFlash.setImageResource(R.drawable.ic_flash_off);
-        btnFlash.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        btnFlash.setPadding(dp(6), dp(5), dp(6), dp(5));
-        rightIsland.addView(btnFlash, new LinearLayout.LayoutParams(dp(34), dp(30)));
-
-        btnPro = new TextView(this);
-        btnPro.setText("PRO");
-        btnPro.setTextSize(11f);
-        btnPro.setTypeface(null, android.graphics.Typeface.BOLD);
-        btnPro.setTextColor(Color.WHITE);
-        btnPro.setGravity(Gravity.CENTER);
-        btnPro.setPadding(dp(8), dp(4), dp(8), dp(4));
-        rightIsland.addView(btnPro, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dp(28)));
-
-        btnSettings = new ImageView(this);
-        btnSettings.setImageResource(R.drawable.ic_settings);
-        btnSettings.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        btnSettings.setPadding(dp(6), dp(5), dp(6), dp(5));
-        rightIsland.addView(btnSettings, new LinearLayout.LayoutParams(dp(34), dp(30)));
-
-        topBar.addView(rightIsland, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, dp(36), Gravity.END | Gravity.CENTER_VERTICAL));
-
-        topArea.addView(topBar);
-
-        // AE/AF Lock + Cinematic Aperture Pill Row
-        LinearLayout subBadgeRow = new LinearLayout(this);
-        subBadgeRow.setOrientation(LinearLayout.HORIZONTAL);
-        subBadgeRow.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams sbrLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        sbrLp.gravity = Gravity.CENTER_HORIZONTAL;
-        sbrLp.topMargin = dp(8);
-        subBadgeRow.setLayoutParams(sbrLp);
-
-        // Cinematic f/2.0 Aperture Liquid Glass Pill (visible only in CINEMATIC mode)
-        aperturePill = new LinearLayout(this);
-        aperturePill.setOrientation(LinearLayout.HORIZONTAL);
-        aperturePill.setGravity(Gravity.CENTER_VERTICAL);
-        aperturePill.setPadding(dp(10), dp(5), dp(12), dp(5));
-        aperturePill.setBackgroundColor(Color.TRANSPARENT);
-        ImageView apIcon = new ImageView(this);
-        apIcon.setImageResource(R.drawable.ic_aperture);
-        aperturePill.addView(apIcon, new LinearLayout.LayoutParams(dp(16), dp(16)));
-        aperturePillText = new TextView(this);
-        aperturePillText.setText(String.format(Locale.US, " f/%.1f", settings.getCinematicFStop()));
-        aperturePillText.setTextColor(0xFFFFD60A);
-        aperturePillText.setTextSize(12f);
-        aperturePillText.setTypeface(null, android.graphics.Typeface.BOLD);
-        aperturePill.addView(aperturePillText);
-        aperturePill.setVisibility(View.GONE);
-        aperturePill.setOnClickListener(v -> {
-            aperturePill.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-            apertureDrawerVisible = !apertureDrawerVisible;
-            apertureDrawer.setVisibility(apertureDrawerVisible ? View.VISIBLE : View.GONE);
-            scheduleGlassSync();
-        });
-        subBadgeRow.addView(aperturePill);
-
-        // Leica Color Filter Pill (available in ALL modes!)
-        leicaPill = new TextView(this);
-        leicaPill.setText("LEICA");
-        leicaPill.setTextColor(Color.WHITE);
-        leicaPill.setTextSize(11f);
-        leicaPill.setTypeface(null, android.graphics.Typeface.BOLD);
-        leicaPill.setPadding(dp(11), dp(5), dp(11), dp(5));
-        leicaPill.setBackgroundColor(Color.TRANSPARENT);
-        LinearLayout.LayoutParams lpLeica = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lpLeica.leftMargin = dp(6);
-        leicaPill.setLayoutParams(lpLeica);
-        leicaPill.setOnClickListener(v -> {
-            leicaPill.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-            hideQuickPopover();
-            leicaStripVisible = !leicaStripVisible;
-            leicaStrip.setVisibility(leicaStripVisible ? View.VISIBLE : View.GONE);
-            updateLeicaChipHighlights();
-            scheduleGlassSync();
-        });
-        subBadgeRow.addView(leicaPill);
-
-        // Rack Focus Lock Reset Pill (visible when user tapped an object in Cinematic/Portrait mode)
-        rackFocusBadge = new TextView(this);
-        rackFocusBadge.setText("RACK LOCK · Auto");
-        rackFocusBadge.setTextColor(Color.BLACK);
-        rackFocusBadge.setTextSize(11f);
-        rackFocusBadge.setTypeface(null, android.graphics.Typeface.BOLD);
-        rackFocusBadge.setPadding(dp(11), dp(5), dp(11), dp(5));
-        GradientDrawable rfBg = new GradientDrawable();
-        rfBg.setColor(0xEEFFD60A);
-        rfBg.setCornerRadius(dp(14));
-        rackFocusBadge.setBackground(rfBg);
-        rackFocusBadge.setVisibility(View.GONE);
-        LinearLayout.LayoutParams rfLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        rfLp.leftMargin = dp(6);
-        rackFocusBadge.setLayoutParams(rfLp);
-        rackFocusBadge.setOnClickListener(v -> {
-            cinematicManualSubject = false;
-            rackFocusBadge.setVisibility(View.GONE);
-            Toast.makeText(this, "Auto Face Tracking aktif", Toast.LENGTH_SHORT).show();
-        });
-        subBadgeRow.addView(rackFocusBadge);
+        centerStatusBox.addView(badgeRecTimer);
 
         badgeAeAfLock = new TextView(this);
         badgeAeAfLock.setText("AE/AF LOCK");
         badgeAeAfLock.setTextColor(Color.BLACK);
-        badgeAeAfLock.setTextSize(11f);
-        badgeAeAfLock.setTypeface(null, android.graphics.Typeface.BOLD);
-        badgeAeAfLock.setPadding(dp(12), dp(5), dp(12), dp(5));
+        badgeAeAfLock.setTextSize(10.5f);
+        badgeAeAfLock.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        badgeAeAfLock.setPadding(dp(10), dp(5), dp(10), dp(5));
         GradientDrawable lockBg = new GradientDrawable();
-        lockBg.setColor(0xF0FFD60A);
+        lockBg.setColor(0xF2FFD60A);
         lockBg.setCornerRadius(dp(14));
         badgeAeAfLock.setBackground(lockBg);
         badgeAeAfLock.setVisibility(View.GONE);
@@ -826,14 +772,87 @@ public class MainActivity extends Activity implements CameraController.Callback,
             badgeAeAfLock.setVisibility(View.GONE);
             focusOverlay.hide();
         });
-        LinearLayout.LayoutParams lockLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lockLp.leftMargin = dp(6);
-        subBadgeRow.addView(badgeAeAfLock, lockLp);
+        centerStatusBox.addView(badgeAeAfLock);
 
-        topArea.addView(subBadgeRow);
+        rackFocusBadge = new TextView(this);
+        rackFocusBadge.setText("RACK · Auto");
+        rackFocusBadge.setTextColor(Color.BLACK);
+        rackFocusBadge.setTextSize(10.5f);
+        rackFocusBadge.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        rackFocusBadge.setPadding(dp(10), dp(5), dp(10), dp(5));
+        GradientDrawable rfBg = new GradientDrawable();
+        rfBg.setColor(0xEEFFD60A);
+        rfBg.setCornerRadius(dp(14));
+        rackFocusBadge.setBackground(rfBg);
+        rackFocusBadge.setVisibility(View.GONE);
+        rackFocusBadge.setOnClickListener(v -> {
+            cinematicManualSubject = false;
+            rackFocusBadge.setVisibility(View.GONE);
+            Toast.makeText(this, "Auto Face Tracking aktif", Toast.LENGTH_SHORT).show();
+        });
+        centerStatusBox.addView(rackFocusBadge);
 
-        // Collapsible Liquid Glass f-Stop Aperture Slider (iOS Cinematic depth control)
+        topBar.addView(centerStatusBox, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+
+        // Top-Right: Individual Uniform Circular Liquid Glass Icon Buttons (matching iOS 27 mockup!)
+        LinearLayout topRightRow = new LinearLayout(this);
+        topRightRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRightRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        // Aperture Pill (only visible in CINEMATIC / PORTRAIT modes)
+        aperturePill = new LinearLayout(this);
+        aperturePill.setOrientation(LinearLayout.HORIZONTAL);
+        aperturePill.setGravity(Gravity.CENTER);
+        aperturePill.setPadding(dp(10), dp(0), dp(10), dp(0));
+        aperturePill.setBackgroundColor(Color.TRANSPARENT);
+        ImageView apIcon = new ImageView(this);
+        apIcon.setImageResource(R.drawable.ic_aperture);
+        aperturePill.addView(apIcon, new LinearLayout.LayoutParams(dp(15), dp(15)));
+        aperturePillText = new TextView(this);
+        aperturePillText.setText(String.format(Locale.US, " f/%.1f", settings.getCinematicFStop()));
+        aperturePillText.setTextColor(0xFFFFD60A);
+        aperturePillText.setTextSize(11.5f);
+        aperturePillText.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        aperturePill.addView(aperturePillText);
+        aperturePill.setVisibility(View.GONE);
+        aperturePill.setOnClickListener(v -> {
+            aperturePill.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            hideQuickPopover();
+            apertureDrawerVisible = !apertureDrawerVisible;
+            apertureDrawer.setVisibility(apertureDrawerVisible ? View.VISIBLE : View.GONE);
+            scheduleGlassSync();
+        });
+        LinearLayout.LayoutParams apLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(36));
+        apLp.rightMargin = dp(8);
+        topRightRow.addView(aperturePill, apLp);
+
+        // Circular Flash Button (36dp x 36dp)
+        btnFlash = new ImageView(this);
+        btnFlash.setImageResource(R.drawable.ic_flash_off);
+        btnFlash.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        btnFlash.setPadding(dp(8), dp(8), dp(8), dp(8));
+        btnFlash.setBackgroundColor(Color.TRANSPARENT);
+        LinearLayout.LayoutParams flLp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        flLp.rightMargin = dp(8);
+        topRightRow.addView(btnFlash, flLp);
+
+        // Circular Settings Button (36dp x 36dp)
+        btnSettings = new ImageView(this);
+        btnSettings.setImageResource(R.drawable.ic_settings);
+        btnSettings.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        btnSettings.setPadding(dp(8), dp(8), dp(8), dp(8));
+        btnSettings.setBackgroundColor(Color.TRANSPARENT);
+        topRightRow.addView(btnSettings, new LinearLayout.LayoutParams(dp(36), dp(36)));
+
+        topBar.addView(topRightRow, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.END | Gravity.CENTER_VERTICAL));
+
+        topArea.addView(topBar);
+
+        // Collapsible Liquid Glass f-Stop Aperture Slider (when tapping top f/2.0 pill)
         apertureDrawer = new LinearLayout(this);
         apertureDrawer.setOrientation(LinearLayout.HORIZONTAL);
         apertureDrawer.setGravity(Gravity.CENTER_VERTICAL);
@@ -844,13 +863,15 @@ public class MainActivity extends Activity implements CameraController.Callback,
         depthTitle.setText("DEPTH");
         depthTitle.setTextColor(0xAAFFFFFF);
         depthTitle.setTextSize(10.5f);
-        depthTitle.setTypeface(null, android.graphics.Typeface.BOLD);
+        depthTitle.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
         apertureDrawer.addView(depthTitle);
 
         apertureSeekBar = new SeekBar(this);
-        apertureSeekBar.setMax(33); // f/1.4 (0) .. f/8.0 (33), step 0.2
+        apertureSeekBar.setMax(33); // f/1.4 .. f/8.0
         int initProg = Math.round((settings.getCinematicFStop() - 1.4f) / 0.2f);
         apertureSeekBar.setProgress(Math.max(0, Math.min(33, initProg)));
+        apertureSeekBar.setProgressTintList(ColorStateList.valueOf(0xFFFFD60A));
+        apertureSeekBar.setThumbTintList(ColorStateList.valueOf(Color.WHITE));
         LinearLayout.LayoutParams asbLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         asbLp.leftMargin = dp(8);
         asbLp.rightMargin = dp(8);
@@ -874,42 +895,16 @@ public class MainActivity extends Activity implements CameraController.Callback,
         apertureDrawerLabel.setText(String.format(Locale.US, "f/%.1f", settings.getCinematicFStop()));
         apertureDrawerLabel.setTextColor(0xFFFFD60A);
         apertureDrawerLabel.setTextSize(12.5f);
-        apertureDrawerLabel.setTypeface(null, android.graphics.Typeface.BOLD);
+        apertureDrawerLabel.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
         apertureDrawer.addView(apertureDrawerLabel);
 
         apertureDrawer.setVisibility(View.GONE);
         LinearLayout.LayoutParams adLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        adLp.topMargin = dp(8);
+        adLp.topMargin = dp(10);
         topArea.addView(apertureDrawer, adLp);
 
-        // Leica Color Filter Strip (OFF | Vibrant | Authentic | B&W Nat | B&W HC)
-        leicaStrip = new LinearLayout(this);
-        leicaStrip.setOrientation(LinearLayout.HORIZONTAL);
-        leicaStrip.setGravity(Gravity.CENTER_VERTICAL);
-        leicaStrip.setPadding(dp(8), dp(6), dp(8), dp(6));
-        leicaStrip.setBackgroundColor(Color.TRANSPARENT);
-        String[] leicaNames = {"OFF", "Vibrant", "Authentic", "B&W Nat", "B&W HC"};
-        for (int i = 0; i < 5; i++) {
-            final int filterIdx = i;
-            TextView chip = makeGlassChip(leicaNames[i]);
-            chip.setOnClickListener(v -> {
-                chip.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-                settings.setLeicaFilter(filterIdx);
-                if (glEngine != null) glEngine.setLeicaFilter(filterIdx);
-                updateLeicaChipHighlights();
-                updateTopBarLabels();
-            });
-            leicaChips[i] = chip;
-            leicaStrip.addView(chip);
-        }
-        leicaStrip.setVisibility(View.GONE);
-        LinearLayout.LayoutParams lsLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lsLp.topMargin = dp(8);
-        topArea.addView(leicaStrip, lsLp);
-
-        // Floating Liquid Glass Quick Format Popover (toggled by tapping left format pill)
+        // Floating Liquid Glass Quick Format Popover (toggled by tapping top-left format pill in Video/Cinematic)
         quickPopover = buildQuickPopover(d);
         quickPopover.setVisibility(View.GONE);
         LinearLayout.LayoutParams popLp = new LinearLayout.LayoutParams(
@@ -920,14 +915,12 @@ public class MainActivity extends Activity implements CameraController.Callback,
         root.addView(topArea, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP));
 
-        // 6. iOS 27 Floating Bottom Control Deck
-        LinearLayout bottomContainer = new LinearLayout(this);
+        // 6. iOS 27 Floating Bottom Control Deck (NO opaque dark scrim covering live GL Liquid Glass!)
+        bottomContainer = new LinearLayout(this);
         bottomContainer.setOrientation(LinearLayout.VERTICAL);
         bottomContainer.setGravity(Gravity.CENTER_HORIZONTAL);
-        bottomContainer.setPadding(dp(14), dp(6), dp(14), dp(26));
-        GradientDrawable botScrim = new GradientDrawable(
-                GradientDrawable.Orientation.BOTTOM_TOP, new int[]{0xBB000000, 0x55000000, 0x00000000});
-        bottomContainer.setBackground(botScrim);
+        bottomContainer.setPadding(dp(14), dp(4), dp(14), dp(26));
+        bottomContainer.setBackgroundColor(Color.TRANSPARENT);
 
         // Collapsible Semi-Pro Glass Drawer
         proDrawer = new ProDrawerView(this, new ProDrawerView.Listener() {
@@ -957,10 +950,10 @@ public class MainActivity extends Activity implements CameraController.Callback,
         proDrawer.setVisibility(View.GONE);
         LinearLayout.LayoutParams proLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        proLp.bottomMargin = dp(6);
+        proLp.bottomMargin = dp(8);
         bottomContainer.addView(proDrawer, proLp);
 
-        // iOS 27 Floating Liquid Glass Controls Popover (toggled by the 6-dot button next to Shutter!)
+        // iOS 27 Floating Liquid Glass Controls Popover (matching approved mockup 1:1!)
         controlsPopover = buildControlsPopover(d);
         controlsPopover.setVisibility(View.GONE);
         LinearLayout.LayoutParams cpLp = new LinearLayout.LayoutParams(
@@ -968,7 +961,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         cpLp.bottomMargin = dp(8);
         bottomContainer.addView(controlsPopover, cpLp);
 
-        // Liquid Glass Zoom Capsule / Curved Wheel
+        // Liquid Glass Zoom Capsule (0.6 · 1x · 2) / Curved Rotary Dial (up to 8x)
         zoomWheel = new ZoomWheelView(this);
         zoomWheel.setListener(new ZoomWheelView.Listener() {
             @Override
@@ -997,15 +990,15 @@ public class MainActivity extends Activity implements CameraController.Callback,
         srLp.bottomMargin = dp(14);
         shutterRow.setLayoutParams(srLp);
 
-        // Left: Rounded-square / Circular Liquid Glass Gallery Thumbnail
+        // Left: Rounded-square Gallery Thumbnail
         thumbBtn = new ImageView(this);
         thumbBtn.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        GradientDrawable thumbCircle = new GradientDrawable();
-        thumbCircle.setShape(GradientDrawable.RECTANGLE);
-        thumbCircle.setCornerRadius(dp(12));
-        thumbCircle.setColor(0x661C1C24);
-        thumbCircle.setStroke(dp(1.3f), 0x88FFFFFF);
-        thumbBtn.setBackground(thumbCircle);
+        GradientDrawable thumbRect = new GradientDrawable();
+        thumbRect.setShape(GradientDrawable.RECTANGLE);
+        thumbRect.setCornerRadius(dp(12));
+        thumbRect.setColor(0x551C1C24);
+        thumbRect.setStroke(dp(1.2f), 0x80FFFFFF);
+        thumbBtn.setBackground(thumbRect);
         thumbBtn.setClipToOutline(true);
         thumbBtn.setOnClickListener(v -> {
             if (!isRecording) {
@@ -1013,7 +1006,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
             }
         });
         FrameLayout.LayoutParams thLp = new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.START | Gravity.CENTER_VERTICAL);
-        thLp.leftMargin = dp(16);
+        thLp.leftMargin = dp(14);
         shutterRow.addView(thumbBtn, thLp);
 
         // Center: Iconic iOS 27 Shutter Ring
@@ -1030,7 +1023,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         shutterBtn.setOnClickListener(v -> onShutterPressed());
         shutterRow.addView(shutterBtn, new FrameLayout.LayoutParams(dp(74), dp(74), Gravity.CENTER));
 
-        // Right cluster: iOS 27 6-Dot Controls button (thumb-reach next to Shutter) + Flip Camera button
+        // Right cluster: Uniform 46dp Circular 6-Dot Controls + 46dp Flip Camera
         LinearLayout rightActionCluster = new LinearLayout(this);
         rightActionCluster.setOrientation(LinearLayout.HORIZONTAL);
         rightActionCluster.setGravity(Gravity.CENTER_VERTICAL);
@@ -1045,7 +1038,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
             v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
             toggleControlsPopover();
         });
-        LinearLayout.LayoutParams cdLp = new LinearLayout.LayoutParams(dp(44), dp(44));
+        LinearLayout.LayoutParams cdLp = new LinearLayout.LayoutParams(dp(46), dp(46));
         cdLp.rightMargin = dp(10);
         rightActionCluster.addView(btnControlsDots, cdLp);
 
@@ -1062,18 +1055,17 @@ public class MainActivity extends Activity implements CameraController.Callback,
             activeLensIsUltrawide = false;
             reopenActiveCamera();
         });
-        rightActionCluster.addView(flipBtn, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        rightActionCluster.addView(flipBtn, new LinearLayout.LayoutParams(dp(46), dp(46)));
 
         FrameLayout.LayoutParams racLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.END | Gravity.CENTER_VERTICAL);
-        racLp.rightMargin = dp(12);
+        racLp.rightMargin = dp(10);
         shutterRow.addView(rightActionCluster, racLp);
 
         bottomContainer.addView(shutterRow);
 
         // Bottommost: Signature iOS 27 Floating Liquid Glass 6-Mode Rail
-        // TIME-LAPSE | SLO-MO | CINEMATIC | VIDEO | PHOTO | PORTRAIT
         modeSwitcher = new ModeSwitcherView(this);
         modeSwitcher.setElevation(dp(4));
         modeSwitcher.setListener(this::applyModeSwitch);
@@ -1084,16 +1076,263 @@ public class MainActivity extends Activity implements CameraController.Callback,
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
 
         setContentView(root);
+
+        // Pixel-perfect GL Liquid Glass sync whenever layout bounds change (fixes drifted glass circles!)
+        View.OnLayoutChangeListener layoutSync = (v, l, t, r, b, ol, ot, or, ob) -> syncGlassRectsToGl();
+        topArea.addOnLayoutChangeListener(layoutSync);
+        bottomContainer.addOnLayoutChangeListener(layoutSync);
         root.getViewTreeObserver().addOnGlobalLayoutListener(this::syncGlassRectsToGl);
+
         wireTopActions();
         updateShutterAppearance();
         updateTopBarLabels();
-        updateLeicaChipHighlights();
+        updateStyleBarHighlights();
         updateControlsPopoverState();
+    }
+
+    /**
+     * iOS 27 6-Dot Controls Bottom Popover — matching approved mockup 1:1:
+     * - Row 1: 6 UNIFORM circular 42dp glass icon buttons with single-line labels underneath
+     * - Row 2: Sleek horizontal Photographic Style pill bar (Standard | Vibrant | Authentic | B&W Nat | B&W HC)
+     * - Row 3: Contextual mode control (Depth f/1.4-f/8.0 slider, Slo-Mo 2x/4x, Time-Lapse 5x/15x/30x, or Zoom Normal/Cine)
+     */
+    private LinearLayout buildControlsPopover(float density) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(12), dp(10), dp(12), dp(12));
+        card.setBackgroundColor(Color.TRANSPARENT);
+
+        // Top Grabber
+        View grab = new View(this);
+        GradientDrawable gb = new GradientDrawable();
+        gb.setColor(0x55FFFFFF);
+        gb.setCornerRadius(dp(2));
+        grab.setBackground(gb);
+        LinearLayout.LayoutParams gLp = new LinearLayout.LayoutParams(dp(34), dp(3.5f));
+        gLp.gravity = Gravity.CENTER_HORIZONTAL;
+        gLp.bottomMargin = dp(10);
+        card.addView(grab, gLp);
+
+        // Row 1: 6 UNIFORM Circular Icon Toggles (Flash | Timer | Aspect/Res | Grid | Level | PRO)
+        LinearLayout iconRow = new LinearLayout(this);
+        iconRow.setOrientation(LinearLayout.HORIZONTAL);
+        iconRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        // 1. Flash
+        LinearLayout colFlash = makeUniformIconSlot("Flash");
+        ctrlFlashWrap = (FrameLayout) colFlash.getChildAt(0);
+        ctrlFlashLbl = (TextView) colFlash.getChildAt(1);
+        ctrlFlashIcon = makeSlotImageIcon(R.drawable.ic_flash_off);
+        ctrlFlashWrap.addView(ctrlFlashIcon);
+        colFlash.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            int next = (settings.getFlashMode() + 1) % (isPhotoMode ? 3 : 2);
+            settings.setFlashMode(next);
+            if (cameraController != null) cameraController.setFlashMode(next);
+            updateTopBarLabels();
+            updateControlsPopoverState();
+        });
+        iconRow.addView(colFlash);
+
+        // 2. Timer
+        LinearLayout colTimer = makeUniformIconSlot("Timer");
+        ctrlTimerWrap = (FrameLayout) colTimer.getChildAt(0);
+        ctrlTimerLbl = (TextView) colTimer.getChildAt(1);
+        ctrlTimerIcon = makeSlotImageIcon(R.drawable.ic_timer);
+        ctrlTimerWrap.addView(ctrlTimerIcon);
+        colTimer.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            int cur = settings.getPhotoTimerSeconds();
+            int next = (cur == 0) ? 3 : (cur == 3 ? 5 : (cur == 5 ? 10 : 0));
+            settings.setPhotoTimerSeconds(next);
+            updateTopBarLabels();
+            updateControlsPopoverState();
+        });
+        iconRow.addView(colTimer);
+
+        // 3. Aspect (Photo/Portrait: 4:3 -> 16:9 -> 1:1) / Resolution (Video: 1080p <-> 4K)
+        LinearLayout colAspect = makeUniformIconSlot("Aspect");
+        ctrlAspectWrap = (FrameLayout) colAspect.getChildAt(0);
+        ctrlAspectLbl = (TextView) colAspect.getChildAt(1);
+        ctrlAspectCircle = new TextView(this);
+        ctrlAspectCircle.setText("4:3");
+        ctrlAspectCircle.setTextColor(Color.WHITE);
+        ctrlAspectCircle.setTextSize(10.5f);
+        ctrlAspectCircle.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        ctrlAspectCircle.setGravity(Gravity.CENTER);
+        ctrlAspectCircle.setSingleLine(true);
+        ctrlAspectWrap.addView(ctrlAspectCircle, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        colAspect.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            if (isPhotoMode) {
+                int next = (settings.getPhotoAspectRatio() + 1) % 3;
+                settings.setPhotoAspectRatio(next);
+                gridOverlay.setPhotoAspectFraming(true, next);
+            } else {
+                boolean to4K = settings.getVideoResolution() == AppSettings.RES_1080P;
+                if (to4K && cameraSet != null && cameraSet.mainBack != null && !cameraSet.mainBack.supports4KVideo) {
+                    Toast.makeText(this, "4K tidak didukung pada lensa ini", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                settings.setVideoResolution(to4K ? AppSettings.RES_4K : AppSettings.RES_1080P);
+                updateQuickPopoverHighlights();
+            }
+            updateTopBarLabels();
+            updateControlsPopoverState();
+        });
+        iconRow.addView(colAspect);
+
+        // 4. Grid
+        LinearLayout colGrid = makeUniformIconSlot("Grid");
+        ctrlGridWrap = (FrameLayout) colGrid.getChildAt(0);
+        ctrlGridLbl = (TextView) colGrid.getChildAt(1);
+        ctrlGridIcon = makeSlotImageIcon(R.drawable.ic_grid);
+        ctrlGridWrap.addView(ctrlGridIcon);
+        colGrid.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            boolean next = !settings.isGridEnabled();
+            settings.setGridEnabled(next);
+            gridOverlay.setShowGrid(next);
+            updateControlsPopoverState();
+        });
+        iconRow.addView(colGrid);
+
+        // 5. Level
+        LinearLayout colLevel = makeUniformIconSlot("Level");
+        ctrlLevelWrap = (FrameLayout) colLevel.getChildAt(0);
+        ctrlLevelLbl = (TextView) colLevel.getChildAt(1);
+        ctrlLevelIcon = makeSlotImageIcon(R.drawable.ic_level);
+        ctrlLevelWrap.addView(ctrlLevelIcon);
+        colLevel.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            boolean next = !settings.isLevelerEnabled();
+            settings.setLevelerEnabled(next);
+            gridOverlay.setShowLeveler(next);
+            updateControlsPopoverState();
+        });
+        iconRow.addView(colLevel);
+
+        // 6. PRO
+        LinearLayout colPro = makeUniformIconSlot("PRO");
+        ctrlProWrap = (FrameLayout) colPro.getChildAt(0);
+        ctrlProLbl = (TextView) colPro.getChildAt(1);
+        ctrlProIcon = makeSlotImageIcon(R.drawable.ic_sliders);
+        ctrlProWrap.addView(ctrlProIcon);
+        colPro.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            hideQuickPopover();
+            proVisible = !proVisible;
+            proDrawer.setVisibility(proVisible ? View.VISIBLE : View.GONE);
+            if (!proVisible && glEngine != null) glEngine.setFocusPeakingActive(false);
+            updateControlsPopoverState();
+            scheduleGlassSync();
+        });
+        iconRow.addView(colPro);
+
+        card.addView(iconRow);
+
+        // Row 2: Sleek Horizontal Photographic Style Trough (Standard | Vibrant | Authentic | B&W Nat | B&W HC)
+        LinearLayout styleTrough = new LinearLayout(this);
+        styleTrough.setOrientation(LinearLayout.HORIZONTAL);
+        styleTrough.setGravity(Gravity.CENTER_VERTICAL);
+        styleTrough.setPadding(dp(4), dp(5), dp(4), dp(5));
+        styleTrough.setBackground(LiquidGlassDrawable.pill(density, false, false, 0.35f));
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(36));
+        stLp.topMargin = dp(12);
+        styleTrough.setLayoutParams(stLp);
+
+        String[] styleNames = {"Standard", "Vibrant", "Authentic", "B&W Nat", "B&W HC"};
+        for (int i = 0; i < 5; i++) {
+            final int filterIdx = i;
+            LinearLayout item = new LinearLayout(this);
+            item.setOrientation(LinearLayout.VERTICAL);
+            item.setGravity(Gravity.CENTER);
+            item.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
+
+            TextView tv = new TextView(this);
+            tv.setText(styleNames[i]);
+            tv.setTextSize(10.5f);
+            tv.setSingleLine(true);
+            tv.setGravity(Gravity.CENTER);
+            tv.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+
+            View dot = new View(this);
+            GradientDrawable dotBg = new GradientDrawable();
+            dotBg.setShape(GradientDrawable.OVAL);
+            dotBg.setColor(0xFFFFD60A);
+            dot.setBackground(dotBg);
+            LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(4), dp(4));
+            dotLp.topMargin = dp(2);
+            dot.setVisibility(View.INVISIBLE);
+
+            item.addView(tv);
+            item.addView(dot, dotLp);
+            item.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                settings.setLeicaFilter(filterIdx);
+                if (glEngine != null) glEngine.setLeicaFilter(filterIdx);
+                updateStyleBarHighlights();
+            });
+
+            styleLabels[i] = tv;
+            styleDots[i] = dot;
+            styleTrough.addView(item);
+        }
+        card.addView(styleTrough);
+
+        // Row 3: Contextual Control Row (Aperture f/1.4-f/8.0 slider, Slo-Mo 2x/4x, Time-Lapse 5x/15x/30x, or Zoom Speed)
+        ctrlContextRow = new LinearLayout(this);
+        ctrlContextRow.setOrientation(LinearLayout.HORIZONTAL);
+        ctrlContextRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        spLp.topMargin = dp(10);
+        ctrlContextRow.setLayoutParams(spLp);
+        card.addView(ctrlContextRow);
+
+        return card;
+    }
+
+    private LinearLayout makeUniformIconSlot(String label) {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.CENTER_HORIZONTAL);
+        col.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        FrameLayout circleWrap = new FrameLayout(this);
+        circleWrap.setLayoutParams(new LinearLayout.LayoutParams(dp(42), dp(42)));
+
+        TextView lbl = new TextView(this);
+        lbl.setText(label);
+        lbl.setTextColor(0xCCFFFFFF);
+        lbl.setTextSize(10f);
+        lbl.setSingleLine(true);
+        lbl.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lLp.topMargin = dp(5);
+        lbl.setLayoutParams(lLp);
+
+        col.addView(circleWrap);
+        col.addView(lbl);
+        return col;
+    }
+
+    private ImageView makeSlotImageIcon(int resId) {
+        ImageView iv = new ImageView(this);
+        iv.setImageResource(resId);
+        iv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        iv.setPadding(dp(10), dp(10), dp(10), dp(10));
+        iv.setLayoutParams(new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        return iv;
     }
 
     private void applyModeSwitch(int mode) {
         if (isRecording) return;
+        cancelPhotoTimer();
         hideQuickPopover();
         boolean prevPhoto = isPhotoMode;
         activeMode = mode;
@@ -1118,6 +1357,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         if (cameraController != null) {
             cameraController.setCinematicMode(bokehActive);
         }
+        gridOverlay.setPhotoAspectFraming(isPhotoMode, settings.getPhotoAspectRatio());
         updateShutterAppearance();
         updateTopBarLabels();
         updateControlsPopoverState();
@@ -1128,17 +1368,185 @@ public class MainActivity extends Activity implements CameraController.Callback,
         }
     }
 
-    private void updateLeicaChipHighlights() {
-        float d = getResources().getDisplayMetrics().density;
+    private void updateStyleBarHighlights() {
         int cur = settings.getLeicaFilter();
-        for (int i = 0; i < leicaChips.length; i++) {
-            if (leicaChips[i] != null) {
-                styleChip(leicaChips[i], i == cur, d);
+        for (int i = 0; i < styleLabels.length; i++) {
+            boolean active = (i == cur);
+            if (styleLabels[i] != null) {
+                styleLabels[i].setTextColor(active ? 0xFFFFD60A : 0xCCFFFFFF);
             }
-            if (ctrlLeicaChips[i] != null) {
-                styleChip(ctrlLeicaChips[i], i == cur, d);
+            if (styleDots[i] != null) {
+                styleDots[i].setVisibility(active ? View.VISIBLE : View.INVISIBLE);
             }
         }
+    }
+
+    private void toggleControlsPopover() {
+        if (popoverVisible) {
+            popoverVisible = false;
+            quickPopover.setVisibility(View.GONE);
+        }
+        if (apertureDrawerVisible) {
+            apertureDrawerVisible = false;
+            apertureDrawer.setVisibility(View.GONE);
+        }
+        controlsPopoverVisible = !controlsPopoverVisible;
+        if (controlsPopoverVisible) {
+            proVisible = false;
+            proDrawer.setVisibility(View.GONE);
+            if (glEngine != null) glEngine.setFocusPeakingActive(false);
+        }
+        controlsPopover.setVisibility(controlsPopoverVisible ? View.VISIBLE : View.GONE);
+        updateControlsPopoverState();
+        updateStyleBarHighlights();
+        updateTopBarLabels();
+        bottomContainer.post(this::syncGlassRectsToGl);
+    }
+
+    private void updateControlsPopoverState() {
+        if (ctrlFlashWrap == null) return;
+        float d = getResources().getDisplayMetrics().density;
+        float tint = settings.getLiquidGlassTint();
+
+        int fm = settings.getFlashMode();
+        boolean flashActive = (fm != AppSettings.FLASH_OFF);
+        ctrlFlashIcon.setImageResource(fm == AppSettings.FLASH_ON ? R.drawable.ic_flash_on
+                : (fm == AppSettings.FLASH_AUTO ? R.drawable.ic_flash_auto : R.drawable.ic_flash_off));
+        styleCircleSlot(ctrlFlashWrap, ctrlFlashLbl, flashActive,
+                fm == AppSettings.FLASH_ON ? "On" : (fm == AppSettings.FLASH_AUTO ? "Auto" : "Flash"), d, tint);
+
+        int timerSec = settings.getPhotoTimerSeconds();
+        styleCircleSlot(ctrlTimerWrap, ctrlTimerLbl, timerSec > 0,
+                timerSec > 0 ? (timerSec + "s") : "Timer", d, tint);
+
+        if (isPhotoMode) {
+            String aspText = formatAspectLabel(settings.getPhotoAspectRatio());
+            ctrlAspectCircle.setText(aspText);
+            styleCircleSlot(ctrlAspectWrap, ctrlAspectLbl, settings.getPhotoAspectRatio() != AppSettings.ASPECT_4_3, "Aspect", d, tint);
+        } else {
+            boolean is4K = settings.getVideoResolution() == AppSettings.RES_4K;
+            ctrlAspectCircle.setText(is4K ? "4K" : "HD");
+            styleCircleSlot(ctrlAspectWrap, ctrlAspectLbl, is4K, "Res", d, tint);
+        }
+
+        styleCircleSlot(ctrlGridWrap, ctrlGridLbl, settings.isGridEnabled(), "Grid", d, tint);
+        styleCircleSlot(ctrlLevelWrap, ctrlLevelLbl, settings.isLevelerEnabled(), "Level", d, tint);
+        styleCircleSlot(ctrlProWrap, ctrlProLbl, proVisible, "PRO", d, tint);
+
+        // Contextual Row 3
+        if (ctrlContextRow == null) return;
+        ctrlContextRow.removeAllViews();
+        if (isCinematicMode || isPortraitMode) {
+            ctrlContextRow.setVisibility(View.VISIBLE);
+            TextView lbl = new TextView(this);
+            lbl.setText(String.format(Locale.US, "f/%.1f", settings.getCinematicFStop()));
+            lbl.setTextColor(0xFFFFD60A);
+            lbl.setTextSize(12f);
+            lbl.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+            lbl.setMinWidth(dp(40));
+
+            SeekBar sb = new SeekBar(this);
+            sb.setMax(33);
+            sb.setProgress(Math.max(0, Math.min(33, Math.round((settings.getCinematicFStop() - 1.4f) / 0.2f))));
+            sb.setProgressTintList(ColorStateList.valueOf(0xFFFFD60A));
+            sb.setThumbTintList(ColorStateList.valueOf(Color.WHITE));
+            sb.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                @Override
+                public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                    float fStop = 1.4f + progress * 0.2f;
+                    settings.setCinematicFStop(fStop);
+                    String txt = String.format(Locale.US, "f/%.1f", fStop);
+                    lbl.setText(txt);
+                    aperturePillText.setText(" " + txt);
+                    apertureDrawerLabel.setText(txt);
+                    apertureSeekBar.setProgress(progress);
+                    if (glEngine != null) glEngine.setCinematicBokeh(isCinematicMode || isPortraitMode, fStop);
+                }
+                @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+                @Override public void onStopTrackingTouch(SeekBar seekBar) {}
+            });
+
+            TextView endLbl = new TextView(this);
+            endLbl.setText("DEPTH");
+            endLbl.setTextColor(0x99FFFFFF);
+            endLbl.setTextSize(10f);
+            endLbl.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+            endLbl.setPadding(dp(6), 0, dp(4), 0);
+
+            ctrlContextRow.addView(endLbl);
+            ctrlContextRow.addView(sb);
+            ctrlContextRow.addView(lbl);
+        } else if (isSlowMoMode) {
+            ctrlContextRow.setVisibility(View.VISIBLE);
+            int cur = settings.getSlowMoFactor();
+            TextView c2 = makeGlassChip("Slo-Mo 2x");
+            TextView c4 = makeGlassChip("Slo-Mo 4x");
+            styleChip(c2, cur == 2, d);
+            styleChip(c4, cur == 4, d);
+            c2.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                settings.setSlowMoFactor(2);
+                updateTopBarLabels();
+                updateControlsPopoverState();
+            });
+            c4.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                settings.setSlowMoFactor(4);
+                updateTopBarLabels();
+                updateControlsPopoverState();
+            });
+            ctrlContextRow.addView(c2);
+            ctrlContextRow.addView(c4);
+        } else if (isTimeLapseMode) {
+            ctrlContextRow.setVisibility(View.VISIBLE);
+            int cur = settings.getTimeLapseSpeed();
+            int[] speeds = {5, 15, 30};
+            for (int spd : speeds) {
+                TextView ch = makeGlassChip("Lapse " + spd + "x");
+                styleChip(ch, cur == spd, d);
+                ch.setOnClickListener(v -> {
+                    v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                    settings.setTimeLapseSpeed(spd);
+                    updateTopBarLabels();
+                    updateControlsPopoverState();
+                });
+                ctrlContextRow.addView(ch);
+            }
+        } else if (!isPhotoMode) {
+            ctrlContextRow.setVisibility(View.VISIBLE);
+            boolean isCineZoom = settings.getZoomSpeed() == AppSettings.ZOOM_SPEED_CINEMATIC;
+            TextView zNorm = makeGlassChip("Zoom Normal");
+            TextView zCine = makeGlassChip("Cinematic Zoom");
+            styleChip(zNorm, !isCineZoom, d);
+            styleChip(zCine, isCineZoom, d);
+            zNorm.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                settings.setZoomSpeed(AppSettings.ZOOM_SPEED_NORMAL);
+                zoomController.setZoomSpeedMode(AppSettings.ZOOM_SPEED_NORMAL);
+                updateTopBarLabels();
+                updateQuickPopoverHighlights();
+                updateControlsPopoverState();
+            });
+            zCine.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                settings.setZoomSpeed(AppSettings.ZOOM_SPEED_CINEMATIC);
+                zoomController.setZoomSpeedMode(AppSettings.ZOOM_SPEED_CINEMATIC);
+                updateTopBarLabels();
+                updateQuickPopoverHighlights();
+                updateControlsPopoverState();
+            });
+            ctrlContextRow.addView(zNorm);
+            ctrlContextRow.addView(zCine);
+        } else {
+            ctrlContextRow.setVisibility(View.GONE);
+        }
+    }
+
+    private void styleCircleSlot(FrameLayout wrap, TextView lbl, boolean active, String text, float d, float tint) {
+        wrap.setBackground(LiquidGlassDrawable.pill(d, active, active, tint * 0.6f));
+        lbl.setText(text);
+        lbl.setTextColor(active ? 0xFFFFD60A : 0xCCFFFFFF);
     }
 
     private void scheduleGlassSync() {
@@ -1154,58 +1562,55 @@ public class MainActivity extends Activity implements CameraController.Callback,
 
         List<GlVideoEngine.GlassShape> list = new ArrayList<>();
 
-        // When the iOS 27 Liquid Glass Settings sheet is open, devote the real-time GL glass refraction to it!
+        // When SettingsGlassSheet is open, devote live GL Liquid Glass refraction purely to it!
         if (settingsSheet != null && settingsSheet.getVisibility() == View.VISIBLE) {
             addViewGlass(list, settingsSheet.getGlassCardView(), svX, svY, dp(28), 0x00000000);
             glEngine.setGlassShapes(list.toArray(new GlVideoEngine.GlassShape[0]));
             return;
         }
 
-        addViewGlass(list, formatPill, svX, svY, -1f, 0x00000000);
-        if (badgeLens != null && badgeLens.getVisibility() == View.VISIBLE) {
-            addViewGlass(list, badgeLens, svX, svY, -1f, 0x00000000);
-        }
-        addViewGlass(list, rightIsland, svX, svY, -1f, 0x00000000);
-        if (aperturePill != null && aperturePill.getVisibility() == View.VISIBLE) {
-            addViewGlass(list, aperturePill, svX, svY, -1f, 0x44FFD60A);
-        }
-        if (leicaPill != null && leicaPill.getVisibility() == View.VISIBLE) {
-            int lTint = settings.getLeicaFilter() != AppSettings.LEICA_OFF ? 0x4CE30613 : 0x00000000;
-            addViewGlass(list, leicaPill, svX, svY, -1f, lTint);
-        }
-        if (apertureDrawer != null && apertureDrawer.getVisibility() == View.VISIBLE) {
-            addViewGlass(list, apertureDrawer, svX, svY, -1f, 0x00000000);
-        }
-        if (leicaStrip != null && leicaStrip.getVisibility() == View.VISIBLE) {
-            addViewGlass(list, leicaStrip, svX, svY, -1f, 0x00000000);
-        }
-        if (quickPopover != null && quickPopover.getVisibility() == View.VISIBLE) {
-            addViewGlass(list, quickPopover, svX, svY, dp(20), 0x00000000);
-        }
-        if (proDrawer != null && proDrawer.getVisibility() == View.VISIBLE) {
-            addViewGlass(list, proDrawer, svX, svY, dp(20), 0x00000000);
-        }
-        if (controlsPopover != null && controlsPopover.getVisibility() == View.VISIBLE) {
-            addViewGlass(list, controlsPopover, svX, svY, dp(24), 0x00000000);
-        }
-        if (zoomWheel != null && zoomWheel.getVisibility() == View.VISIBLE && !zoomWheel.isWheelExpanded()) {
-            android.graphics.RectF cr = zoomWheel.getCapsuleLocalRect();
-            if (cr.width() > 4f && cr.height() > 4f) {
-                int[] loc = new int[2];
-                zoomWheel.getLocationInWindow(loc);
-                float l = loc[0] - svX + cr.left;
-                float t = loc[1] - svY + cr.top;
-                float r = loc[0] - svX + cr.right;
-                float b = loc[1] - svY + cr.bottom;
-                list.add(new GlVideoEngine.GlassShape(l, t, r, b, (b - t) * 0.5f, 0x00000000));
+        if (topArea != null && topArea.getVisibility() == View.VISIBLE) {
+            addViewGlass(list, formatPill, svX, svY, -1f, 0x00000000);
+            if (aperturePill != null && aperturePill.getVisibility() == View.VISIBLE) {
+                addViewGlass(list, aperturePill, svX, svY, -1f, 0x44FFD60A);
+            }
+            int flashTint = settings.getFlashMode() != AppSettings.FLASH_OFF ? 0x44FFD60A : 0x00000000;
+            addViewGlass(list, btnFlash, svX, svY, -1f, flashTint);
+            addViewGlass(list, btnSettings, svX, svY, -1f, 0x00000000);
+            if (apertureDrawer != null && apertureDrawer.getVisibility() == View.VISIBLE) {
+                addViewGlass(list, apertureDrawer, svX, svY, -1f, 0x00000000);
+            }
+            if (quickPopover != null && quickPopover.getVisibility() == View.VISIBLE) {
+                addViewGlass(list, quickPopover, svX, svY, dp(20), 0x00000000);
             }
         }
-        if (btnControlsDots != null) {
-            int ctrlTint = controlsPopoverVisible ? 0x48FFD60A : 0x00000000;
-            addViewGlass(list, btnControlsDots, svX, svY, -1f, ctrlTint);
+
+        if (bottomContainer != null && bottomContainer.getVisibility() == View.VISIBLE) {
+            if (proDrawer != null && proDrawer.getVisibility() == View.VISIBLE) {
+                addViewGlass(list, proDrawer, svX, svY, dp(20), 0x00000000);
+            }
+            if (controlsPopover != null && controlsPopover.getVisibility() == View.VISIBLE) {
+                addViewGlass(list, controlsPopover, svX, svY, dp(24), 0x00000000);
+            }
+            if (zoomWheel != null && zoomWheel.getVisibility() == View.VISIBLE && !zoomWheel.isWheelExpanded()) {
+                android.graphics.RectF cr = zoomWheel.getCapsuleLocalRect();
+                if (cr.width() > 4f && cr.height() > 4f) {
+                    int[] loc = new int[2];
+                    zoomWheel.getLocationInWindow(loc);
+                    float l = loc[0] - svX + cr.left;
+                    float t = loc[1] - svY + cr.top;
+                    float r = loc[0] - svX + cr.right;
+                    float b = loc[1] - svY + cr.bottom;
+                    list.add(new GlVideoEngine.GlassShape(l, t, r, b, (b - t) * 0.5f, 0x00000000));
+                }
+            }
+            if (btnControlsDots != null) {
+                int ctrlTint = controlsPopoverVisible ? 0x48FFD60A : 0x00000000;
+                addViewGlass(list, btnControlsDots, svX, svY, -1f, ctrlTint);
+            }
+            addViewGlass(list, flipBtn, svX, svY, -1f, 0x00000000);
+            addViewGlass(list, modeSwitcher, svX, svY, -1f, 0x00000000);
         }
-        addViewGlass(list, flipBtn, svX, svY, -1f, 0x00000000);
-        addViewGlass(list, modeSwitcher, svX, svY, -1f, 0x00000000);
 
         glEngine.setGlassShapes(list.toArray(new GlVideoEngine.GlassShape[0]));
     }
@@ -1228,7 +1633,6 @@ public class MainActivity extends Activity implements CameraController.Callback,
         card.setPadding(dp(12), dp(10), dp(12), dp(10));
         card.setBackgroundColor(Color.TRANSPARENT);
 
-        // Row 1: Resolution + FPS
         LinearLayout row1 = new LinearLayout(this);
         row1.setOrientation(LinearLayout.HORIZONTAL);
         row1.setGravity(Gravity.CENTER_VERTICAL);
@@ -1242,7 +1646,6 @@ public class MainActivity extends Activity implements CameraController.Callback,
         row1.addView(popFps30);
         card.addView(row1);
 
-        // Row 2: Stabilization + Zoom Speed
         LinearLayout row2 = new LinearLayout(this);
         row2.setOrientation(LinearLayout.HORIZONTAL);
         row2.setGravity(Gravity.CENTER_VERTICAL);
@@ -1266,225 +1669,16 @@ public class MainActivity extends Activity implements CameraController.Callback,
         return card;
     }
 
-    private LinearLayout buildControlsPopover(float density) {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(12), dp(10), dp(12), dp(12));
-        card.setBackgroundColor(Color.TRANSPARENT);
-
-        // Grabber indicator
-        View grab = new View(this);
-        GradientDrawable gb = new GradientDrawable();
-        gb.setColor(0x50FFFFFF);
-        gb.setCornerRadius(dp(2));
-        grab.setBackground(gb);
-        LinearLayout.LayoutParams gLp = new LinearLayout.LayoutParams(dp(34), dp(3.5f));
-        gLp.gravity = Gravity.CENTER_HORIZONTAL;
-        gLp.bottomMargin = dp(8);
-        card.addView(grab, gLp);
-
-        // Row 1: Quick iOS 27 toggles (Grid | Level | Ginkgo WM | PRO | Settings)
-        LinearLayout toggleRow = new LinearLayout(this);
-        toggleRow.setOrientation(LinearLayout.HORIZONTAL);
-        toggleRow.setGravity(Gravity.CENTER_VERTICAL);
-
-        ctrlGridChip = makeGlassChip("Grid");
-        ctrlGridChip.setOnClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-            boolean next = !settings.isGridEnabled();
-            settings.setGridEnabled(next);
-            gridOverlay.setShowGrid(next);
-            updateControlsPopoverState();
-        });
-
-        ctrlLevelChip = makeGlassChip("Level");
-        ctrlLevelChip.setOnClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-            boolean next = !settings.isLevelerEnabled();
-            settings.setLevelerEnabled(next);
-            gridOverlay.setShowLeveler(next);
-            updateControlsPopoverState();
-        });
-
-        ctrlWmChip = makeGlassChip("Ginkgo WM");
-        ctrlWmChip.setOnClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-            boolean next = !settings.isLeicaWatermarkEnabled();
-            settings.setLeicaWatermarkEnabled(next);
-            updateTopBarLabels();
-            updateControlsPopoverState();
-        });
-
-        ctrlProChip = makeGlassChip("PRO");
-        ctrlProChip.setOnClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-            hideQuickPopover();
-            proVisible = !proVisible;
-            proDrawer.setVisibility(proVisible ? View.VISIBLE : View.GONE);
-            if (!proVisible && glEngine != null) glEngine.setFocusPeakingActive(false);
-            updateTopBarLabels();
-            updateControlsPopoverState();
-            scheduleGlassSync();
-        });
-
-        ctrlSettingsChip = makeGlassChip("Setelan");
-        ctrlSettingsChip.setOnClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-            hideQuickPopover();
-            showSettingsDialog();
-        });
-
-        toggleRow.addView(ctrlGridChip);
-        toggleRow.addView(ctrlLevelChip);
-        toggleRow.addView(ctrlWmChip);
-        toggleRow.addView(ctrlProChip);
-        toggleRow.addView(ctrlSettingsChip);
-        card.addView(toggleRow);
-
-        // Row 2: Integrated Leica Photographic Style strip inside Controls Popover
-        LinearLayout styleRow = new LinearLayout(this);
-        styleRow.setOrientation(LinearLayout.HORIZONTAL);
-        styleRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        stLp.topMargin = dp(8);
-        styleRow.setLayoutParams(stLp);
-        String[] styleLabels = {"OFF", "Vibrant", "Authentic", "B&W Nat", "B&W HC"};
-        for (int i = 0; i < 5; i++) {
-            final int filterIdx = i;
-            TextView chip = makeGlassChip(styleLabels[i]);
-            chip.setOnClickListener(v -> {
-                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-                settings.setLeicaFilter(filterIdx);
-                if (glEngine != null) glEngine.setLeicaFilter(filterIdx);
-                updateLeicaChipHighlights();
-                updateTopBarLabels();
-            });
-            ctrlLeicaChips[i] = chip;
-            styleRow.addView(chip);
-        }
-        card.addView(styleRow);
-
-        // Row 3: Mode-contextual speed/control row (Slo-Mo 2x/4x, Time-Lapse 5x/15x/30x, or Zoom Normal/Cinematic)
-        ctrlSpeedRow = new LinearLayout(this);
-        ctrlSpeedRow.setOrientation(LinearLayout.HORIZONTAL);
-        ctrlSpeedRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        spLp.topMargin = dp(8);
-        ctrlSpeedRow.setLayoutParams(spLp);
-        card.addView(ctrlSpeedRow);
-
-        return card;
-    }
-
-    private void toggleControlsPopover() {
-        if (popoverVisible) {
-            popoverVisible = false;
-            quickPopover.setVisibility(View.GONE);
-        }
-        if (leicaStripVisible) {
-            leicaStripVisible = false;
-            leicaStrip.setVisibility(View.GONE);
-        }
-        controlsPopoverVisible = !controlsPopoverVisible;
-        if (controlsPopoverVisible) {
-            proVisible = false;
-            proDrawer.setVisibility(View.GONE);
-            if (glEngine != null) glEngine.setFocusPeakingActive(false);
-        }
-        controlsPopover.setVisibility(controlsPopoverVisible ? View.VISIBLE : View.GONE);
-        updateControlsPopoverState();
-        updateLeicaChipHighlights();
-        updateTopBarLabels();
-        scheduleGlassSync();
-    }
-
-    private void updateControlsPopoverState() {
-        if (ctrlGridChip == null) return;
-        float d = getResources().getDisplayMetrics().density;
-        styleChip(ctrlGridChip, settings.isGridEnabled(), d);
-        styleChip(ctrlLevelChip, settings.isLevelerEnabled(), d);
-        styleChip(ctrlWmChip, settings.isLeicaWatermarkEnabled(), d);
-        styleChip(ctrlProChip, proVisible, d);
-        styleChip(ctrlSettingsChip, false, d);
-
-        if (ctrlSpeedRow == null) return;
-        ctrlSpeedRow.removeAllViews();
-        if (isSlowMoMode) {
-            ctrlSpeedRow.setVisibility(View.VISIBLE);
-            int cur = settings.getSlowMoFactor();
-            TextView c2 = makeGlassChip("Slo-Mo 2x (0.5x)");
-            TextView c4 = makeGlassChip("Slo-Mo 4x (0.25x)");
-            styleChip(c2, cur == 2, d);
-            styleChip(c4, cur == 4, d);
-            c2.setOnClickListener(v -> {
-                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-                settings.setSlowMoFactor(2);
-                updateTopBarLabels();
-                updateControlsPopoverState();
-            });
-            c4.setOnClickListener(v -> {
-                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-                settings.setSlowMoFactor(4);
-                updateTopBarLabels();
-                updateControlsPopoverState();
-            });
-            ctrlSpeedRow.addView(c2);
-            ctrlSpeedRow.addView(c4);
-        } else if (isTimeLapseMode) {
-            ctrlSpeedRow.setVisibility(View.VISIBLE);
-            int cur = settings.getTimeLapseSpeed();
-            int[] speeds = {5, 15, 30};
-            for (int spd : speeds) {
-                TextView ch = makeGlassChip("Lapse " + spd + "x");
-                styleChip(ch, cur == spd, d);
-                ch.setOnClickListener(v -> {
-                    v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-                    settings.setTimeLapseSpeed(spd);
-                    updateTopBarLabels();
-                    updateControlsPopoverState();
-                });
-                ctrlSpeedRow.addView(ch);
-            }
-        } else if (!isPhotoMode) {
-            ctrlSpeedRow.setVisibility(View.VISIBLE);
-            boolean isCineZoom = settings.getZoomSpeed() == AppSettings.ZOOM_SPEED_CINEMATIC;
-            TextView zNorm = makeGlassChip("Zoom Normal");
-            TextView zCine = makeGlassChip("Cinematic Zoom");
-            styleChip(zNorm, !isCineZoom, d);
-            styleChip(zCine, isCineZoom, d);
-            zNorm.setOnClickListener(v -> {
-                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-                settings.setZoomSpeed(AppSettings.ZOOM_SPEED_NORMAL);
-                zoomController.setZoomSpeedMode(AppSettings.ZOOM_SPEED_NORMAL);
-                updateTopBarLabels();
-                updateQuickPopoverHighlights();
-                updateControlsPopoverState();
-            });
-            zCine.setOnClickListener(v -> {
-                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-                settings.setZoomSpeed(AppSettings.ZOOM_SPEED_CINEMATIC);
-                zoomController.setZoomSpeedMode(AppSettings.ZOOM_SPEED_CINEMATIC);
-                updateTopBarLabels();
-                updateQuickPopoverHighlights();
-                updateControlsPopoverState();
-            });
-            ctrlSpeedRow.addView(zNorm);
-            ctrlSpeedRow.addView(zCine);
-        } else {
-            ctrlSpeedRow.setVisibility(View.GONE);
-        }
-    }
-
     private TextView makeGlassChip(String label) {
         TextView tv = new TextView(this);
         tv.setText(label);
         tv.setTextSize(11f);
+        tv.setSingleLine(true);
         tv.setTextColor(Color.WHITE);
+        tv.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
         tv.setGravity(Gravity.CENTER);
-        tv.setPadding(dp(6), dp(7), dp(6), dp(7));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        tv.setPadding(dp(6), dp(8), dp(6), dp(8));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(34), 1f);
         lp.setMargins(dp(3), 0, dp(3), 0);
         tv.setLayoutParams(lp);
         return tv;
@@ -1497,9 +1691,9 @@ public class MainActivity extends Activity implements CameraController.Callback,
             quickPopover.setVisibility(View.GONE);
             changed = true;
         }
-        if (leicaStripVisible) {
-            leicaStripVisible = false;
-            leicaStrip.setVisibility(View.GONE);
+        if (apertureDrawerVisible) {
+            apertureDrawerVisible = false;
+            apertureDrawer.setVisibility(View.GONE);
             changed = true;
         }
         if (controlsPopoverVisible) {
@@ -1514,11 +1708,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         formatPill.setOnClickListener(v -> {
             if (isRecording) return;
             formatPill.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-            if (isPhotoMode) {
-                showSettingsDialog();
-                return;
-            }
-            if (isSlowMoMode || isTimeLapseMode) {
+            if (isPhotoMode || isSlowMoMode || isTimeLapseMode) {
                 toggleControlsPopover();
                 return;
             }
@@ -1529,13 +1719,14 @@ public class MainActivity extends Activity implements CameraController.Callback,
             popoverVisible = !popoverVisible;
             quickPopover.setVisibility(popoverVisible ? View.VISIBLE : View.GONE);
             updateQuickPopoverHighlights();
-            scheduleGlassSync();
+            topArea.post(this::syncGlassRectsToGl);
         });
 
         popRes1080.setOnClickListener(v -> {
             settings.setVideoResolution(AppSettings.RES_1080P);
             updateTopBarLabels();
             updateQuickPopoverHighlights();
+            updateControlsPopoverState();
         });
         popRes4K.setOnClickListener(v -> {
             if (cameraSet != null && cameraSet.mainBack != null && !cameraSet.mainBack.supports4KVideo) {
@@ -1545,6 +1736,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
             settings.setVideoResolution(AppSettings.RES_4K);
             updateTopBarLabels();
             updateQuickPopoverHighlights();
+            updateControlsPopoverState();
         });
         popFps24.setOnClickListener(v -> {
             settings.setVideoFps(AppSettings.FPS_24);
@@ -1574,12 +1766,14 @@ public class MainActivity extends Activity implements CameraController.Callback,
             settings.setZoomSpeed(AppSettings.ZOOM_SPEED_NORMAL);
             zoomController.setZoomSpeedMode(AppSettings.ZOOM_SPEED_NORMAL);
             updateQuickPopoverHighlights();
+            updateControlsPopoverState();
             updateTopBarLabels();
         });
         popSpeedCine.setOnClickListener(v -> {
             settings.setZoomSpeed(AppSettings.ZOOM_SPEED_CINEMATIC);
             zoomController.setZoomSpeedMode(AppSettings.ZOOM_SPEED_CINEMATIC);
             updateQuickPopoverHighlights();
+            updateControlsPopoverState();
             updateTopBarLabels();
         });
 
@@ -1589,19 +1783,11 @@ public class MainActivity extends Activity implements CameraController.Callback,
             settings.setFlashMode(next);
             if (cameraController != null) cameraController.setFlashMode(next);
             updateTopBarLabels();
-        });
-
-        btnPro.setOnClickListener(v -> {
-            btnPro.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-            hideQuickPopover();
-            proVisible = !proVisible;
-            proDrawer.setVisibility(proVisible ? View.VISIBLE : View.GONE);
-            if (!proVisible && glEngine != null) glEngine.setFocusPeakingActive(false);
-            updateTopBarLabels();
-            scheduleGlassSync();
+            updateControlsPopoverState();
         });
 
         btnSettings.setOnClickListener(v -> {
+            btnSettings.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
             hideQuickPopover();
             showSettingsDialog();
         });
@@ -1630,16 +1816,28 @@ public class MainActivity extends Activity implements CameraController.Callback,
 
     private void styleChip(TextView tv, boolean active, float density) {
         tv.setTextColor(active ? 0xFFFFD60A : 0xDDFFFFFF);
-        tv.setBackground(LiquidGlassDrawable.pill(density, active, active));
+        tv.setBackground(LiquidGlassDrawable.pill(density, active, active, settings.getLiquidGlassTint()));
+    }
+
+    private void setCameraChromeVisible(boolean visible) {
+        int vis = visible ? View.VISIBLE : View.INVISIBLE;
+        if (topArea != null) topArea.setVisibility(vis);
+        if (bottomContainer != null) bottomContainer.setVisibility(vis);
+        if (gridOverlay != null) gridOverlay.setVisibility(vis);
+        if (focusOverlay != null) focusOverlay.setVisibility(vis);
     }
 
     private void showSettingsDialog() {
         if (rootLayout == null) return;
+        cancelPhotoTimer();
         hideQuickPopover();
         if (settingsSheet != null) {
             rootLayout.removeView(settingsSheet);
             settingsSheet = null;
         }
+
+        // Hide camera overlays cleanly so NOTHING bleeds through behind the Liquid Glass Settings sheet!
+        setCameraChromeVisible(false);
 
         String ver = getAppVersionName();
         String lensSummary = cameraSet != null
@@ -1664,7 +1862,19 @@ public class MainActivity extends Activity implements CameraController.Callback,
                     public void onLiquidGlassTintChanged(float tintLevel) {
                         if (glEngine != null) glEngine.setLiquidGlassTint(tintLevel);
                         updateQuickPopoverHighlights();
-                        updateLeicaChipHighlights();
+                        updateControlsPopoverState();
+                    }
+
+                    @Override
+                    public void onTimerChanged(int seconds) {
+                        updateTopBarLabels();
+                        updateControlsPopoverState();
+                    }
+
+                    @Override
+                    public void onAspectRatioChanged(int aspect) {
+                        gridOverlay.setPhotoAspectFraming(isPhotoMode, aspect);
+                        updateTopBarLabels();
                         updateControlsPopoverState();
                     }
 
@@ -1719,13 +1929,14 @@ public class MainActivity extends Activity implements CameraController.Callback,
                             rootLayout.removeView(settingsSheet);
                             settingsSheet = null;
                         }
+                        setCameraChromeVisible(true);
                         scheduleGlassSync();
                     }
                 });
 
         rootLayout.addView(settingsSheet, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        settingsSheet.showAnimated();
+        settingsSheet.showAnimated(this::syncGlassRectsToGl);
         settingsSheet.post(this::syncGlassRectsToGl);
     }
 
@@ -1736,7 +1947,11 @@ public class MainActivity extends Activity implements CameraController.Callback,
             settingsSheet.dismiss();
             return;
         }
-        if (popoverVisible || leicaStripVisible || controlsPopoverVisible) {
+        if (timerRemainingSec > 0) {
+            cancelPhotoTimer();
+            return;
+        }
+        if (popoverVisible || apertureDrawerVisible || controlsPopoverVisible) {
             hideQuickPopover();
             return;
         }
@@ -1747,8 +1962,14 @@ public class MainActivity extends Activity implements CameraController.Callback,
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception e) {
-            return "0.1.0";
+            return "0.2.0";
         }
+    }
+
+    private static String formatAspectLabel(int aspect) {
+        if (aspect == AppSettings.ASPECT_16_9) return "16:9";
+        if (aspect == AppSettings.ASPECT_1_1) return "1:1";
+        return "4:3";
     }
 
     private void setupGestures() {
@@ -1765,7 +1986,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         gestureDetector = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
             @Override
             public boolean onSingleTapUp(MotionEvent e) {
-                if (popoverVisible || leicaStripVisible || controlsPopoverVisible) {
+                if (popoverVisible || apertureDrawerVisible || controlsPopoverVisible) {
                     hideQuickPopover();
                     return true;
                 }
@@ -1785,7 +2006,6 @@ public class MainActivity extends Activity implements CameraController.Callback,
                 if (isRecording || e1 == null || e2 == null || draggingEv) return false;
                 float dx = e2.getX() - e1.getX();
                 float dy = e2.getY() - e1.getY();
-                // Horizontal swipe on viewfinder smoothly shifts modes (CINEMATIC <-> VIDEO <-> PHOTO <-> PORTRAIT)!
                 if (Math.abs(dx) > Math.abs(dy) * 1.4f && Math.abs(dx) > dp(52) && Math.abs(velocityX) > 220f) {
                     int next = activeMode + (dx < 0 ? 1 : -1);
                     if (next >= 0 && next < ModeSwitcherView.MODE_COUNT) {
@@ -1843,7 +2063,6 @@ public class MainActivity extends Activity implements CameraController.Callback,
         float ny = y / surfaceView.getHeight();
         cameraController.triggerTapFocus(nx, ny, lock);
 
-        // In Cinematic or Portrait Mode, tapping anywhere smoothly rack-focuses the bokeh plane onto that subject!
         if ((isCinematicMode || isPortraitMode) && glEngine != null) {
             cinematicManualSubject = true;
             lastSubjX = nx;
@@ -1870,11 +2089,12 @@ public class MainActivity extends Activity implements CameraController.Callback,
             @Override
             public void onOrientationChanged(int orientation) {
                 if (orientation == ORIENTATION_UNKNOWN) return;
-                int snapped;
-                if (orientation >= 315 || orientation < 45) snapped = 0;
-                else if (orientation >= 45 && orientation < 135) snapped = 90;
-                else if (orientation >= 135 && orientation < 225) snapped = 180;
-                else snapped = 270;
+                // Wide hysteresis dead-zones prevent flat-table sideways jitter on zoom pills!
+                int snapped = deviceRotationDeg;
+                if (orientation >= 335 || orientation < 25) snapped = 0;
+                else if (orientation >= 65 && orientation < 115) snapped = 90;
+                else if (orientation >= 155 && orientation < 205) snapped = 180;
+                else if (orientation >= 245 && orientation < 295) snapped = 270;
 
                 if (snapped != deviceRotationDeg) {
                     deviceRotationDeg = snapped;
@@ -1889,7 +2109,6 @@ public class MainActivity extends Activity implements CameraController.Callback,
     }
 
     private void updateTopBarLabels() {
-        float d = getResources().getDisplayMetrics().density;
         int fm = settings.getFlashMode();
         if (fm == AppSettings.FLASH_ON) {
             btnFlash.setImageResource(R.drawable.ic_flash_on);
@@ -1904,13 +2123,15 @@ public class MainActivity extends Activity implements CameraController.Callback,
         } else if (isSlowMoMode) {
             formatPill.setText("SLO-MO · " + settings.getSlowMoFactor() + "x");
         } else if (isPortraitMode) {
-            String wm = settings.isLeicaWatermarkEnabled() ? " · WM" : "";
-            formatPill.setText("PORTRAIT" + wm);
+            String asp = formatAspectLabel(settings.getPhotoAspectRatio());
+            String tmr = settings.getPhotoTimerSeconds() > 0 ? (" · " + settings.getPhotoTimerSeconds() + "s") : "";
+            formatPill.setText("PORTRAIT · " + asp + tmr);
         } else if (isPhotoMode) {
             String mp = settings.isHighRes48MpEnabled() ? "48MP" : "12MP";
+            String asp = " · " + formatAspectLabel(settings.getPhotoAspectRatio());
             String raw = settings.isRawPhotoEnabled() ? " · RAW" : "";
-            String wm = settings.isLeicaWatermarkEnabled() ? " · WM" : "";
-            formatPill.setText(mp + raw + wm);
+            String tmr = settings.getPhotoTimerSeconds() > 0 ? (" · " + settings.getPhotoTimerSeconds() + "s") : "";
+            formatPill.setText(mp + asp + raw + tmr);
         } else if (isCinematicMode) {
             String res = settings.getVideoResolution() == AppSettings.RES_4K ? "4K" : "1080p";
             String fps = String.valueOf(settings.getVideoFps());
@@ -1918,8 +2139,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         } else {
             String res = settings.getVideoResolution() == AppSettings.RES_4K ? "4K" : "1080p";
             String fps = String.valueOf(settings.getVideoFps());
-            String extra = settings.getZoomSpeed() == AppSettings.ZOOM_SPEED_CINEMATIC ? " · CINE" : "";
-            formatPill.setText(res + " · " + fps + extra);
+            formatPill.setText(res + " · " + fps);
         }
 
         boolean bokehMode = isCinematicMode || isPortraitMode;
@@ -1929,28 +2149,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
             rackFocusBadge.setVisibility(View.GONE);
         }
 
-        int lf = settings.getLeicaFilter();
-        String lfText = lf == AppSettings.LEICA_VIBRANT ? "LEICA VIB"
-                : (lf == AppSettings.LEICA_AUTHENTIC ? "LEICA AUTH"
-                : (lf == AppSettings.LEICA_BW_NAT ? "LEICA B&W"
-                : (lf == AppSettings.LEICA_BW_HC ? "LEICA HC" : "LEICA")));
-        leicaPill.setText(lfText);
-        leicaPill.setTextColor(lf != AppSettings.LEICA_OFF ? 0xFFFFD60A : 0xEBFFFFFF);
-
-        btnPro.setTextColor(proVisible ? 0xFFFFD60A : Color.WHITE);
-        btnPro.setBackground(proVisible ? LiquidGlassDrawable.pill(d, false, true) : null);
         scheduleGlassSync();
-    }
-
-    private void updateLensBadge() {
-        String ver = " · v" + getAppVersionName();
-        if (isFrontCamera) {
-            badgeLens.setText("Front" + ver);
-        } else if (activeLensIsUltrawide) {
-            badgeLens.setText("0.6x" + ver);
-        } else {
-            badgeLens.setText("1x" + ver);
-        }
     }
 
     private void updateShutterAppearance() {

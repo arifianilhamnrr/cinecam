@@ -32,6 +32,10 @@ public class AppSettings {
     public static final int LEICA_BW_NAT = 3;
     public static final int LEICA_BW_HC = 4;
 
+    public static final int ASPECT_4_3 = 0;
+    public static final int ASPECT_16_9 = 1;
+    public static final int ASPECT_1_1 = 2;
+
     private final SharedPreferences prefs;
 
     public AppSettings(Context ctx) {
@@ -185,5 +189,32 @@ public class AppSettings {
 
     public void setTimeLapseSpeed(int speed) {
         prefs.edit().putInt("timelapse_speed", speed).apply();
+    }
+
+    /** Photo capture countdown timer in seconds: 0 (Off), 3, 5, or 10 */
+    public int getPhotoTimerSeconds() {
+        return prefs.getInt("photo_timer_sec", 0);
+    }
+
+    public void setPhotoTimerSeconds(int sec) {
+        prefs.edit().putInt("photo_timer_sec", sec).apply();
+    }
+
+    /** Capture photo / toggle recording with hardware Volume Up/Down keys */
+    public boolean isVolumeShutterEnabled() {
+        return prefs.getBoolean("volume_shutter", true);
+    }
+
+    public void setVolumeShutterEnabled(boolean enabled) {
+        prefs.edit().putBoolean("volume_shutter", enabled).apply();
+    }
+
+    /** Photo/Portrait aspect ratio: ASPECT_4_3 (0), ASPECT_16_9 (1), or ASPECT_1_1 (2) */
+    public int getPhotoAspectRatio() {
+        return prefs.getInt("photo_aspect_ratio", ASPECT_4_3);
+    }
+
+    public void setPhotoAspectRatio(int aspect) {
+        prefs.edit().putInt("photo_aspect_ratio", aspect).apply();
     }
 }

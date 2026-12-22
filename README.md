@@ -2,7 +2,7 @@
 
 Native Android Camera2 + OpenGL ES 2.0 camera app built directly on Termux (ARM64) — crafted for **Xiaomi Redmi Note 8 (`ginkgo`)** on both MIUI Android 11 and AOSP Android 16/17.
 
-## Features (v0.1.0)
+## Features (v0.2.0)
 - **iPhone-Style Smooth Video Zoom:** Exponential zoom curve + 60fps critically damped spring physics (**Normal** & **Cinematic Zoom**), curved rotary zoom dial with equivalent focal length markers (`15mm / 26mm / 52mm`) & haptic ticks, and pinch-to-zoom.
 - **Smoother Continuous Mid-Recording `0.6x ↔ 1x` Lens Switching:** Persistent OpenGL ES 2.0 → `MediaCodec` (H.264/HEVC) + `AudioRecord` (AAC) pipeline with bidirectional FOV-matched FBO `smoothstep` crossfade, 2-frame AE settle, and real-time GL micro-zoom bridging.
 - **iOS 27 Liquid Glass UI & Settings Sheet:** Real-time OpenGL ES optical SDF refraction, darkened outer separation edge, brighter specular rim, live **Liquid Glass Transparency Slider** (*Ultraclear ↔ Tinted*), **6-dot Controls Popover** next to the shutter, and full floating **Liquid Glass Settings Sheet**.

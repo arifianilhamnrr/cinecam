@@ -62,6 +62,7 @@ public class PhotoPostProcessor {
 
         public int leicaFilter = AppSettings.LEICA_OFF;
         public boolean leicaWatermark = true;
+        public int photoAspectRatio = AppSettings.ASPECT_4_3;
 
         public PhotoMeta copy() {
             PhotoMeta m = new PhotoMeta();
@@ -80,15 +81,18 @@ public class PhotoPostProcessor {
             m.isFaceTracked = this.isFaceTracked;
             m.leicaFilter = this.leicaFilter;
             m.leicaWatermark = this.leicaWatermark;
+            m.photoAspectRatio = this.photoAspectRatio;
             return m;
         }
     }
 
     public static Uri processAndSave(Context ctx, byte[] jpegBytes, PhotoMeta meta) throws Exception {
         if (meta == null) meta = new PhotoMeta();
+        boolean needsCrop = meta.photoAspectRatio != AppSettings.ASPECT_4_3;
         boolean needsProcessing = meta.portraitBokeh
                 || meta.leicaFilter != AppSettings.LEICA_OFF
-                || meta.leicaWatermark;
+                || meta.leicaWatermark
+                || needsCrop;
 
         String name = MediaStoreHelper.timestampName(meta.portraitBokeh ? "PRT" : "IMG", "jpg");
         if (!needsProcessing) {
@@ -124,6 +128,15 @@ public class PhotoPostProcessor {
             work = decodeAndOrientSafely(jpegBytes, sample, exifOrientation);
             if (work == null) {
                 return MediaStoreHelper.savePhotoBytes(ctx, jpegBytes, name, "image/jpeg");
+            }
+
+            // 0. Aspect Ratio Center Crop (4:3, 16:9, or 1:1)
+            if (needsCrop) {
+                Bitmap cropped = cropToAspectRatio(work, meta.photoAspectRatio);
+                if (cropped != work) {
+                    work.recycle();
+                    work = cropped;
+                }
             }
 
             // 1. Portrait Mode Optical Bokeh
@@ -293,61 +306,289 @@ public class PhotoPostProcessor {
         }
     }
 
+    private static Bitmap cropToAspectRatio(Bitmap src, int aspectMode) {
+        int w = src.getWidth();
+        int h = src.getHeight();
+        boolean isPortrait = h >= w;
+        float targetRatio; // target W/H
+        if (aspectMode == AppSettings.ASPECT_1_1) {
+            targetRatio = 1.0f;
+        } else if (aspectMode == AppSettings.ASPECT_16_9) {
+            targetRatio = isPortrait ? (9f / 16f) : (16f / 9f);
+        } else {
+            return src;
+        }
+
+        float curRatio = w / (float) Math.max(1, h);
+        if (Math.abs(curRatio - targetRatio) < 0.015f) return src;
+
+        int newW = w;
+        int newH = h;
+        if (curRatio > targetRatio) {
+            newW = Math.max(64, Math.round(h * targetRatio));
+        } else {
+            newH = Math.max(64, Math.round(w / targetRatio));
+        }
+        int x = Math.max(0, (w - newW) / 2);
+        int y = Math.max(0, (h - newH) / 2);
+        Bitmap cropped = Bitmap.createBitmap(src, x, y, newW, newH);
+        if (!cropped.isMutable()) {
+            Bitmap mut = cropped.copy(Bitmap.Config.ARGB_8888, true);
+            cropped.recycle();
+            return mut;
+        }
+        return cropped;
+    }
+
+    /**
+     * Refined Portrait Mode Optical Bokeh:
+     * 1. Anatomical person silhouette (head+hair + neck + full shoulders/torso to bottom edge).
+     * 2. Fast color-affinity + 5x5 Joint Bilateral edge-aware refinement so blur hugs real hair/shoulder contours.
+     * 3. Background-weighted 2-pass optical blur so sharp foreground colors NEVER bleed a milky halo outward!
+     */
     private static void applyPortraitBokeh(Bitmap src, PhotoMeta meta) {
         int w = src.getWidth();
         int h = src.getHeight();
-        int smallW = Math.max(120, w / 8);
-        int smallH = Math.max(120, h / 8);
+        int smallW = Math.max(160, Math.min(360, w / 8));
+        int smallH = Math.max(160, Math.round(smallW * (h / (float) Math.max(1, w))));
 
-        Bitmap blurred = Bitmap.createScaledBitmap(src, smallW, smallH, true);
-        float fFactor = Math.max(0.25f, Math.min(1.0f, (8.5f - meta.portraitFStop) / 7.1f));
-        int radius = Math.max(4, Math.round(6 + fFactor * 14));
-        fastBoxBlur(blurred, radius);
-        fastBoxBlur(blurred, Math.max(3, radius * 2 / 3));
+        Bitmap smallSrc = Bitmap.createScaledBitmap(src, smallW, smallH, true);
+        int[] srcPx = new int[smallW * smallH];
+        smallSrc.getPixels(srcPx, 0, smallW, 0, 0, smallW, smallH);
 
-        Bitmap maskBmp = Bitmap.createBitmap(smallW, smallH, Bitmap.Config.ARGB_8888);
-        Canvas mc = new Canvas(maskBmp);
-        mc.drawColor(Color.WHITE);
+        // Front-camera Camera2 JPEGs are unmirrored while live preview was mirrored -> flip X!
+        float normX = meta.isFront ? (1.0f - meta.subjectNormX) : meta.subjectNormX;
+        float normY = meta.subjectNormY;
+        float cx = Math.max(0.08f, Math.min(0.92f, normX)) * smallW;
+        float cy = Math.max(0.08f, Math.min(0.92f, normY)) * smallH;
+        float rx = Math.max(smallW * 0.12f, meta.subjectNormW * smallW * 0.82f);
+        float ry = Math.max(smallH * 0.09f, meta.subjectNormH * smallH * 0.88f);
 
-        Paint clearPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        clearPaint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.DST_OUT));
+        // Sample representative foreground colors (face center, hair above face, torso/shirt below face)
+        int cFace = samplePatchRgb(srcPx, smallW, smallH, Math.round(cx), Math.round(cy));
+        int cHair = samplePatchRgb(srcPx, smallW, smallH, Math.round(cx), Math.round(cy - ry * 0.72f));
+        int cTorso = samplePatchRgb(srcPx, smallW, smallH, Math.round(cx), Math.round(cy + ry * 1.95f));
 
-        float cx = meta.subjectNormX * smallW;
-        float cy = meta.subjectNormY * smallH;
-        float rx = Math.max(smallW * 0.16f, meta.subjectNormW * smallW * 0.85f);
-        float ry = Math.max(smallH * 0.16f, meta.subjectNormH * smallH * 0.85f);
+        // 1. Build continuous float background blur mask [0 = sharp person, 1 = full background blur]
+        float[] rawMask = new float[smallW * smallH];
+        float headCy = Math.max(smallH * 0.06f, cy - ry * 0.08f);
+        float headRx = rx * 1.18f;
+        float headRy = ry * 1.38f;
+        float neckCy = cy + ry * 0.92f;
+        float neckRx = headRx * 0.68f;
+        float neckRy = headRy * 0.85f;
+        float shoulderTop = cy + ry * 0.80f;
 
-        float headR = Math.max(rx, ry) * 1.45f;
-        clearPaint.setShader(new RadialGradient(
-                cx, cy, Math.max(10f, headR),
-                new int[]{0xFFFFFFFF, 0xEEFFFFFF, 0x00FFFFFF},
-                new float[]{0f, 0.48f, 1.0f},
-                Shader.TileMode.CLAMP));
-        mc.drawCircle(cx, cy, headR, clearPaint);
+        for (int y = 0; y < smallH; y++) {
+            int row = y * smallW;
+            for (int x = 0; x < smallW; x++) {
+                float geoDist;
+                if (meta.isFaceTracked) {
+                    float dhx = (x - cx) / Math.max(8f, headRx);
+                    float dhy = (y - headCy) / Math.max(8f, headRy);
+                    float dHead = (float) Math.hypot(dhx, dhy);
 
-        if (meta.isFaceTracked) {
-            float torsoCy = cy + ry * 2.15f;
-            float torsoR = Math.max(rx * 2.4f, ry * 2.3f);
-            clearPaint.setShader(new RadialGradient(
-                    cx, torsoCy, Math.max(10f, torsoR),
-                    new int[]{0xFFFFFFFF, 0xDDFFFFFF, 0x00FFFFFF},
-                    new float[]{0f, 0.50f, 1.0f},
-                    Shader.TileMode.CLAMP));
-            mc.drawCircle(cx, torsoCy, torsoR, clearPaint);
+                    float dnx = (x - cx) / Math.max(8f, neckRx);
+                    float dny = (y - neckCy) / Math.max(8f, neckRy);
+                    float dNeck = (float) Math.hypot(dnx, dny);
+
+                    float belowShoulder = Math.max(0f, (y - shoulderTop) / Math.max(1f, smallH - shoulderTop));
+                    float bodyHalfW = headRx * (1.78f + 0.68f * Math.min(1f, belowShoulder * 1.8f));
+                    float dxBody = Math.abs(x - cx) / Math.max(12f, bodyHalfW);
+                    float dyTop = Math.max(0f, shoulderTop - y) / Math.max(8f, headRy * 0.85f);
+                    float dBody = (float) Math.hypot(dxBody, dyTop);
+
+                    geoDist = Math.min(Math.min(dHead, dNeck), dBody);
+                } else {
+                    float dx = (x - cx) / Math.max(12f, rx * 1.45f);
+                    float dy = (y - cy) / Math.max(12f, ry * 1.35f);
+                    geoDist = (float) Math.hypot(dx, dy);
+                }
+
+                float m = smoothstep(0.84f, 1.44f, geoDist);
+                // Color-affinity refinement inside the boundary band
+                if (m > 0.04f && m < 0.96f) {
+                    int px = srcPx[row + x];
+                    float dCol = colorDist01(px, cFace);
+                    if (meta.isFaceTracked) {
+                        dCol = Math.min(dCol, Math.min(colorDist01(px, cHair), colorDist01(px, cTorso)));
+                    }
+                    float fgAffinity = 1f - smoothstep(0.14f, 0.42f, dCol);
+                    float bandW = 1f - Math.abs(m - 0.5f) * 2f;
+                    m = Math.max(0f, Math.min(1f, m + (0.45f - fgAffinity) * 0.68f * bandW));
+                }
+                rawMask[row + x] = m;
+            }
         }
 
-        Paint maskApply = new Paint(Paint.ANTI_ALIAS_FLAG);
-        maskApply.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.DST_IN));
-        Canvas bc = new Canvas(blurred);
-        bc.drawBitmap(maskBmp, 0f, 0f, maskApply);
-        maskBmp.recycle();
+        // 2. Fast 5x5 Joint Bilateral Filter guided by RGB edges -> snaps bokeh cleanly to hair & shoulders!
+        float[] mask = jointBilateralRefine(rawMask, srcPx, smallW, smallH);
+
+        // 3. Background-Weighted 2-Pass Separable Optical Blur (foreground NEVER bleeds halo into background!)
+        float fFactor = Math.max(0.25f, Math.min(1.0f, (8.5f - meta.portraitFStop) / 7.1f));
+        int radius = Math.max(5, Math.round(7 + fFactor * 15));
+        int[] blurredBg = weightedBackgroundBlur(srcPx, mask, smallW, smallH, radius);
+        blurredBg = weightedBackgroundBlur(blurredBg, mask, smallW, smallH, Math.max(3, radius * 2 / 3));
+
+        // Pack final RGBA overlay (RGB = clean background bokeh, Alpha = smooth refined mask * fStop strength)
+        float strength = Math.max(0.38f, Math.min(0.98f, fFactor * 0.97f));
+        for (int i = 0; i < blurredBg.length; i++) {
+            float m = mask[i];
+            float smoothM = m * m * (3f - 2f * m) * strength;
+            int a = Math.max(0, Math.min(255, Math.round(smoothM * 255f)));
+            blurredBg[i] = (a << 24) | (blurredBg[i] & 0x00FFFFFF);
+        }
+
+        Bitmap bokehOverlay = Bitmap.createBitmap(smallW, smallH, Bitmap.Config.ARGB_8888);
+        bokehOverlay.setPixels(blurredBg, 0, smallW, 0, 0, smallW, smallH);
+        smallSrc.recycle();
 
         Canvas outC = new Canvas(src);
         Paint compPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
-        int alpha = Math.round(255f * Math.max(0.35f, Math.min(0.98f, fFactor * 0.96f)));
-        compPaint.setAlpha(alpha);
-        outC.drawBitmap(blurred, null, new Rect(0, 0, w, h), compPaint);
-        blurred.recycle();
+        outC.drawBitmap(bokehOverlay, null, new Rect(0, 0, w, h), compPaint);
+        bokehOverlay.recycle();
+    }
+
+    private static int samplePatchRgb(int[] px, int w, int h, int cx, int cy) {
+        int rSum = 0, gSum = 0, bSum = 0, cnt = 0;
+        for (int dy = -3; dy <= 3; dy += 2) {
+            int y = Math.max(0, Math.min(h - 1, cy + dy));
+            for (int dx = -3; dx <= 3; dx += 2) {
+                int x = Math.max(0, Math.min(w - 1, cx + dx));
+                int c = px[y * w + x];
+                rSum += (c >> 16) & 0xFF;
+                gSum += (c >> 8) & 0xFF;
+                bSum += c & 0xFF;
+                cnt++;
+            }
+        }
+        if (cnt == 0) return 0xFF808080;
+        return 0xFF000000 | ((rSum / cnt) << 16) | ((gSum / cnt) << 8) | (bSum / cnt);
+    }
+
+    private static float colorDist01(int c1, int c2) {
+        float dr = (((c1 >> 16) & 0xFF) - ((c2 >> 16) & 0xFF)) / 255f;
+        float dg = (((c1 >> 8) & 0xFF) - ((c2 >> 8) & 0xFF)) / 255f;
+        float db = ((c1 & 0xFF) - (c2 & 0xFF)) / 255f;
+        return (float) Math.sqrt(dr * dr + dg * dg + db * db);
+    }
+
+    private static float smoothstep(float edge0, float edge1, float x) {
+        float t = Math.max(0f, Math.min(1f, (x - edge0) / Math.max(1e-5f, edge1 - edge0)));
+        return t * t * (3f - 2f * t);
+    }
+
+    private static float[] jointBilateralRefine(float[] mask, int[] guideRgb, int w, int h) {
+        float[] out = new float[w * h];
+        final float invSigmaColor2 = 1f / (2f * 0.14f * 0.14f);
+        for (int y = 0; y < h; y++) {
+            int row = y * w;
+            for (int x = 0; x < w; x++) {
+                float centerM = mask[row + x];
+                // Skip pure interior / pure exterior for blazing speed
+                if (centerM <= 0.005f || centerM >= 0.995f) {
+                    out[row + x] = centerM;
+                    continue;
+                }
+                int c0 = guideRgb[row + x];
+                float r0 = ((c0 >> 16) & 0xFF) / 255f;
+                float g0 = ((c0 >> 8) & 0xFF) / 255f;
+                float b0 = (c0 & 0xFF) / 255f;
+                float wSum = 0f;
+                float mSum = 0f;
+                for (int dy = -2; dy <= 2; dy++) {
+                    int ny = Math.max(0, Math.min(h - 1, y + dy));
+                    int nRow = ny * w;
+                    for (int dx = -2; dx <= 2; dx++) {
+                        int nx = Math.max(0, Math.min(w - 1, x + dx));
+                        int cn = guideRgb[nRow + nx];
+                        float dr = (((cn >> 16) & 0xFF) / 255f) - r0;
+                        float dg = (((cn >> 8) & 0xFF) / 255f) - g0;
+                        float db = ((cn & 0xFF) / 255f) - b0;
+                        float colW = (float) Math.exp(-(dr * dr + dg * dg + db * db) * invSigmaColor2);
+                        wSum += colW;
+                        mSum += mask[nRow + nx] * colW;
+                    }
+                }
+                out[row + x] = wSum > 1e-4f ? (mSum / wSum) : centerM;
+            }
+        }
+        return out;
+    }
+
+    /** Background-weighted separable box blur: prevents foreground subject colors from bleeding into bokeh */
+    private static int[] weightedBackgroundBlur(int[] src, float[] bgMask, int w, int h, int radius) {
+        int[] tmp = new int[w * h];
+        int[] dst = new int[w * h];
+        float[] tmpW = new float[w * h];
+        if (radius < 1 || w < 4 || h < 4) return src.clone();
+
+        // Horizontal pass
+        for (int y = 0; y < h; y++) {
+            int row = y * w;
+            float rSum = 0f, gSum = 0f, bSum = 0f, wSum = 0f;
+            for (int i = -radius; i <= radius; i++) {
+                int idx = row + Math.max(0, Math.min(w - 1, i));
+                float wt = 0.08f + bgMask[idx];
+                int p = src[idx];
+                rSum += ((p >> 16) & 0xFF) * wt;
+                gSum += ((p >> 8) & 0xFF) * wt;
+                bSum += (p & 0xFF) * wt;
+                wSum += wt;
+            }
+            for (int x = 0; x < w; x++) {
+                float inv = 1f / Math.max(0.001f, wSum);
+                int r = Math.max(0, Math.min(255, Math.round(rSum * inv)));
+                int g = Math.max(0, Math.min(255, Math.round(gSum * inv)));
+                int b = Math.max(0, Math.min(255, Math.round(bSum * inv)));
+                tmp[row + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                tmpW[row + x] = 0.08f + bgMask[row + x];
+
+                int outIdx = row + Math.max(0, x - radius);
+                int inIdx = row + Math.min(w - 1, x + radius + 1);
+                float wOut = 0.08f + bgMask[outIdx];
+                float wIn = 0.08f + bgMask[inIdx];
+                int pOut = src[outIdx];
+                int pIn = src[inIdx];
+                rSum += ((pIn >> 16) & 0xFF) * wIn - ((pOut >> 16) & 0xFF) * wOut;
+                gSum += ((pIn >> 8) & 0xFF) * wIn - ((pOut >> 8) & 0xFF) * wOut;
+                bSum += (pIn & 0xFF) * wIn - (pOut & 0xFF) * wOut;
+                wSum += wIn - wOut;
+            }
+        }
+
+        // Vertical pass
+        for (int x = 0; x < w; x++) {
+            float rSum = 0f, gSum = 0f, bSum = 0f, wSum = 0f;
+            for (int i = -radius; i <= radius; i++) {
+                int idx = Math.max(0, Math.min(h - 1, i)) * w + x;
+                float wt = tmpW[idx];
+                int p = tmp[idx];
+                rSum += ((p >> 16) & 0xFF) * wt;
+                gSum += ((p >> 8) & 0xFF) * wt;
+                bSum += (p & 0xFF) * wt;
+                wSum += wt;
+            }
+            for (int y = 0; y < h; y++) {
+                float inv = 1f / Math.max(0.001f, wSum);
+                int r = Math.max(0, Math.min(255, Math.round(rSum * inv)));
+                int g = Math.max(0, Math.min(255, Math.round(gSum * inv)));
+                int b = Math.max(0, Math.min(255, Math.round(bSum * inv)));
+                dst[y * w + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
+
+                int outIdx = Math.max(0, y - radius) * w + x;
+                int inIdx = Math.min(h - 1, y + radius + 1) * w + x;
+                float wOut = tmpW[outIdx];
+                float wIn = tmpW[inIdx];
+                int pOut = tmp[outIdx];
+                int pIn = tmp[inIdx];
+                rSum += ((pIn >> 16) & 0xFF) * wIn - ((pOut >> 16) & 0xFF) * wOut;
+                gSum += ((pIn >> 8) & 0xFF) * wIn - ((pOut >> 8) & 0xFF) * wOut;
+                bSum += (pIn & 0xFF) * wIn - (pOut & 0xFF) * wOut;
+                wSum += wIn - wOut;
+            }
+        }
+        return dst;
     }
 
     private static void applyLeicaFilter(Bitmap bmp, int mode) {
@@ -485,8 +726,7 @@ public class PhotoPostProcessor {
         if (deviceName.contains("NOTE 8") || "ginkgo".equalsIgnoreCase(Build.DEVICE)) {
             deviceName = "REDMI NOTE 8";
         }
-        String filterTag = getFilterShortLabel(meta.leicaFilter);
-        String subLine = "GINKGO OPTICS" + (filterTag.isEmpty() ? "" : ("  ·  " + filterTag));
+        String subLine = "GINKGO OPTICS";
 
         int eqMm = meta.isUltrawide ? 13 : (meta.isFront ? 24 : 26);
         float fVal = meta.portraitBokeh ? meta.portraitFStop : meta.apertureF;

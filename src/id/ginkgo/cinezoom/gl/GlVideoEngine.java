@@ -162,18 +162,49 @@ public class GlVideoEngine {
             "  if (uBokehStrength > 0.01 && uFrozenMix < 0.5) {\n" +
             "    float blurMask;\n" +
             "    if (uIsPortraitFace > 0.5) {\n" +
-            "      vec2 dHead = (vScreenUv - uSubjectRect.xy) / max(vec2(0.11), uSubjectRect.zw * 1.25);\n" +
-            "      float dist = length(dHead);\n" +
-            "      vec2 torsoCenter = vec2(uSubjectRect.x, uSubjectRect.y - uSubjectRect.w * 2.25);\n" +
-            "      vec2 torsoRad = vec2(uSubjectRect.z * 2.35, uSubjectRect.w * 2.85);\n" +
-            "      float distTorso = length((vScreenUv - torsoCenter) / max(vec2(0.14), torsoRad));\n" +
-            "      dist = min(dist, distTorso);\n" +
-            "      blurMask = smoothstep(0.82, 2.05, dist);\n" +
+            "      // Anatomical Person Silhouette (Head+Hair + Neck + Shoulders/Torso extending cleanly to bottom edge)\n" +
+            "      vec2 headCenter = vec2(uSubjectRect.x, min(0.96, uSubjectRect.y + uSubjectRect.w * 0.08));\n" +
+            "      vec2 headRad = max(vec2(0.11, 0.085), vec2(uSubjectRect.z * 1.18, uSubjectRect.w * 1.38));\n" +
+            "      float distHead = length((vScreenUv - headCenter) / headRad);\n" +
+            "      // Neck bridge\n" +
+            "      vec2 neckCenter = vec2(uSubjectRect.x, uSubjectRect.y - uSubjectRect.w * 0.95);\n" +
+            "      vec2 neckRad = vec2(headRad.x * 0.68, headRad.y * 0.85);\n" +
+            "      float distNeck = length((vScreenUv - neckCenter) / neckRad);\n" +
+            "      // Full shoulders & body extending all the way down to bottom of frame (y <= shoulderTop)\n" +
+            "      float shoulderTop = uSubjectRect.y - uSubjectRect.w * 0.82;\n" +
+            "      float belowShoulder = max(0.0, shoulderTop - vScreenUv.y);\n" +
+            "      float bodyHalfW = mix(headRad.x * 1.78, headRad.x * 2.45, clamp(belowShoulder * 2.4, 0.0, 1.0));\n" +
+            "      float dxBody = abs(vScreenUv.x - uSubjectRect.x) / max(0.18, bodyHalfW);\n" +
+            "      float dyTop = max(0.0, vScreenUv.y - shoulderTop) / max(0.08, headRad.y * 0.85);\n" +
+            "      float distBody = length(vec2(dxBody, dyTop));\n" +
+            "      float geoDist = min(min(distHead, distNeck), distBody);\n" +
+            "      // Tight sharp core (<0.86) and smooth outer background (>1.42)\n" +
+            "      float baseMask = smoothstep(0.84, 1.44, geoDist);\n" +
+            "      // Real-time Edge-Aware Color-Affinity Refinement inside the transition band\n" +
+            "      if (baseMask > 0.04 && baseMask < 0.96) {\n" +
+            "        vec2 uvFace = clamp(uSubjectRect.xy, vec2(0.05), vec2(0.95));\n" +
+            "        vec2 uvHair = clamp(vec2(uSubjectRect.x, uSubjectRect.y + uSubjectRect.w * 0.72), vec2(0.05), vec2(0.95));\n" +
+            "        vec2 uvTorso = clamp(vec2(uSubjectRect.x, uSubjectRect.y - uSubjectRect.w * 1.90), vec2(0.05), vec2(0.95));\n" +
+            "        vec3 cFace = texture2D(uBokehTex, uvFace).rgb;\n" +
+            "        vec3 cHair = texture2D(uBokehTex, uvHair).rgb;\n" +
+            "        vec3 cTorso = texture2D(uBokehTex, uvTorso).rgb;\n" +
+            "        float dCol = min(length(col.rgb - cFace), min(length(col.rgb - cHair), length(col.rgb - cTorso)));\n" +
+            "        // Pixels similar to subject stay sharp; high-contrast background pixels drop sharply into blur\n" +
+            "        float fgAffinity = 1.0 - smoothstep(0.14, 0.42, dCol);\n" +
+            "        baseMask = clamp(baseMask + (0.45 - fgAffinity) * 0.65 * (1.0 - abs(baseMask - 0.5) * 2.0), 0.0, 1.0);\n" +
+            "      }\n" +
+            "      blurMask = baseMask;\n" +
             "    } else {\n" +
-            "      float dy = abs(vScreenUv.y - uSubjectRect.y) / max(0.16, uSubjectRect.w * 1.35);\n" +
-            "      float dx = abs(vScreenUv.x - uSubjectRect.x) / max(0.24, uSubjectRect.z * 1.90);\n" +
-            "      float planeDist = max(dy, length(vec2(dx * 0.72, dy)));\n" +
-            "      blurMask = smoothstep(0.68, 2.05, planeDist);\n" +
+            "      // Rack-focus tapped object plane with color-affinity edge preservation\n" +
+            "      vec2 objRad = max(vec2(0.20, 0.16), vec2(uSubjectRect.z * 1.45, uSubjectRect.w * 1.35));\n" +
+            "      float geoDist = length((vScreenUv - uSubjectRect.xy) / objRad);\n" +
+            "      float baseMask = smoothstep(0.76, 1.55, geoDist);\n" +
+            "      if (baseMask > 0.04 && baseMask < 0.96) {\n" +
+            "        vec3 cObj = texture2D(uBokehTex, clamp(uSubjectRect.xy, vec2(0.05), vec2(0.95))).rgb;\n" +
+            "        float fgAffinity = 1.0 - smoothstep(0.15, 0.45, length(col.rgb - cObj));\n" +
+            "        baseMask = clamp(baseMask + (0.42 - fgAffinity) * 0.58 * (1.0 - abs(baseMask - 0.5) * 2.0), 0.0, 1.0);\n" +
+            "      }\n" +
+            "      blurMask = baseMask;\n" +
             "    }\n" +
             "    blurMask = clamp(blurMask * blurMask * (3.0 - 2.0 * blurMask) * uBokehStrength, 0.0, 1.0);\n" +
             "    if (blurMask > 0.005) {\n" +
@@ -815,16 +846,11 @@ public class GlVideoEngine {
     }
 
     /**
-     * Subtle real-time GL zoom bridge between 30Hz Camera2 ISP zoom steps and 60fps Choreographer target,
-     * eliminating micro-stutter & FOV pops during continuous zoom or lens transitions.
+     * Keep live matrix at 1.0x during normal zoom so Camera2's native CONTROL_ZOOM_RATIO
+     * never fights GPU scaling across the 2-3 frame ISP pipeline latency (eliminates zoom twitching).
      */
     private float computeLiveMicroZoomScale() {
-        if (waitingForNewLensFrame) return 1.0f;
-        float ispZ = appliedIspGlobalZoom;
-        if (ispZ <= 0.4f) return 1.0f;
-        float ratio = liveGlobalZoom / ispZ;
-        // Clamp to subtle positive zoom-in bridge (1.0 .. 1.38) so edges never expose blank borders
-        return Math.max(1.0f, Math.min(1.38f, ratio));
+        return 1.0f;
     }
 
     private void buildMatrices(int outW, int outH, boolean mirrorX) {

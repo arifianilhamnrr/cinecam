@@ -25,15 +25,17 @@ import id.ginkgo.cinezoom.model.AppSettings;
 
 /**
  * Authentic iOS 27 Liquid Glass Settings Overlay Sheet:
- * - Floats directly over the live camera SurfaceView so GlVideoEngine renders real-time
- *   refractive, frosted, tilt-specular Liquid Glass behind the panel!
- * - Includes the signature iOS 27 Liquid Glass Transparency Slider (Ultraclear <-> Tinted)
- * - Grouped translucent glass cards, live Ginkgo Optics emblem badge, and custom crash log viewer.
+ * - Pure live OpenGL ES Liquid Glass refraction behind sheetCard (zero opaque scrim blocking GL glass!).
+ * - Clean safe-area framing with zero camera UI bleed-through.
+ * - Includes: Liquid Glass Transparency Slider, Photo Timer (OFF/3s/5s/10s), Photo Aspect Ratio (4:3/16:9/1:1),
+ *   Volume Button Shutter, Video & Lens, Composition & Focus, Ginkgo Watermark, and Hardware Info.
  */
 public class SettingsGlassSheet extends FrameLayout {
 
     public interface Callbacks {
         void onLiquidGlassTintChanged(float tintLevel);
+        void onTimerChanged(int seconds);
+        void onAspectRatioChanged(int aspect);
         void onGridToggled(boolean enabled);
         void onLevelerToggled(boolean enabled);
         void onWatermarkToggled(boolean enabled);
@@ -48,7 +50,8 @@ public class SettingsGlassSheet extends FrameLayout {
     private final LinearLayout sheetCard;
     private final List<LinearLayout> groupCards = new ArrayList<>();
     private final TextView glassModeLabel;
-    private final LinearLayout contentStack;
+    private final TextView[] timerBtns = new TextView[4];
+    private final TextView[] aspectBtns = new TextView[3];
     private TextView crashBtn;
 
     public SettingsGlassSheet(Context context, AppSettings settings, String versionName,
@@ -60,22 +63,22 @@ public class SettingsGlassSheet extends FrameLayout {
         float d = getResources().getDisplayMetrics().density;
         float tint = settings.getLiquidGlassTint();
 
-        // Subtle dark scrim behind floating glass sheet; tap outside to close
-        setBackgroundColor(0x66000000);
+        // Keep root transparent so GL Liquid Glass behind sheetCard stays crystal-clear & refractive!
+        setBackgroundColor(Color.TRANSPARENT);
         setClickable(true);
         setOnClickListener(v -> dismiss());
 
-        // Main floating iOS 27 Liquid Glass card (transparent fill — GL shader draws real glass behind!)
+        // Main floating iOS 27 Liquid Glass sheet — GL shader renders the real optical glass behind this rect!
         sheetCard = new LinearLayout(context);
         sheetCard.setOrientation(LinearLayout.VERTICAL);
-        sheetCard.setPadding(dp(16), dp(10), dp(16), dp(16));
-        sheetCard.setBackground(LiquidGlassDrawable.card(d, 28f, tint * 0.45f));
-        sheetCard.setClickable(true); // prevent clicks inside card from dismissing
+        sheetCard.setPadding(dp(16), dp(10), dp(16), dp(14));
+        sheetCard.setBackgroundColor(Color.TRANSPARENT);
+        sheetCard.setClickable(true);
 
         // 1. iOS Top Grabber Pill
         View grabber = new View(context);
         GradientDrawable grabBg = new GradientDrawable();
-        grabBg.setColor(0x55FFFFFF);
+        grabBg.setColor(0x5AFFFFFF);
         grabBg.setCornerRadius(dp(3));
         grabber.setBackground(grabBg);
         LinearLayout.LayoutParams grabLp = new LinearLayout.LayoutParams(dp(40), dp(4));
@@ -83,7 +86,7 @@ public class SettingsGlassSheet extends FrameLayout {
         grabLp.bottomMargin = dp(10);
         sheetCard.addView(grabber, grabLp);
 
-        // 2. Header Row: Ginkgo Optics Logo + Title + Version + Circular Glass Done Button
+        // 2. Header Row: Ginkgo Optics Logo + Title + Version + Liquid Glass Done Button
         LinearLayout header = new LinearLayout(context);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
@@ -99,7 +102,7 @@ public class SettingsGlassSheet extends FrameLayout {
                 PhotoPostProcessor.drawGinkgoOpticsLogo(canvas, getWidth() * 0.5f, getHeight() * 0.5f, r);
             }
         };
-        LinearLayout.LayoutParams embLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+        LinearLayout.LayoutParams embLp = new LinearLayout.LayoutParams(dp(36), dp(36));
         embLp.rightMargin = dp(10);
         header.addView(ginkgoEmblem, embLp);
 
@@ -116,7 +119,7 @@ public class SettingsGlassSheet extends FrameLayout {
 
         TextView subTv = new TextView(context);
         subTv.setText("CineZoom v" + versionName + "  ·  Ginkgo Optics");
-        subTv.setTextColor(0xB3FFFFFF);
+        subTv.setTextColor(0xB8FFFFFF);
         subTv.setTextSize(11.5f);
         titleCol.addView(subTv);
         header.addView(titleCol);
@@ -127,7 +130,7 @@ public class SettingsGlassSheet extends FrameLayout {
         closeBtn.setTextSize(12.5f);
         closeBtn.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
         closeBtn.setGravity(Gravity.CENTER);
-        closeBtn.setPadding(dp(14), dp(7), dp(14), dp(7));
+        closeBtn.setPadding(dp(16), dp(8), dp(16), dp(8));
         closeBtn.setBackground(LiquidGlassDrawable.pill(d, false, true));
         closeBtn.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
@@ -139,10 +142,12 @@ public class SettingsGlassSheet extends FrameLayout {
         // 3. Scrollable Grouped iOS 27 Glass Cards
         ScrollView scroll = new ScrollView(context);
         scroll.setVerticalScrollBarEnabled(false);
-        contentStack = new LinearLayout(context);
+        scroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+        LinearLayout contentStack = new LinearLayout(context);
         contentStack.setOrientation(LinearLayout.VERTICAL);
+        contentStack.setPadding(0, 0, 0, dp(8));
 
-        // --- Group A: iOS 27 Liquid Glass Appearance (Transparency Slider) ---
+        // --- Group A: iOS 27 Liquid Glass Appearance ---
         addSectionTitle(contentStack, "TAMPILAN LIQUID GLASS (iOS 27)");
         LinearLayout glassGroup = createGroupCard(d, tint);
         LinearLayout sliderHeader = new LinearLayout(context);
@@ -189,30 +194,73 @@ public class SettingsGlassSheet extends FrameLayout {
 
         LinearLayout endsRow = new LinearLayout(context);
         endsRow.setOrientation(LinearLayout.HORIZONTAL);
-        TextView leftEnd = new TextView(context);
-        leftEnd.setText("Ultraclear");
-        leftEnd.setTextColor(0x99FFFFFF);
-        leftEnd.setTextSize(10.5f);
-        leftEnd.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        TextView midEnd = new TextView(context);
-        midEnd.setText("Default");
-        midEnd.setTextColor(0x99FFFFFF);
-        midEnd.setTextSize(10.5f);
-        midEnd.setGravity(Gravity.CENTER);
-        midEnd.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        TextView rightEnd = new TextView(context);
-        rightEnd.setText("Tinted");
-        rightEnd.setTextColor(0x99FFFFFF);
-        rightEnd.setTextSize(10.5f);
-        rightEnd.setGravity(Gravity.END);
-        rightEnd.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        endsRow.addView(leftEnd);
-        endsRow.addView(midEnd);
-        endsRow.addView(rightEnd);
+        String[] endLabels = {"Ultraclear", "Default", "Tinted"};
+        int[] endGravs = {Gravity.START, Gravity.CENTER, Gravity.END};
+        for (int i = 0; i < 3; i++) {
+            TextView tv = new TextView(context);
+            tv.setText(endLabels[i]);
+            tv.setTextColor(0x99FFFFFF);
+            tv.setTextSize(10.5f);
+            tv.setGravity(endGravs[i]);
+            tv.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            endsRow.addView(tv);
+        }
         glassGroup.addView(endsRow);
         contentStack.addView(glassGroup);
 
-        // --- Group B: Video & Lens Pipeline ---
+        // --- Group B: Pengambilan Gambar (Timer, Rasio Aspek, Volume Shutter) ---
+        addSectionTitle(contentStack, "PENGAMBILAN GAMBAR");
+        LinearLayout capGroup = createGroupCard(d, tint);
+
+        // Timer segmented selector
+        addInlineLabel(capGroup, "Timer Foto");
+        LinearLayout timerRow = new LinearLayout(context);
+        timerRow.setOrientation(LinearLayout.HORIZONTAL);
+        int[] timerVals = {0, 3, 5, 10};
+        String[] timerNames = {"OFF", "3s", "5s", "10s"};
+        for (int i = 0; i < 4; i++) {
+            final int sec = timerVals[i];
+            TextView b = makeUniformSegBtn(timerNames[i]);
+            b.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                settings.setPhotoTimerSeconds(sec);
+                updateTimerHighlights();
+                if (callbacks != null) callbacks.onTimerChanged(sec);
+            });
+            timerBtns[i] = b;
+            timerRow.addView(b);
+        }
+        capGroup.addView(timerRow);
+        addDivider(capGroup);
+
+        // Photo Aspect Ratio segmented selector
+        addInlineLabel(capGroup, "Rasio Aspek Foto");
+        LinearLayout aspectRow = new LinearLayout(context);
+        aspectRow.setOrientation(LinearLayout.HORIZONTAL);
+        int[] aspectVals = {AppSettings.ASPECT_4_3, AppSettings.ASPECT_16_9, AppSettings.ASPECT_1_1};
+        String[] aspectNames = {"4:3", "16:9", "1:1"};
+        for (int i = 0; i < 3; i++) {
+            final int asp = aspectVals[i];
+            TextView b = makeUniformSegBtn(aspectNames[i]);
+            b.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                settings.setPhotoAspectRatio(asp);
+                updateAspectHighlights();
+                if (callbacks != null) callbacks.onAspectRatioChanged(asp);
+            });
+            aspectBtns[i] = b;
+            aspectRow.addView(b);
+        }
+        capGroup.addView(aspectRow);
+        addDivider(capGroup);
+
+        addSwitchRow(capGroup, "Foto / Rekam dengan Tombol Volume",
+                "Tekan Volume Atas atau Bawah sebagai tombol shutter",
+                settings.isVolumeShutterEnabled(),
+                checked -> settings.setVolumeShutterEnabled(checked), false);
+        contentStack.addView(capGroup);
+
+        // --- Group C: Video & Lens Pipeline ---
         addSectionTitle(contentStack, "VIDEO & LENSA");
         LinearLayout vidGroup = createGroupCard(d, tint);
         addSwitchRow(vidGroup, "Auto-Switch 0.6x ↔ 1x saat rekam",
@@ -225,7 +273,7 @@ public class SettingsGlassSheet extends FrameLayout {
                 checked -> settings.setVideoCodec(checked ? AppSettings.CODEC_HEVC : AppSettings.CODEC_H264), false);
         contentStack.addView(vidGroup);
 
-        // --- Group C: Composition & Focus ---
+        // --- Group D: Composition & Focus ---
         addSectionTitle(contentStack, "KOMPOSISI & FOKUS");
         LinearLayout compGroup = createGroupCard(d, tint);
         addSwitchRow(compGroup, "Grid 3×3",
@@ -248,11 +296,11 @@ public class SettingsGlassSheet extends FrameLayout {
                 checked -> settings.setFocusPeakingEnabled(checked), false);
         contentStack.addView(compGroup);
 
-        // --- Group D: Photo & Ginkgo Watermark ---
+        // --- Group E: Photo & Ginkgo Watermark ---
         addSectionTitle(contentStack, "FOTO & WATERMARK GINKGO");
         LinearLayout photoGroup = createGroupCard(d, tint);
         addSwitchRow(photoGroup, "Watermark Frame Ginkgo Optics",
-                "Bingkai putih klasik + emblem daun Ginkgo + metadata EXIF",
+                "Bingkai putih + logo daun Ginkgo + metadata EXIF",
                 settings.isLeicaWatermarkEnabled(),
                 checked -> {
                     settings.setLeicaWatermarkEnabled(checked);
@@ -276,7 +324,7 @@ public class SettingsGlassSheet extends FrameLayout {
         }
         contentStack.addView(photoGroup);
 
-        // --- Group E: Hardware Telemetry & Diagnostics ---
+        // --- Group F: Hardware Telemetry & Diagnostics ---
         addSectionTitle(contentStack, "PERANGKAT & DIAGNOSTIK");
         LinearLayout infoGroup = createGroupCard(d, tint);
         TextView hwInfo = new TextView(context);
@@ -313,40 +361,90 @@ public class SettingsGlassSheet extends FrameLayout {
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
         sheetCard.addView(scroll, scLp);
 
-        int maxSheetH = Math.round(getResources().getDisplayMetrics().heightPixels * 0.78f);
+        // Clean full-height framed glass card with balanced top & bottom safe margins
         FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, maxSheetH, Gravity.BOTTOM);
-        cardLp.setMargins(dp(12), dp(36), dp(12), dp(18));
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
+        cardLp.setMargins(dp(14), dp(48), dp(14), dp(24));
         addView(sheetCard, cardLp);
+
+        updateTimerHighlights();
+        updateAspectHighlights();
     }
 
     public View getGlassCardView() {
         return sheetCard;
     }
 
-    public void showAnimated() {
+    public void showAnimated(Runnable onFrameSync) {
         setVisibility(View.VISIBLE);
         setAlpha(0f);
-        sheetCard.setTranslationY(dp(42));
-        animate().alpha(1f).setDuration(200).start();
-        sheetCard.animate().translationY(0f).setDuration(240).start();
+        sheetCard.setTranslationY(dp(28));
+        animate().alpha(1f).setDuration(190).start();
+        sheetCard.animate()
+                .translationY(0f)
+                .setDuration(220)
+                .setUpdateListener(a -> {
+                    if (onFrameSync != null) onFrameSync.run();
+                })
+                .withEndAction(() -> {
+                    if (onFrameSync != null) onFrameSync.run();
+                })
+                .start();
     }
 
     public void dismiss() {
         if (getVisibility() != View.VISIBLE) return;
-        animate().alpha(0f).setDuration(160).withEndAction(() -> {
+        animate().alpha(0f).setDuration(150).withEndAction(() -> {
             setVisibility(View.GONE);
             if (callbacks != null) callbacks.onDismissed();
         }).start();
-        sheetCard.animate().translationY(dp(36)).setDuration(160).start();
+        sheetCard.animate().translationY(dp(24)).setDuration(150).start();
+    }
+
+    private void updateTimerHighlights() {
+        float d = getResources().getDisplayMetrics().density;
+        float tint = settings.getLiquidGlassTint();
+        int cur = settings.getPhotoTimerSeconds();
+        int[] vals = {0, 3, 5, 10};
+        for (int i = 0; i < timerBtns.length; i++) {
+            boolean active = (vals[i] == cur);
+            timerBtns[i].setTextColor(active ? 0xFFFFD60A : 0xDDFFFFFF);
+            timerBtns[i].setBackground(LiquidGlassDrawable.pill(d, active, active, tint));
+        }
+    }
+
+    private void updateAspectHighlights() {
+        float d = getResources().getDisplayMetrics().density;
+        float tint = settings.getLiquidGlassTint();
+        int cur = settings.getPhotoAspectRatio();
+        int[] vals = {AppSettings.ASPECT_4_3, AppSettings.ASPECT_16_9, AppSettings.ASPECT_1_1};
+        for (int i = 0; i < aspectBtns.length; i++) {
+            boolean active = (vals[i] == cur);
+            aspectBtns[i].setTextColor(active ? 0xFFFFD60A : 0xDDFFFFFF);
+            aspectBtns[i].setBackground(LiquidGlassDrawable.pill(d, active, active, tint));
+        }
+    }
+
+    private TextView makeUniformSegBtn(String label) {
+        TextView tv = new TextView(getContext());
+        tv.setText(label);
+        tv.setTextSize(12f);
+        tv.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        tv.setGravity(Gravity.CENTER);
+        tv.setSingleLine(true);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(34), 1f);
+        lp.setMargins(dp(3), dp(4), dp(3), dp(2));
+        tv.setLayoutParams(lp);
+        return tv;
     }
 
     private void refreshCardTint(float tint) {
         float d = getResources().getDisplayMetrics().density;
-        sheetCard.setBackground(LiquidGlassDrawable.card(d, 28f, tint * 0.45f));
         for (LinearLayout card : groupCards) {
             card.setBackground(LiquidGlassDrawable.sheetGroup(d, 18f, tint));
         }
+        updateTimerHighlights();
+        updateAspectHighlights();
     }
 
     private LinearLayout createGroupCard(float density, float tint) {
@@ -373,12 +471,32 @@ public class SettingsGlassSheet extends FrameLayout {
         parent.addView(tv);
     }
 
+    private void addInlineLabel(LinearLayout parent, String text) {
+        TextView tv = new TextView(getContext());
+        tv.setText(text);
+        tv.setTextColor(Color.WHITE);
+        tv.setTextSize(13.5f);
+        tv.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        tv.setPadding(dp(2), dp(2), dp(2), dp(4));
+        parent.addView(tv);
+    }
+
+    private void addDivider(LinearLayout parent) {
+        View div = new View(getContext());
+        div.setBackgroundColor(0x22FFFFFF);
+        LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, dp(0.7f)));
+        dLp.topMargin = dp(8);
+        dLp.bottomMargin = dp(8);
+        parent.addView(div, dLp);
+    }
+
     private void addSwitchRow(LinearLayout parent, String title, String subtitle,
-                              boolean initial, Consumer<Boolean> onToggle, boolean addDivider) {
+                              boolean initial, Consumer<Boolean> onToggle, boolean withDivider) {
         LinearLayout row = new LinearLayout(getContext());
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, dp(6), 0, dp(6));
+        row.setPadding(0, dp(4), 0, dp(4));
 
         LinearLayout texts = new LinearLayout(getContext());
         texts.setOrientation(LinearLayout.VERTICAL);
@@ -417,14 +535,8 @@ public class SettingsGlassSheet extends FrameLayout {
         row.addView(sw);
         parent.addView(row);
 
-        if (addDivider) {
-            View div = new View(getContext());
-            div.setBackgroundColor(0x22FFFFFF);
-            LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, dp(0.7f)));
-            dLp.topMargin = dp(4);
-            dLp.bottomMargin = dp(4);
-            parent.addView(div, dLp);
+        if (withDivider) {
+            addDivider(parent);
         }
     }
 

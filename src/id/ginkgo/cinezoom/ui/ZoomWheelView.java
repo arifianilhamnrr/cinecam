@@ -135,9 +135,9 @@ public class ZoomWheelView extends View {
         this.minZoom = hasUltrawide ? uwBase : 1.0f;
         this.maxZoom = Math.max(2.0f, maxZ);
         if (hasUltrawide) {
-            this.presets = new float[]{uwBase, 1.0f, 2.0f, 5.0f};
+            this.presets = new float[]{uwBase, 1.0f, 2.0f};
         } else {
-            this.presets = new float[]{1.0f, 2.0f, 3.0f, 5.0f};
+            this.presets = new float[]{1.0f, 2.0f};
         }
         invalidate();
     }
@@ -314,9 +314,12 @@ public class ZoomWheelView extends View {
                     float nextProg = Math.max(0f, Math.min(1f, startProgress - (dx / spanPx)));
                     float nextZoom = progressToZoom(nextProg);
                     checkHapticTick(nextProg);
-                    currentZoom = nextZoom;
-                    if (listener != null) listener.onWheelDraggedToZoom(nextZoom);
-                    invalidate();
+                    if (listener != null) {
+                        listener.onWheelDraggedToZoom(nextZoom);
+                    } else {
+                        currentZoom = nextZoom;
+                        invalidate();
+                    }
                 }
                 return true;
 

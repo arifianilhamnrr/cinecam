@@ -381,7 +381,7 @@ public class GalleryActivity extends Activity {
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception e) {
-            return "0.1.0";
+            return "0.2.0";
         }
     }
 
