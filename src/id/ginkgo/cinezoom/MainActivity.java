@@ -848,7 +848,8 @@ public class MainActivity extends Activity implements CameraController.Callback,
         }
 
         int playbackFps = getEffectiveVideoFps();
-        int orientHint = (deviceRotationDeg == 90 || deviceRotationDeg == 270) ? deviceRotationDeg : 0;
+        // Listener degrees are device rotation; muxer hint must rotate content the opposite way.
+        int orientHint = (deviceRotationDeg == 90 || deviceRotationDeg == 270) ? (360 - deviceRotationDeg) : 0;
         boolean wantAudio = !isSlowMoMode && !isTimeLapseMode
                 && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
 
@@ -2639,7 +2640,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception e) {
-            return "0.8.2";
+            return "0.8.3";
         }
     }
 
