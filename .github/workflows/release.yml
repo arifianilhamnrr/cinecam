@@ -1,0 +1,154 @@
+name: Build & Publish APK Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and attach APK to (e.g. v0.1.0)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-release-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Ensure Android SDK 34 & Build-Tools 35.0.0
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "ANDROID_SDK=$SDK_ROOT" >> "$GITHUB_ENV"
+          if [ ! -f "$SDK_ROOT/platforms/android-34/android.jar" ] || [ ! -d "$SDK_ROOT/build-tools/35.0.0" ]; then
+            yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+              "platforms;android-34" \
+              "build-tools;35.0.0"
+          fi
+
+      - name: Resolve version tag
+        id: meta
+        run: |
+          if [ -n "${{ github.event.inputs.tag }}" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            VER=$(grep -oP 'android:versionName="\K[^"]+' AndroidManifest.xml)
+            TAG="v${VER:-0.1.0}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Building release APK for tag: $TAG"
+
+      - name: Build & sign APK (Zero-Gradle)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.KEY_PASS }}
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_SDK/build-tools/35.0.0:$PATH"
+          ANDROID_JAR="$ANDROID_SDK/platforms/android-34/android.jar"
+          BUILD_DIR="$PWD/build"
+          KEYSTORE="$BUILD_DIR/release.keystore"
+          TAG="${{ steps.meta.outputs.tag }}"
+          APK_RELEASE="$BUILD_DIR/CineZoom-${TAG}-release.apk"
+
+          rm -rf "$BUILD_DIR"
+          mkdir -p "$BUILD_DIR/res_compiled" "$BUILD_DIR/gen" "$BUILD_DIR/classes" "$BUILD_DIR/dex"
+
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE"
+            KS_PASS="${KEYSTORE_PASS}"
+            K_ALIAS="${KEY_ALIAS}"
+            K_PASS="${KEY_PASS}"
+          else
+            KS_PASS="android"
+            K_ALIAS="cinezoom"
+            K_PASS="android"
+            keytool -genkeypair -noprompt \
+              -keystore "$KEYSTORE" \
+              -storepass "$KS_PASS" \
+              -alias "$K_ALIAS" \
+              -keypass "$K_PASS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=CineZoom Ginkgo Optics,O=Ginkgo,C=ID"
+          fi
+
+          echo "[1/5] Compiling resources (aapt2)..."
+          aapt2 compile --dir res -o "$BUILD_DIR/res_compiled/resources.zip"
+
+          echo "[2/5] Linking resources & generating R.java..."
+          aapt2 link \
+            -o "$BUILD_DIR/unaligned.apk" \
+            -I "$ANDROID_JAR" \
+            --manifest AndroidManifest.xml \
+            --java "$BUILD_DIR/gen" \
+            --min-sdk-version 30 \
+            --target-sdk-version 34 \
+            --auto-add-overlay \
+            "$BUILD_DIR/res_compiled/resources.zip"
+
+          echo "[3/5] Compiling Java sources..."
+          mapfile -t JAVA_FILES < <(find src "$BUILD_DIR/gen" -name "*.java" | sort)
+          javac \
+            -source 11 -target 11 \
+            -encoding UTF-8 \
+            -Xlint:deprecation \
+            -Xlint:-options \
+            -cp "$ANDROID_JAR" \
+            -d "$BUILD_DIR/classes" \
+            "${JAVA_FILES[@]}"
+
+          echo "[4/5] Converting bytecode to DEX (d8)..."
+          mapfile -t CLASS_FILES < <(find "$BUILD_DIR/classes" -name "*.class" | sort)
+          d8 --release --min-api 30 --lib "$ANDROID_JAR" --output "$BUILD_DIR/dex" "${CLASS_FILES[@]}"
+
+          echo "[5/5] Packaging, aligning & signing APK..."
+          cp "$BUILD_DIR/unaligned.apk" "$BUILD_DIR/unsigned.apk"
+          (cd "$BUILD_DIR/dex" && zip -q -j "$BUILD_DIR/unsigned.apk" classes*.dex)
+          zipalign -p -f 4 "$BUILD_DIR/unsigned.apk" "$BUILD_DIR/aligned.apk"
+
+          apksigner sign \
+            --ks "$KEYSTORE" \
+            --ks-pass "pass:$KS_PASS" \
+            --key-pass "pass:$K_PASS" \
+            --ks-key-alias "$K_ALIAS" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$APK_RELEASE" \
+            "$BUILD_DIR/aligned.apk"
+
+          apksigner verify --verbose "$APK_RELEASE"
+          (cd "$BUILD_DIR" && sha256sum "$(basename "$APK_RELEASE")" > SHA256SUMS.txt)
+          ls -lh "$APK_RELEASE" "$BUILD_DIR/SHA256SUMS.txt"
+
+      - name: Upload APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          APK_RELEASE="build/CineZoom-${TAG}-release.apk"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_RELEASE" build/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" "$APK_RELEASE" build/SHA256SUMS.txt \
+              --title "CineZoom ${TAG}" \
+              --generate-notes \
+              --latest
+          fi
