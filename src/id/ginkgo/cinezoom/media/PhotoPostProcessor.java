@@ -32,12 +32,13 @@ import java.util.Date;
 import java.util.Locale;
 
 import id.ginkgo.cinezoom.gl.PersonSegmenter;
+import id.ginkgo.cinezoom.lut.LutManager;
 import id.ginkgo.cinezoom.model.AppSettings;
 
 /**
  * High-quality Photo Post-Processor for CineZoom (Ginkgo Optics):
  * 1. Portrait Mode optical background bokeh via real GeoS + Guided-Filter PersonSegmenter (zero blur when empty!).
- * 2. Tuned Leica color profiles (Vibrant, Authentic S-curve + optical vignette, B&W Natural, B&W High Contrast).
+ * 2. Tuned Leica color profiles + 3D Cinema LUT / Dual LUT Stacking (1:1 parity with OpenGL preview & MP4).
  * 3. Custom Ginkgo Optics white frame watermark with bespoke vector Ginkgo leaf + aperture emblem & EXIF telemetry.
  * 4. Safe Scoped-Storage EXIF embedding (writes EXIF in temp file before MediaStore commit + OOM fallback).
  */
@@ -64,6 +65,7 @@ public class PhotoPostProcessor {
         public boolean manualSubjectTapped = false;
 
         public int leicaFilter = AppSettings.LEICA_OFF;
+        public byte[] composedLutRgba = null;
         public boolean leicaWatermark = true;
         public int photoAspectRatio = AppSettings.ASPECT_4_3;
 
@@ -85,6 +87,7 @@ public class PhotoPostProcessor {
             m.isFaceTracked = this.isFaceTracked;
             m.manualSubjectTapped = this.manualSubjectTapped;
             m.leicaFilter = this.leicaFilter;
+            m.composedLutRgba = this.composedLutRgba;
             m.leicaWatermark = this.leicaWatermark;
             m.photoAspectRatio = this.photoAspectRatio;
             return m;
@@ -95,8 +98,10 @@ public class PhotoPostProcessor {
         if (meta == null) meta = new PhotoMeta();
         boolean needsCrop = meta.photoAspectRatio != AppSettings.ASPECT_4_3;
         boolean needsDigitalZoom = meta.digitalCropZoom > 1.02f;
+        boolean hasLut = meta.composedLutRgba != null && meta.composedLutRgba.length >= LutManager.ATLAS_BYTES;
         boolean needsProcessing = meta.portraitBokeh
                 || meta.leicaFilter != AppSettings.LEICA_OFF
+                || hasLut
                 || meta.leicaWatermark
                 || needsCrop
                 || needsDigitalZoom;
@@ -163,6 +168,11 @@ public class PhotoPostProcessor {
             // 2. Leica Color Grading Filter
             if (meta.leicaFilter != AppSettings.LEICA_OFF) {
                 applyLeicaFilter(work, meta.leicaFilter);
+            }
+
+            // 2b. 3D Cinema LUT / Dual LUT Stack (exact trilinear 1:1 match with GL preview & MP4)
+            if (hasLut) {
+                LutManager.applyLutToBitmap(work, meta.composedLutRgba);
             }
 
             // 3. Ginkgo Optics Watermark Frame

@@ -15,6 +15,8 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 
+import id.ginkgo.cinezoom.lut.LutManager;
+
 /**
  * OpenGL ES 2.0 Cinema & Liquid Glass Engine:
  * 1. Persistent Camera2 -> OES SurfaceTexture -> Preview + MediaCodec continuous pipeline
@@ -98,7 +100,7 @@ public class GlVideoEngine {
             "  gl_FragColor = vec4(acc / max(0.001, wSum), 1.0);\n" +
             "}\n";
 
-    // Main camera composition shader (Live + Lens-Swap Crossfade + Real Person-Following Segmentation Bokeh + Leica + Peaking)
+    // Main camera composition shader (Live + Lens-Swap Crossfade + Real Person-Following Segmentation Bokeh + Leica + 3D Cinema LUT + Peaking)
     private static final String FRAGMENT_SHADER_MAIN =
             "#extension GL_OES_EGL_image_external : require\n" +
             "precision mediump float;\n" +
@@ -106,6 +108,8 @@ public class GlVideoEngine {
             "uniform sampler2D uFrozenTex;\n" +
             "uniform sampler2D uBokehTex;\n" +
             "uniform sampler2D uMaskTex;\n" +
+            "uniform sampler2D uLutTex;\n" +
+            "uniform float uLutEnabled;\n" +
             "uniform float uFrozenMix;\n" +
             "uniform float uPeaking;\n" +
             "uniform float uBokehStrength;\n" +
@@ -117,6 +121,18 @@ public class GlVideoEngine {
             "varying vec2 vTexFrozen;\n" +
             "varying vec2 vScreenUv;\n" +
             "float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n" +
+            "vec3 applyLut3D(vec3 c) {\n" +
+            "  vec3 cl = clamp(c, 0.0, 1.0);\n" +
+            "  float blue = cl.b * 31.0;\n" +
+            "  float s0 = floor(blue);\n" +
+            "  float s1 = min(31.0, s0 + 1.0);\n" +
+            "  float frac = blue - s0;\n" +
+            "  float uOff = (cl.r * 31.0 + 0.5) / 1024.0;\n" +
+            "  float v = (cl.g * 31.0 + 0.5) / 32.0;\n" +
+            "  vec3 c0 = texture2D(uLutTex, vec2(s0 / 32.0 + uOff, v)).rgb;\n" +
+            "  vec3 c1 = texture2D(uLutTex, vec2(s1 / 32.0 + uOff, v)).rgb;\n" +
+            "  return mix(c0, c1, frac);\n" +
+            "}\n" +
             "vec3 applyLeicaColor(vec3 c, float mode, vec2 uv) {\n" +
             "  if (mode < 0.5) return c;\n" +
             "  float l = luma(c);\n" +
@@ -169,6 +185,9 @@ public class GlVideoEngine {
             "    }\n" +
             "  }\n" +
             "  col.rgb = applyLeicaColor(col.rgb, uLeicaFilter, uprightUv);\n" +
+            "  if (uLutEnabled > 0.5) {\n" +
+            "    col.rgb = applyLut3D(col.rgb);\n" +
+            "  }\n" +
             "  if (uPeaking > 0.5) {\n" +
             "    float lC = luma(col.rgb);\n" +
             "    float lR = luma(texture2D(uLiveTex, vTexOes + vec2(uTexelStep.x, 0.0)).rgb);\n" +
@@ -328,6 +347,7 @@ public class GlVideoEngine {
     private int fboBlurAId = 0, blurTexAId = 0;
     private int fboBlurBId = 0, blurTexBId = 0;
     private int fboSegId = 0, segTexId = 0, maskTexId = 0;
+    private int lutTexId = 0;
 
     private static final int FROZEN_W = 720, FROZEN_H = 1280;
     private static final int BLUR_W = 360, BLUR_H = 640;
@@ -358,10 +378,15 @@ public class GlVideoEngine {
     private volatile boolean activeLensIsUltrawide = false;
     private volatile float ultrawideBaseZoom = 0.6f;
 
-    // Focus peaking, Leica real-time color grading & iOS 27 Liquid Glass transparency slider
+    // Focus peaking, Leica real-time color grading, 3D Cinema LUT & iOS 27 Liquid Glass transparency slider
     private volatile boolean focusPeakingActive = false;
     private volatile int leicaFilterMode = 0;
     private volatile float liquidGlassTint = 0.50f;
+    private final Object lutLock = new Object();
+    private byte[] pendingLutBytes = null;
+    private volatile boolean lutDirty = false;
+    private volatile boolean lutActive = false;
+    private ByteBuffer lutUploadBuf;
 
     // Real Person-Following Cinematic / Portrait Bokeh state (top-left origin normalized coords)
     private volatile boolean cinematicBokehEnabled = false;
@@ -438,6 +463,7 @@ public class GlVideoEngine {
         quadBuf.position(0);
         segReadBuf = ByteBuffer.allocateDirect(SEG_W * SEG_H * 4).order(ByteOrder.nativeOrder());
         maskUploadBuf = ByteBuffer.allocateDirect(SEG_W * SEG_H * 4).order(ByteOrder.nativeOrder());
+        lutUploadBuf = ByteBuffer.allocateDirect(LutManager.ATLAS_BYTES).order(ByteOrder.nativeOrder());
     }
 
     public void setFallbackFaceListener(FallbackFaceListener listener) {
@@ -677,6 +703,20 @@ public class GlVideoEngine {
 
     public void setLeicaFilter(int filterMode) {
         this.leicaFilterMode = filterMode;
+    }
+
+    public void setComposedLutRgba(byte[] rgba) {
+        synchronized (lutLock) {
+            if (rgba == null || rgba.length < LutManager.ATLAS_BYTES) {
+                pendingLutBytes = null;
+                lutActive = false;
+                lutDirty = false;
+            } else {
+                pendingLutBytes = rgba;
+                lutActive = true;
+                lutDirty = true;
+            }
+        }
     }
 
     public void setCinematicBokeh(boolean enabled, float fStop) {
@@ -919,8 +959,27 @@ public class GlVideoEngine {
                 GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, maskUploadBuf);
     }
 
+    private void uploadPendingLutIfNeeded() {
+        if (!lutDirty || lutTexId == 0) return;
+        byte[] data;
+        synchronized (lutLock) {
+            if (!lutDirty) return;
+            data = pendingLutBytes;
+            lutDirty = false;
+        }
+        if (data == null || data.length < LutManager.ATLAS_BYTES) return;
+        lutUploadBuf.position(0);
+        lutUploadBuf.put(data, 0, LutManager.ATLAS_BYTES);
+        lutUploadBuf.position(0);
+        eglCore.makeDummyCurrent();
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutTexId);
+        GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, LutManager.ATLAS_W, LutManager.ATLAS_H,
+                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, lutUploadBuf);
+    }
+
     private void renderAllOutputs(long nowNs) {
         if (!hasFrame || eglCore == null) return;
+        uploadPendingLutIfNeeded();
 
         float frozenMix = computeFrozenMix();
         GlassShape[] activeGlass = glassShapes;
@@ -1172,6 +1231,8 @@ public class GlVideoEngine {
         int uFrozen = GLES20.glGetUniformLocation(mainProgram, "uFrozenTex");
         int uBokeh = GLES20.glGetUniformLocation(mainProgram, "uBokehTex");
         int uMask = GLES20.glGetUniformLocation(mainProgram, "uMaskTex");
+        int uLut = GLES20.glGetUniformLocation(mainProgram, "uLutTex");
+        int uLutEn = GLES20.glGetUniformLocation(mainProgram, "uLutEnabled");
         int uMix = GLES20.glGetUniformLocation(mainProgram, "uFrozenMix");
         int uPeak = GLES20.glGetUniformLocation(mainProgram, "uPeaking");
         int uBokehStr = GLES20.glGetUniformLocation(mainProgram, "uBokehStrength");
@@ -1195,6 +1256,7 @@ public class GlVideoEngine {
         if (uRot90 >= 0) GLES20.glUniform1f(uRot90, rotateEnc90 ? 1.0f : 0.0f);
         if (uFlipX >= 0) GLES20.glUniform1f(uFlipX, (!isPreview && frontMirrored) ? 1.0f : 0.0f);
         GLES20.glUniform1f(uLeica, (float) leicaFilterMode);
+        if (uLutEn >= 0) GLES20.glUniform1f(uLutEn, (lutActive && lutTexId != 0) ? 1.0f : 0.0f);
         GLES20.glUniform2f(uStep, 1.5f / Math.max(1, w), 1.5f / Math.max(1, h));
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
@@ -1213,6 +1275,12 @@ public class GlVideoEngine {
             GLES20.glActiveTexture(GLES20.GL_TEXTURE3);
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexId);
             GLES20.glUniform1i(uMask, 3);
+        }
+
+        if (uLut >= 0 && lutTexId != 0) {
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE4);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutTexId);
+            GLES20.glUniform1i(uLut, 4);
         }
 
         bindQuad(aPos, aTex);
@@ -1290,8 +1358,8 @@ public class GlVideoEngine {
         blurProgram = createProgram(VERTEX_SHADER, FRAGMENT_SHADER_SEPARABLE_BLUR);
         liquidGlassProgram = createProgram(VERTEX_SHADER, FRAGMENT_SHADER_LIQUID_GLASS);
 
-        int[] tex = new int[7];
-        GLES20.glGenTextures(7, tex, 0);
+        int[] tex = new int[8];
+        GLES20.glGenTextures(8, tex, 0);
         oesTexId = tex[0];
         frozenTexId = tex[1];
         sharpTexId = tex[2];
@@ -1299,6 +1367,7 @@ public class GlVideoEngine {
         blurTexBId = tex[4];
         segTexId = tex[5];
         maskTexId = tex[6];
+        lutTexId = tex[7];
 
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId);
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
@@ -1331,6 +1400,15 @@ public class GlVideoEngine {
         maskUploadBuf.position(0);
         GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, SEG_W, SEG_H, 0,
                 GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, maskUploadBuf);
+
+        // Initialize 1024x32 3D LUT texture strip (GL_LINEAR for exact hardware bilinear RG + shader mix B)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutTexId);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, LutManager.ATLAS_W, LutManager.ATLAS_H, 0,
+                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null);
     }
 
     private void setupFboTexture(int targetFbo, int targetTex, int w, int h) {

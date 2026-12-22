@@ -218,4 +218,40 @@ public class AppSettings {
     public void setPhotoAspectRatio(int aspect) {
         prefs.edit().putInt("photo_aspect_ratio", aspect).apply();
     }
+
+    /** Primary 3D LUT slot ID ("off", "builtin:...", or "custom:file.cube") */
+    public String getLut1Id() {
+        return prefs.getString("lut1_id", "off");
+    }
+
+    public void setLut1Id(String id) {
+        prefs.edit().putString("lut1_id", id != null ? id : "off").apply();
+    }
+
+    /** Primary 3D LUT intensity [0..100] */
+    public int getLut1Intensity() {
+        return prefs.getInt("lut1_intensity", 100);
+    }
+
+    public void setLut1Intensity(int pct) {
+        prefs.edit().putInt("lut1_intensity", Math.max(0, Math.min(100, pct))).apply();
+    }
+
+    /** Secondary stacked 3D LUT slot ID for LUT + LUT ("off", "builtin:...", or "custom:file.cube") */
+    public String getLut2Id() {
+        return prefs.getString("lut2_id", "off");
+    }
+
+    public void setLut2Id(String id) {
+        prefs.edit().putString("lut2_id", id != null ? id : "off").apply();
+    }
+
+    /** Secondary stacked 3D LUT intensity [0..100] */
+    public int getLut2Intensity() {
+        return prefs.getInt("lut2_intensity", 65);
+    }
+
+    public void setLut2Intensity(int pct) {
+        prefs.edit().putInt("lut2_intensity", Math.max(0, Math.min(100, pct))).apply();
+    }
 }

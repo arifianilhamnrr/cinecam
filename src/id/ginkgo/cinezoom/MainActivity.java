@@ -46,11 +46,14 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import id.ginkgo.cinezoom.camera.CameraController;
 import id.ginkgo.cinezoom.camera.LensDiscovery;
 import id.ginkgo.cinezoom.gl.GlVideoEngine;
 import id.ginkgo.cinezoom.gl.GyroStabilizer;
+import id.ginkgo.cinezoom.lut.LutManager;
 import id.ginkgo.cinezoom.media.MediaStoreHelper;
 import id.ginkgo.cinezoom.media.PhotoPostProcessor;
 import id.ginkgo.cinezoom.media.VideoRecorder;
@@ -60,6 +63,7 @@ import id.ginkgo.cinezoom.model.MediaItem;
 import id.ginkgo.cinezoom.ui.FocusOverlayView;
 import id.ginkgo.cinezoom.ui.GridOverlayView;
 import id.ginkgo.cinezoom.ui.LiquidGlassDrawable;
+import id.ginkgo.cinezoom.ui.LutDrawerView;
 import id.ginkgo.cinezoom.ui.ModeSwitcherView;
 import id.ginkgo.cinezoom.ui.ProDrawerView;
 import id.ginkgo.cinezoom.ui.ProRulerSliderView;
@@ -69,9 +73,13 @@ import id.ginkgo.cinezoom.zoom.SmoothZoomController;
 
 public class MainActivity extends Activity implements CameraController.Callback, SmoothZoomController.Listener {
     private static final int REQ_PERMS = 101;
+    private static final int REQ_IMPORT_LUT = 202;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService lutExecutor = Executors.newSingleThreadExecutor();
     private AppSettings settings;
+    private LutManager lutManager;
+    private volatile byte[] activeComposedLutRgba = null;
     private LensDiscovery.DeviceCameraSet cameraSet;
     private GyroStabilizer gyroStabilizer;
     private GlVideoEngine glEngine;
@@ -89,6 +97,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
     private LinearLayout bottomContainer;
     private ZoomWheelView zoomWheel;
     private ProDrawerView proDrawer;
+    private LutDrawerView lutDrawer;
     private ModeSwitcherView modeSwitcher;
     private SettingsGlassSheet settingsSheet;
 
@@ -104,6 +113,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
     private TextView rackFocusBadge;
     private TextView bokehHintBadge;
     private TextView badgeRecTimer, badgeAeAfLock;
+    private TextView btnLut;
     private ImageView btnFlash;
     private ImageView btnSettings;
     private TextView popRes1080, popRes4K, popFps24, popFps30, popFps60, popStabOff, popStabGyro, popStabEis, popSpeedNorm, popSpeedCine;
@@ -141,6 +151,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
     private boolean activeLensIsUltrawide = false;
     private boolean isRecording = false;
     private boolean proVisible = false;
+    private boolean lutDrawerVisible = false;
     private boolean popoverVisible = false;
     private boolean cameraSurfaceReady = false;
 
@@ -204,11 +215,18 @@ public class MainActivity extends Activity implements CameraController.Callback,
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         settings = new AppSettings(this);
+        lutManager = new LutManager(this);
         gyroStabilizer = new GyroStabilizer(this);
         zoomController = new SmoothZoomController(this);
         videoRecorder = new VideoRecorder(this);
 
         buildUi();
+        if (lutDrawer != null) {
+            lutDrawer.setState(lutManager.getAllLuts(),
+                    settings.getLut1Id(), settings.getLut1Intensity(),
+                    settings.getLut2Id(), settings.getLut2Intensity());
+        }
+        applyCurrentLutStack();
         setupGestures();
         setupOrientationListener();
 
@@ -280,6 +298,12 @@ public class MainActivity extends Activity implements CameraController.Callback,
             glEngine = null;
             cameraSurfaceReady = false;
         }
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        lutExecutor.shutdownNow();
     }
 
     @Override
@@ -437,6 +461,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         glEngine.setCinematicBokeh(bokehActive, settings.getCinematicFStop());
         glEngine.setCinematicSubject(lastSubjX, lastSubjY, lastSubjW, lastSubjH, lastSubjIsFace, cinematicManualSubject);
         glEngine.setLeicaFilter(settings.getLeicaFilter());
+        glEngine.setComposedLutRgba(activeComposedLutRgba);
         glEngine.setLiquidGlassTint(settings.getLiquidGlassTint());
         glEngine.setAppliedIspGlobalZoom(initGlobal);
         cameraController.setCinematicMode(bokehActive);
@@ -628,6 +653,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
             meta.isFaceTracked = lastSubjIsFace;
             meta.manualSubjectTapped = cinematicManualSubject;
             meta.leicaFilter = settings.getLeicaFilter();
+            meta.composedLutRgba = activeComposedLutRgba;
             meta.leicaWatermark = settings.isLeicaWatermarkEnabled();
             meta.photoAspectRatio = settings.getPhotoAspectRatio();
             cameraController.capturePhoto(deviceRotationDeg, meta);
@@ -696,6 +722,10 @@ public class MainActivity extends Activity implements CameraController.Callback,
                 proVisible = false;
                 proDrawer.setVisibility(View.GONE);
                 if (glEngine != null) glEngine.setFocusPeakingActive(false);
+            }
+            if (lutDrawerVisible) {
+                lutDrawerVisible = false;
+                if (lutDrawer != null) lutDrawer.setVisibility(View.GONE);
             }
             formatPill.setVisibility(View.INVISIBLE);
             if (topRightRow != null) topRightRow.setVisibility(View.INVISIBLE);
@@ -919,6 +949,26 @@ public class MainActivity extends Activity implements CameraController.Callback,
         apLp.rightMargin = dp(8);
         topRightRow.addView(aperturePill, apLp);
 
+        // 3D Cinema LUT Studio Pill Button (36dp height, shows "LUT" or "LUT+" when stacked)
+        btnLut = new TextView(this);
+        btnLut.setText("LUT");
+        btnLut.setTextColor(Color.WHITE);
+        btnLut.setTextSize(11f);
+        btnLut.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        btnLut.setGravity(Gravity.CENTER);
+        btnLut.setSingleLine(true);
+        btnLut.setPadding(dp(11), 0, dp(11), 0);
+        btnLut.setBackgroundColor(Color.TRANSPARENT);
+        btnLut.setOnClickListener(v -> {
+            if (isRecording) return;
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            toggleLutDrawer();
+        });
+        LinearLayout.LayoutParams lutBtnLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(36));
+        lutBtnLp.rightMargin = dp(8);
+        topRightRow.addView(btnLut, lutBtnLp);
+
         // Circular Flash Button (36dp x 36dp)
         btnFlash = new ImageView(this);
         btnFlash.setImageResource(R.drawable.ic_flash_off);
@@ -1110,6 +1160,47 @@ public class MainActivity extends Activity implements CameraController.Callback,
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         proLp.bottomMargin = dp(8);
         bottomContainer.addView(proDrawer, proLp);
+
+        // Collapsible Floating Liquid Glass 3D Cinema LUT Studio (Import .cube + Dual LUT Stacking)
+        lutDrawer = new LutDrawerView(this, new LutDrawerView.Listener() {
+            @Override
+            public void onLutStackChanged(String lut1Id, int intensity1, String lut2Id, int intensity2) {
+                settings.setLut1Id(lut1Id);
+                settings.setLut1Intensity(intensity1);
+                settings.setLut2Id(lut2Id);
+                settings.setLut2Intensity(intensity2);
+                applyCurrentLutStack();
+                scheduleGlassSync();
+            }
+
+            @Override
+            public void onImportCubeRequested() {
+                launchCubeFilePicker();
+            }
+
+            @Override
+            public void onDeleteCustomLutRequested(LutManager.LutEntry entry) {
+                if (entry == null) return;
+                if (lutManager.deleteCustomLut(entry.id)) {
+                    if (entry.id.equals(settings.getLut1Id())) {
+                        settings.setLut1Id(LutManager.ID_OFF);
+                    }
+                    if (entry.id.equals(settings.getLut2Id())) {
+                        settings.setLut2Id(LutManager.ID_OFF);
+                    }
+                    lutDrawer.setState(lutManager.getAllLuts(),
+                            settings.getLut1Id(), settings.getLut1Intensity(),
+                            settings.getLut2Id(), settings.getLut2Intensity());
+                    applyCurrentLutStack();
+                    Toast.makeText(MainActivity.this, "LUT dihapus: " + entry.name, Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+        lutDrawer.setVisibility(View.GONE);
+        LinearLayout.LayoutParams lutLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lutLp.bottomMargin = dp(8);
+        bottomContainer.addView(lutDrawer, lutLp);
 
         // iOS 27 Floating Liquid Glass Controls Popover (matching approved mockup 1:1!)
         controlsPopover = buildControlsPopover(d);
@@ -1574,6 +1665,10 @@ public class MainActivity extends Activity implements CameraController.Callback,
             proVisible = false;
             proDrawer.setVisibility(View.GONE);
             if (glEngine != null) glEngine.setFocusPeakingActive(false);
+            if (lutDrawerVisible) {
+                lutDrawerVisible = false;
+                if (lutDrawer != null) lutDrawer.setVisibility(View.GONE);
+            }
         }
         controlsPopover.setVisibility(controlsPopoverVisible ? View.VISIBLE : View.GONE);
         updateControlsPopoverState();
@@ -1747,6 +1842,10 @@ public class MainActivity extends Activity implements CameraController.Callback,
                 if (aperturePill != null && aperturePill.getVisibility() == View.VISIBLE) {
                     addViewGlass(list, aperturePill, svX, svY, -1f, 0x44FFD60A);
                 }
+                if (btnLut != null && btnLut.getVisibility() == View.VISIBLE) {
+                    int lutTint = (lutDrawerVisible || isAnyLutActive()) ? 0x44FFD60A : 0x00000000;
+                    addViewGlass(list, btnLut, svX, svY, -1f, lutTint);
+                }
                 int flashTint = settings.getFlashMode() != AppSettings.FLASH_OFF ? 0x44FFD60A : 0x00000000;
                 addViewGlass(list, btnFlash, svX, svY, -1f, flashTint);
                 addViewGlass(list, btnSettings, svX, svY, -1f, 0x00000000);
@@ -1762,6 +1861,9 @@ public class MainActivity extends Activity implements CameraController.Callback,
         if (bottomContainer != null && bottomContainer.getVisibility() == View.VISIBLE) {
             if (proDrawer != null && proDrawer.getVisibility() == View.VISIBLE) {
                 addViewGlass(list, proDrawer, svX, svY, dp(20), 0x00000000);
+            }
+            if (lutDrawer != null && lutDrawer.getVisibility() == View.VISIBLE) {
+                addViewGlass(list, lutDrawer, svX, svY, dp(20), 0x00000000);
             }
             if (controlsPopover != null && controlsPopover.getVisibility() == View.VISIBLE) {
                 addViewGlass(list, controlsPopover, svX, svY, dp(24), 0x00000000);
@@ -1892,7 +1994,119 @@ public class MainActivity extends Activity implements CameraController.Callback,
             controlsPopover.setVisibility(View.GONE);
             changed = true;
         }
-        if (changed) scheduleGlassSync();
+        if (lutDrawerVisible) {
+            lutDrawerVisible = false;
+            if (lutDrawer != null) lutDrawer.setVisibility(View.GONE);
+            changed = true;
+        }
+        if (changed) {
+            updateLutButtonState();
+            scheduleGlassSync();
+        }
+    }
+
+    private boolean isAnyLutActive() {
+        if (settings == null) return false;
+        boolean l1 = !LutManager.ID_OFF.equals(settings.getLut1Id()) && settings.getLut1Intensity() > 0;
+        boolean l2 = !LutManager.ID_OFF.equals(settings.getLut2Id()) && settings.getLut2Intensity() > 0;
+        return l1 || l2;
+    }
+
+    private void updateLutButtonState() {
+        if (btnLut == null || settings == null) return;
+        boolean l1 = !LutManager.ID_OFF.equals(settings.getLut1Id()) && settings.getLut1Intensity() > 0;
+        boolean l2 = !LutManager.ID_OFF.equals(settings.getLut2Id()) && settings.getLut2Intensity() > 0;
+        boolean both = l1 && l2;
+        btnLut.setText(both ? "LUT+" : "LUT");
+        btnLut.setTextColor((l1 || l2 || lutDrawerVisible) ? 0xFFFFD60A : Color.WHITE);
+    }
+
+    private void toggleLutDrawer() {
+        if (popoverVisible) {
+            popoverVisible = false;
+            quickPopover.setVisibility(View.GONE);
+        }
+        if (apertureDrawerVisible) {
+            apertureDrawerVisible = false;
+            apertureDrawer.setVisibility(View.GONE);
+        }
+        if (controlsPopoverVisible) {
+            controlsPopoverVisible = false;
+            controlsPopover.setVisibility(View.GONE);
+        }
+        if (proVisible) {
+            proVisible = false;
+            proDrawer.setVisibility(View.GONE);
+            if (glEngine != null) glEngine.setFocusPeakingActive(false);
+        }
+        lutDrawerVisible = !lutDrawerVisible;
+        if (lutDrawer != null) {
+            if (lutDrawerVisible && lutManager != null) {
+                lutDrawer.setState(lutManager.getAllLuts(),
+                        settings.getLut1Id(), settings.getLut1Intensity(),
+                        settings.getLut2Id(), settings.getLut2Intensity());
+            }
+            lutDrawer.setVisibility(lutDrawerVisible ? View.VISIBLE : View.GONE);
+        }
+        updateLutButtonState();
+        bottomContainer.post(this::syncGlassRectsToGl);
+    }
+
+    private void applyCurrentLutStack() {
+        if (lutManager == null || settings == null) return;
+        final String id1 = settings.getLut1Id();
+        final float a1 = settings.getLut1Intensity() / 100.0f;
+        final String id2 = settings.getLut2Id();
+        final float a2 = settings.getLut2Intensity() / 100.0f;
+        updateLutButtonState();
+        lutExecutor.execute(() -> {
+            byte[] composed = lutManager.composeStackRgba(id1, a1, id2, a2);
+            activeComposedLutRgba = composed;
+            GlVideoEngine eng = glEngine;
+            if (eng != null) {
+                eng.setComposedLutRgba(composed);
+            }
+        });
+    }
+
+    private void launchCubeFilePicker() {
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            startActivityForResult(intent, REQ_IMPORT_LUT);
+        } catch (Exception e) {
+            Toast.makeText(this, "Tidak bisa membuka pemilih file: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_IMPORT_LUT && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            final Uri uri = data.getData();
+            Toast.makeText(this, "Mengimport file .cube...", Toast.LENGTH_SHORT).show();
+            lutExecutor.execute(() -> {
+                try {
+                    LutManager.LutEntry imported = lutManager.importCubeFromUri(uri);
+                    List<LutManager.LutEntry> updatedCatalog = lutManager.getAllLuts();
+                    mainHandler.post(() -> {
+                        if (lutDrawer != null) {
+                            lutDrawerVisible = true;
+                            lutDrawer.setVisibility(View.VISIBLE);
+                            lutDrawer.applyImportedLutToActiveSlot(updatedCatalog, imported.id);
+                            bottomContainer.post(this::syncGlassRectsToGl);
+                        }
+                        Toast.makeText(MainActivity.this,
+                                "LUT diimport: " + imported.name, Toast.LENGTH_SHORT).show();
+                    });
+                } catch (Exception ex) {
+                    mainHandler.post(() -> Toast.makeText(MainActivity.this,
+                            "Gagal import LUT: " + ex.getMessage(), Toast.LENGTH_LONG).show());
+                }
+            });
+        }
     }
 
     private void wireTopActions() {
@@ -1906,6 +2120,11 @@ public class MainActivity extends Activity implements CameraController.Callback,
             if (controlsPopoverVisible) {
                 controlsPopoverVisible = false;
                 controlsPopover.setVisibility(View.GONE);
+            }
+            if (lutDrawerVisible) {
+                lutDrawerVisible = false;
+                if (lutDrawer != null) lutDrawer.setVisibility(View.GONE);
+                updateLutButtonState();
             }
             popoverVisible = !popoverVisible;
             quickPopover.setVisibility(popoverVisible ? View.VISIBLE : View.GONE);
@@ -2175,7 +2394,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
             cancelPhotoTimer();
             return;
         }
-        if (popoverVisible || apertureDrawerVisible || controlsPopoverVisible) {
+        if (popoverVisible || apertureDrawerVisible || controlsPopoverVisible || lutDrawerVisible) {
             hideQuickPopover();
             return;
         }
@@ -2186,7 +2405,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception e) {
-            return "0.4.0";
+            return "0.5.0";
         }
     }
 
@@ -2210,7 +2429,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         gestureDetector = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
             @Override
             public boolean onSingleTapUp(MotionEvent e) {
-                if (popoverVisible || apertureDrawerVisible || controlsPopoverVisible) {
+                if (popoverVisible || apertureDrawerVisible || controlsPopoverVisible || lutDrawerVisible) {
                     hideQuickPopover();
                     return true;
                 }
