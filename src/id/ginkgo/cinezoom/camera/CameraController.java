@@ -55,9 +55,14 @@ public class CameraController {
         void onFirstFrameAfterSwap(float appliedLocalZoom);
         void onIspZoomApplied(CameraProfile profile, float appliedLocalZoom);
         void onCinematicFaceDetected(boolean hasFace, float normX, float normY, float normW, float normH);
+        void onPhotoShutterFired();
         void onPhotoSaved(Uri uri, boolean isRaw);
         void onCameraError(String message);
     }
+
+    private static final int CAPTURE_STATE_IDLE = 0;
+    private static final int CAPTURE_STATE_WAITING_PRECAPTURE_START = 1;
+    private static final int CAPTURE_STATE_WAITING_NON_PRECAPTURE = 2;
 
     private final Context context;
     private final CameraManager cameraManager;
@@ -79,6 +84,14 @@ public class CameraController {
     private Image pendingRawImage;
     private int pendingPhotoOrientation = 90;
     private PhotoPostProcessor.PhotoMeta pendingPhotoMeta = new PhotoPostProcessor.PhotoMeta();
+    private int captureState = CAPTURE_STATE_IDLE;
+    private int precaptureStartFrames = 0;
+    private final Runnable precaptureTimeoutRunnable = () -> {
+        if (captureState != CAPTURE_STATE_IDLE) {
+            Log.w(TAG, "AE precapture timed out, firing still capture");
+            fireStillCaptureNow();
+        }
+    };
     private volatile int lastMeteredIso = 100;
     private volatile long lastMeteredExpNs = 10_000_000L;
     private volatile float lastMeteredAperture = 1.79f;
@@ -184,6 +197,7 @@ public class CameraController {
             this.rawEnabled = raw && profile.supportsRaw;
             this.highRes48Mp = hiRes48 && profile.supportsHighResPhoto();
             this.flashMode = flash;
+            this.torchOn = !isPhotoMode && (flash == AppSettings.FLASH_ON);
             this.expectingFirstFrame = true;
             openCameraInternal(profile);
         });
@@ -385,6 +399,9 @@ public class CameraController {
             if (!photoMode || cameraDevice == null || captureSession == null || jpegReader == null || activeProfile == null) {
                 return;
             }
+            if (captureState != CAPTURE_STATE_IDLE) {
+                return; // Precapture already in flight
+            }
             try {
                 pendingPhotoOrientation = computeJpegOrientation(activeProfile, deviceRotationDeg);
                 pendingPhotoMeta = (postMeta != null) ? postMeta : new PhotoPostProcessor.PhotoMeta();
@@ -400,40 +417,151 @@ public class CameraController {
                     pendingRawImage = null;
                 }
 
-                CaptureRequest.Builder still = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
-                still.addTarget(jpegReader.getSurface());
-                if (rawEnabled && rawReader != null) {
-                    still.addTarget(rawReader.getSurface());
+                boolean useManualExposure = !activeHighSpeedSession
+                        && (manualIso != null || manualShutterNs != null)
+                        && activeProfile.supportsManualSensor;
+                boolean wantFlashPrecapture = activeProfile.supportsFlash
+                        && !useManualExposure
+                        && (flashMode == AppSettings.FLASH_ON || flashMode == AppSettings.FLASH_AUTO)
+                        && previewBuilder != null;
+
+                if (wantFlashPrecapture) {
+                    runAePrecaptureSequence();
+                } else {
+                    fireStillCaptureNow();
                 }
-                configureBuilder(still, true);
-
-                // Maximum ISP Photo Quality (HQ Edge, HQ Noise Reduction, HQ Aberration, HQ Tonemap, HQ Shading!)
-                still.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY);
-                still.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY);
-                still.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY);
-                still.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
-                still.set(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY);
-                still.set(CaptureRequest.JPEG_ORIENTATION, pendingPhotoOrientation);
-                still.set(CaptureRequest.JPEG_QUALITY, (byte) 98);
-
-                captureSession.capture(still.build(), new CameraCaptureSession.CaptureCallback() {
-                    @Override
-                    public void onCaptureCompleted(CameraCaptureSession session, CaptureRequest request, TotalCaptureResult result) {
-                        lastStillResult = result;
-                        Integer isoVal = result.get(CaptureResult.SENSOR_SENSITIVITY);
-                        Long expVal = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
-                        Float apVal = result.get(CaptureResult.LENS_APERTURE);
-                        if (isoVal != null && isoVal > 0) pendingPhotoMeta.iso = isoVal;
-                        if (expVal != null && expVal > 0) pendingPhotoMeta.exposureNs = expVal;
-                        if (apVal != null && apVal > 0f) pendingPhotoMeta.apertureF = apVal;
-                        tryWritePendingRaw();
-                    }
-                }, camHandler);
             } catch (Exception e) {
+                captureState = CAPTURE_STATE_IDLE;
                 Log.e(TAG, "capturePhoto failed", e);
                 if (callback != null) callback.onCameraError("Gagal memotret: " + e.getMessage());
             }
         });
+    }
+
+    /**
+     * Standard Android Camera2 AE precapture sequence required by Qualcomm/Xiaomi HALs
+     * to fire pre-flash metering and trigger the main LED flash strobe on TEMPLATE_STILL_CAPTURE.
+     */
+    private void runAePrecaptureSequence() {
+        if (captureSession == null || previewBuilder == null || camHandler == null) {
+            fireStillCaptureNow();
+            return;
+        }
+        try {
+            captureState = CAPTURE_STATE_WAITING_PRECAPTURE_START;
+            precaptureStartFrames = 0;
+
+            configureBuilder(previewBuilder, false);
+            previewBuilder.set(CaptureRequest.CONTROL_AE_LOCK, false);
+            previewBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
+                    CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START);
+            captureSession.capture(previewBuilder.build(), repeatingCallback, camHandler);
+
+            // Reset trigger back to IDLE and keep repeating stream synced with flash AE mode
+            previewBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
+                    CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE);
+            captureSession.setRepeatingRequest(previewBuilder.build(), repeatingCallback, camHandler);
+
+            camHandler.removeCallbacks(precaptureTimeoutRunnable);
+            camHandler.postDelayed(precaptureTimeoutRunnable, 1500L);
+        } catch (Exception e) {
+            Log.w(TAG, "AE precapture trigger failed, firing still capture directly", e);
+            captureState = CAPTURE_STATE_IDLE;
+            fireStillCaptureNow();
+        }
+    }
+
+    private void processPrecaptureResult(CaptureResult result) {
+        if (captureState == CAPTURE_STATE_IDLE || result == null) return;
+        Integer aeState = result.get(CaptureResult.CONTROL_AE_STATE);
+
+        if (captureState == CAPTURE_STATE_WAITING_PRECAPTURE_START) {
+            precaptureStartFrames++;
+            if (aeState == null) {
+                fireStillCaptureNow();
+            } else if (aeState == CaptureResult.CONTROL_AE_STATE_PRECAPTURE) {
+                captureState = CAPTURE_STATE_WAITING_NON_PRECAPTURE;
+            } else if (aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED) {
+                // Some HALs report FLASH_REQUIRED right before or instead of PRECAPTURE
+                if (precaptureStartFrames >= 4) {
+                    fireStillCaptureNow();
+                }
+            } else if (precaptureStartFrames >= 12) {
+                // Bright scene in FLASH_AUTO (no pre-flash needed) or HAL converged immediately
+                fireStillCaptureNow();
+            }
+        } else if (captureState == CAPTURE_STATE_WAITING_NON_PRECAPTURE) {
+            if (aeState == null || aeState != CaptureResult.CONTROL_AE_STATE_PRECAPTURE) {
+                fireStillCaptureNow();
+            }
+        }
+    }
+
+    private void fireStillCaptureNow() {
+        if (camHandler != null) {
+            camHandler.removeCallbacks(precaptureTimeoutRunnable);
+        }
+        captureState = CAPTURE_STATE_IDLE;
+        if (!photoMode || cameraDevice == null || captureSession == null || jpegReader == null || activeProfile == null) {
+            return;
+        }
+        final boolean didFlashPrecapture = activeProfile.supportsFlash
+                && (flashMode == AppSettings.FLASH_ON || flashMode == AppSettings.FLASH_AUTO);
+        try {
+            CaptureRequest.Builder still = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+            still.addTarget(jpegReader.getSurface());
+            if (rawEnabled && rawReader != null) {
+                still.addTarget(rawReader.getSurface());
+            }
+            configureBuilder(still, true);
+            still.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
+                    CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE);
+
+            // Maximum ISP Photo Quality (HQ Edge, HQ Noise Reduction, HQ Aberration, HQ Tonemap, HQ Shading!)
+            still.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY);
+            still.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY);
+            still.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY);
+            still.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
+            still.set(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY);
+            still.set(CaptureRequest.JPEG_ORIENTATION, pendingPhotoOrientation);
+            still.set(CaptureRequest.JPEG_QUALITY, (byte) 98);
+
+            captureSession.capture(still.build(), new CameraCaptureSession.CaptureCallback() {
+                @Override
+                public void onCaptureStarted(CameraCaptureSession session, CaptureRequest request, long timestamp, long frameNumber) {
+                    if (callback != null) callback.onPhotoShutterFired();
+                }
+
+                @Override
+                public void onCaptureCompleted(CameraCaptureSession session, CaptureRequest request, TotalCaptureResult result) {
+                    lastStillResult = result;
+                    Integer isoVal = result.get(CaptureResult.SENSOR_SENSITIVITY);
+                    Long expVal = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+                    Float apVal = result.get(CaptureResult.LENS_APERTURE);
+                    if (isoVal != null && isoVal > 0) pendingPhotoMeta.iso = isoVal;
+                    if (expVal != null && expVal > 0) pendingPhotoMeta.exposureNs = expVal;
+                    if (apVal != null && apVal > 0f) pendingPhotoMeta.apertureF = apVal;
+                    tryWritePendingRaw();
+
+                    // Cancel precapture & restore clean preview AE after flash capture
+                    if (didFlashPrecapture && captureSession != null && previewBuilder != null) {
+                        try {
+                            configureBuilder(previewBuilder, false);
+                            previewBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
+                                    CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_CANCEL);
+                            captureSession.capture(previewBuilder.build(), null, camHandler);
+                            previewBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
+                                    CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE);
+                            applyRepeatingNow();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+            }, camHandler);
+        } catch (Exception e) {
+            Log.e(TAG, "fireStillCaptureNow failed", e);
+            if (callback != null) callback.onCameraError("Gagal memotret: " + e.getMessage());
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -700,7 +828,14 @@ public class CameraController {
 
     private final CameraCaptureSession.CaptureCallback repeatingCallback = new CameraCaptureSession.CaptureCallback() {
         @Override
+        public void onCaptureProgressed(CameraCaptureSession session, CaptureRequest request, CaptureResult partialResult) {
+            processPrecaptureResult(partialResult);
+        }
+
+        @Override
         public void onCaptureCompleted(CameraCaptureSession session, CaptureRequest request, TotalCaptureResult result) {
+            processPrecaptureResult(result);
+
             Integer isoVal = result.get(CaptureResult.SENSOR_SENSITIVITY);
             Long expVal = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
             Float apVal = result.get(CaptureResult.LENS_APERTURE);
@@ -820,7 +955,7 @@ public class CameraController {
             b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
         }
 
-        // Semi-Pro Exposure (Manual ISO/Shutter OR Auto AE with EV compensation)
+        // Semi-Pro Exposure (Manual ISO/Shutter OR Auto AE with EV compensation & Photo Flash)
         boolean useManualExposure = !activeHighSpeedSession
                 && (manualIso != null || manualShutterNs != null)
                 && activeProfile.supportsManualSensor;
@@ -838,23 +973,31 @@ public class CameraController {
             }
             b.set(CaptureRequest.SENSOR_SENSITIVITY, iso);
             b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs);
+            if (!photoMode && activeProfile.supportsFlash) {
+                b.set(CaptureRequest.FLASH_MODE, torchOn ? CameraMetadata.FLASH_MODE_TORCH : CameraMetadata.FLASH_MODE_OFF);
+            } else if (photoMode && isStillCapture && activeProfile.supportsFlash && flashMode == AppSettings.FLASH_ON) {
+                b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_SINGLE);
+            } else {
+                b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF);
+            }
         } else {
             int aeMode = CameraMetadata.CONTROL_AE_MODE_ON;
-            if (isStillCapture && activeProfile.supportsFlash) {
+            // Apply flash AE mode on BOTH preview repeating & still capture (required by Qualcomm/MIUI Camera2 HAL!)
+            if (photoMode && activeProfile.supportsFlash) {
                 if (flashMode == AppSettings.FLASH_ON) aeMode = CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH;
                 else if (flashMode == AppSettings.FLASH_AUTO) aeMode = CameraMetadata.CONTROL_AE_MODE_ON_AUTO_FLASH;
             }
             b.set(CaptureRequest.CONTROL_AE_MODE, aeMode);
             int clampedEv = Math.max(activeProfile.evRange.getLower(), Math.min(activeProfile.evRange.getUpper(), evIndex));
             b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, clampedEv);
-            b.set(CaptureRequest.CONTROL_AE_LOCK, aeAfLocked);
-        }
+            boolean aeLockForReq = (isStillCapture && aeMode != CameraMetadata.CONTROL_AE_MODE_ON) ? false : aeAfLocked;
+            b.set(CaptureRequest.CONTROL_AE_LOCK, aeLockForReq);
 
-        // Torch for video mode
-        if (!photoMode && activeProfile.supportsFlash) {
-            b.set(CaptureRequest.FLASH_MODE, torchOn ? CameraMetadata.FLASH_MODE_TORCH : CameraMetadata.FLASH_MODE_OFF);
-        } else if (!isStillCapture) {
-            b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF);
+            if (!photoMode && activeProfile.supportsFlash) {
+                b.set(CaptureRequest.FLASH_MODE, torchOn ? CameraMetadata.FLASH_MODE_TORCH : CameraMetadata.FLASH_MODE_OFF);
+            } else if (aeMode == CameraMetadata.CONTROL_AE_MODE_ON) {
+                b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF);
+            }
         }
 
         // Semi-Pro White Balance Kelvin
@@ -884,6 +1027,10 @@ public class CameraController {
     }
 
     private void closeCurrentCameraInternal() {
+        if (camHandler != null) {
+            camHandler.removeCallbacks(precaptureTimeoutRunnable);
+        }
+        captureState = CAPTURE_STATE_IDLE;
         try {
             if (captureSession != null) {
                 captureSession.close();

@@ -279,6 +279,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
     protected void onPause() {
         super.onPause();
         cancelPhotoTimer();
+        endFrontScreenFlash();
         if (isRecording) {
             stopRecordingSync();
         }
@@ -586,6 +587,22 @@ public class MainActivity extends Activity implements CameraController.Callback,
         }
     }
 
+    private boolean frontScreenFlashActive = false;
+    private float prevScreenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
+    private final Runnable endFrontFlashRunnable = this::endFrontScreenFlash;
+
+    @Override
+    public void onPhotoShutterFired() {
+        mainHandler.post(() -> {
+            if (frontScreenFlashActive) {
+                mainHandler.removeCallbacks(endFrontFlashRunnable);
+                mainHandler.postDelayed(endFrontFlashRunnable, 180L);
+            } else {
+                triggerShutterFlash();
+            }
+        });
+    }
+
     @Override
     public void onPhotoSaved(Uri uri, boolean isRaw) {
         mainHandler.post(() -> {
@@ -635,27 +652,68 @@ public class MainActivity extends Activity implements CameraController.Callback,
         }
     }
 
+    private void startFrontScreenFlash() {
+        if (shutterFlashOverlay == null) return;
+        frontScreenFlashActive = true;
+        WindowManager.LayoutParams lp = getWindow().getAttributes();
+        prevScreenBrightness = lp.screenBrightness;
+        lp.screenBrightness = 1.0f;
+        getWindow().setAttributes(lp);
+        shutterFlashOverlay.animate().cancel();
+        shutterFlashOverlay.setBackgroundColor(0xFFFFF8EC);
+        shutterFlashOverlay.setAlpha(0.96f);
+        shutterFlashOverlay.setVisibility(View.VISIBLE);
+        mainHandler.removeCallbacks(endFrontFlashRunnable);
+        mainHandler.postDelayed(endFrontFlashRunnable, 1200L);
+    }
+
+    private void endFrontScreenFlash() {
+        mainHandler.removeCallbacks(endFrontFlashRunnable);
+        if (!frontScreenFlashActive) return;
+        frontScreenFlashActive = false;
+        WindowManager.LayoutParams lp = getWindow().getAttributes();
+        lp.screenBrightness = prevScreenBrightness;
+        getWindow().setAttributes(lp);
+        if (shutterFlashOverlay != null) {
+            shutterFlashOverlay.animate().alpha(0f).setDuration(150).withEndAction(() -> {
+                shutterFlashOverlay.setVisibility(View.GONE);
+                shutterFlashOverlay.setBackgroundColor(Color.WHITE);
+            }).start();
+        }
+    }
+
     private void capturePhotoNow() {
-        triggerShutterFlash();
-        if (cameraController != null) {
-            PhotoPostProcessor.PhotoMeta meta = new PhotoPostProcessor.PhotoMeta();
-            meta.isUltrawide = activeLensIsUltrawide;
-            if (activeLensIsUltrawide && cameraSet != null) {
-                float gz = zoomController.getCurrentGlobalZoom();
-                meta.digitalCropZoom = Math.max(1.0f, gz / Math.max(0.4f, cameraSet.ultrawideZoomLabel));
-            }
-            meta.portraitBokeh = isPortraitMode;
-            meta.portraitFStop = settings.getCinematicFStop();
-            meta.subjectNormX = lastSubjX;
-            meta.subjectNormY = lastSubjY;
-            meta.subjectNormW = lastSubjW;
-            meta.subjectNormH = lastSubjH;
-            meta.isFaceTracked = lastSubjIsFace;
-            meta.manualSubjectTapped = cinematicManualSubject;
-            meta.leicaFilter = settings.getLeicaFilter();
-            meta.composedLutRgba = activeComposedLutRgba;
-            meta.leicaWatermark = settings.isLeicaWatermarkEnabled();
-            meta.photoAspectRatio = settings.getPhotoAspectRatio();
+        if (cameraController == null) return;
+        final PhotoPostProcessor.PhotoMeta meta = new PhotoPostProcessor.PhotoMeta();
+        meta.isUltrawide = activeLensIsUltrawide;
+        if (activeLensIsUltrawide && cameraSet != null) {
+            float gz = zoomController.getCurrentGlobalZoom();
+            meta.digitalCropZoom = Math.max(1.0f, gz / Math.max(0.4f, cameraSet.ultrawideZoomLabel));
+        }
+        meta.portraitBokeh = isPortraitMode;
+        meta.portraitFStop = settings.getCinematicFStop();
+        meta.subjectNormX = lastSubjX;
+        meta.subjectNormY = lastSubjY;
+        meta.subjectNormW = lastSubjW;
+        meta.subjectNormH = lastSubjH;
+        meta.isFaceTracked = lastSubjIsFace;
+        meta.manualSubjectTapped = cinematicManualSubject;
+        meta.leicaFilter = settings.getLeicaFilter();
+        meta.composedLutRgba = activeComposedLutRgba;
+        meta.leicaWatermark = settings.isLeicaWatermarkEnabled();
+        meta.photoAspectRatio = settings.getPhotoAspectRatio();
+
+        if (isFrontCamera && settings.getFlashMode() == AppSettings.FLASH_ON) {
+            startFrontScreenFlash();
+            final int rot = deviceRotationDeg;
+            mainHandler.postDelayed(() -> {
+                if (cameraController != null) {
+                    cameraController.capturePhoto(rot, meta);
+                } else {
+                    endFrontScreenFlash();
+                }
+            }, 260L);
+        } else {
             cameraController.capturePhoto(deviceRotationDeg, meta);
         }
     }
@@ -2405,7 +2463,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception e) {
-            return "0.5.0";
+            return "0.5.1";
         }
     }
 
