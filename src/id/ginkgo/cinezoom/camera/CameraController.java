@@ -237,7 +237,9 @@ public class CameraController {
         if (camHandler == null) return;
         camHandler.post(() -> {
             if (activeProfile == null) return;
-            currentZoomRatio = clampZoomForProfile(activeProfile, ratio);
+            float clamped = clampZoomForProfile(activeProfile, ratio);
+            if (Math.abs(clamped - currentZoomRatio) < 0.002f) return;
+            currentZoomRatio = clamped;
             scheduleRepeatingUpdate();
         });
     }

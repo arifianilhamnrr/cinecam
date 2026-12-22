@@ -450,14 +450,16 @@ public class MainActivity extends Activity implements CameraController.Callback,
             initGlobal = Math.max(1.0f, zoomController.getCurrentGlobalZoom());
         }
         zoomController.snapToZoom(initGlobal);
-        // Keep Ultrawide Camera2 sensor at native 1.0x while GlVideoEngine drives smooth 60fps GPU zoom 0.6x..0.99x!
-        float localZoom = useUw ? 1.0f : Math.max(1.0f, initGlobal);
+        boolean gpuMain = shouldUseGpuZoomOnMain();
+        // Keep Ultrawide (and 4K Main lens!) at steady native 1.0x ISP while GlVideoEngine drives silky 60fps GPU zoom!
+        float localZoom = (useUw || gpuMain) ? 1.0f : Math.max(1.0f, initGlobal);
 
         int stabMode = settings.getStabilizationMode();
         boolean hwEis = !isPhotoMode && !isSlowMoMode && stabMode == AppSettings.STAB_HW_EIS && p.supportsHardwareEis;
         gyroStabilizer.setEisActive(!isPhotoMode && !isSlowMoMode && stabMode == AppSettings.STAB_GYRO_EIS);
         boolean bokehActive = isCinematicMode || isPortraitMode;
         glEngine.setUltrawideZoomState(useUw, cameraSet.ultrawideZoomLabel);
+        glEngine.setGpuZoomForMain(gpuMain);
         glEngine.setLiveGlobalZoom(initGlobal);
         glEngine.setCinematicBokeh(bokehActive, settings.getCinematicFStop());
         glEngine.setCinematicSubject(lastSubjX, lastSubjY, lastSubjW, lastSubjH, lastSubjIsFace, cinematicManualSubject);
@@ -492,6 +494,10 @@ public class MainActivity extends Activity implements CameraController.Callback,
         scheduleGlassSync();
     }
 
+    private boolean shouldUseGpuZoomOnMain() {
+        return !isFrontCamera && !isPhotoMode && isEffective4K();
+    }
+
     // ==================== SmoothZoomController.Listener ====================
 
     @Override
@@ -500,7 +506,9 @@ public class MainActivity extends Activity implements CameraController.Callback,
         if (isFrontCamera || cameraController == null || cameraSet == null) return;
         if (isMacroMode && cameraSet.hasMacroLens()) return;
 
+        boolean gpuMain = shouldUseGpuZoomOnMain();
         if (glEngine != null) {
+            glEngine.setGpuZoomForMain(gpuMain);
             glEngine.setLiveGlobalZoom(globalZoom);
         }
 
@@ -512,10 +520,10 @@ public class MainActivity extends Activity implements CameraController.Callback,
                 glEngine.beginLensTransition(globalZoom, wasUw);
                 glEngine.setUltrawideZoomState(wantUltrawide, cameraSet.ultrawideZoomLabel);
             }
-            // Keep UW at native 1.0x (GPU handles 0.6x..0.99x gradually); Main uses native ISP zoom!
-            cameraController.swapLens(targetProfile, wantUltrawide ? 1.0f : lensZoomRatio);
+            // Keep UW (and 4K Main) at native 1.0x ISP so GPU drives silky 60fps zoom without 4K ISP stutter!
+            cameraController.swapLens(targetProfile, (wantUltrawide || gpuMain) ? 1.0f : lensZoomRatio);
             proDrawer.configureFromProfile(targetProfile);
-        } else if (!activeLensIsUltrawide) {
+        } else if (!activeLensIsUltrawide && !gpuMain) {
             cameraController.setZoomRatio(lensZoomRatio);
         }
     }
@@ -940,7 +948,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         // 5. iOS 27 Top Bar — Single Ultra-Clean Row matching approved mockup
         topArea = new LinearLayout(this);
         topArea.setOrientation(LinearLayout.VERTICAL);
-        topArea.setPadding(dp(16), dp(42), dp(16), dp(8));
+        topArea.setPadding(dp(16), dp(34), dp(16), dp(6));
 
         FrameLayout topBar = new FrameLayout(this);
         topBar.setLayoutParams(new LinearLayout.LayoutParams(
@@ -1015,6 +1023,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         btnLut.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
         btnLut.setGravity(Gravity.CENTER);
         btnLut.setSingleLine(true);
+        btnLut.setMinWidth(dp(44));
         btnLut.setPadding(dp(11), 0, dp(11), 0);
         btnLut.setBackgroundColor(Color.TRANSPARENT);
         btnLut.setOnClickListener(v -> {
@@ -1185,7 +1194,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         bottomContainer = new LinearLayout(this);
         bottomContainer.setOrientation(LinearLayout.VERTICAL);
         bottomContainer.setGravity(Gravity.CENTER_HORIZONTAL);
-        bottomContainer.setPadding(dp(14), dp(4), dp(14), dp(26));
+        bottomContainer.setPadding(dp(14), dp(4), dp(14), dp(16));
         bottomContainer.setBackgroundColor(Color.TRANSPARENT);
 
         // Collapsible Semi-Pro Glass Drawer
@@ -1294,7 +1303,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         LinearLayout.LayoutParams srLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(78));
         srLp.topMargin = dp(4);
-        srLp.bottomMargin = dp(14);
+        srLp.bottomMargin = dp(9);
         shutterRow.setLayoutParams(srLp);
 
         // Left: Rounded-square Gallery Thumbnail
@@ -1945,6 +1954,24 @@ public class MainActivity extends Activity implements CameraController.Callback,
             addViewGlass(list, modeSwitcher, svX, svY, -1f, 0x00000000);
         }
 
+        if (gridOverlay != null) {
+            float topSafe = 0f;
+            if (formatPill != null && formatPill.getHeight() > 0) {
+                float[] fpPos = getUnrotatedPosInRoot(formatPill);
+                topSafe = fpPos[1] - svY + formatPill.getHeight();
+            }
+            float botSafe = 0f;
+            if (zoomWheel != null && zoomWheel.getHeight() > 0) {
+                float[] zwPos = getUnrotatedPosInRoot(zoomWheel);
+                android.graphics.RectF cr = zoomWheel.getCapsuleLocalRect();
+                botSafe = (cr.height() > 4f) ? (zwPos[1] - svY + cr.top) : (zwPos[1] - svY);
+            } else if (shutterBtn != null && shutterBtn.getHeight() > 0) {
+                float[] shPos = getUnrotatedPosInRoot(shutterBtn);
+                botSafe = shPos[1] - svY;
+            }
+            gridOverlay.setVerticalSafeBounds(topSafe, botSafe);
+        }
+
         glEngine.setGlassShapes(list.toArray(new GlVideoEngine.GlassShape[0]));
     }
 
@@ -2463,7 +2490,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception e) {
-            return "0.7.0";
+            return "0.7.1";
         }
     }
 

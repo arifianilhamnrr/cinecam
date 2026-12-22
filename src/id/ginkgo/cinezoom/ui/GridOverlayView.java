@@ -36,6 +36,8 @@ public class GridOverlayView extends View {
 
     private boolean photoFramingActive = false;
     private int photoAspectMode = AppSettings.ASPECT_4_3;
+    private float safeTopPx = 0f;
+    private float safeBotPx = 0f;
 
     public GridOverlayView(Context context) {
         super(context);
@@ -75,6 +77,15 @@ public class GridOverlayView extends View {
             this.photoFramingActive = active;
             this.photoAspectMode = aspectMode;
             invalidate();
+        }
+    }
+
+    /** Exact measured vertical bounds between top bar bottom and zoom pill top so 4:3 frame NEVER overlaps zoom buttons! */
+    public void setVerticalSafeBounds(float topPx, float botPx) {
+        if (Math.abs(this.safeTopPx - topPx) > 1.5f || Math.abs(this.safeBotPx - botPx) > 1.5f) {
+            this.safeTopPx = topPx;
+            this.safeBotPx = botPx;
+            if (photoFramingActive) invalidate();
         }
     }
 
@@ -144,14 +155,18 @@ public class GridOverlayView extends View {
         if (photoFramingActive && photoAspectMode != AppSettings.ASPECT_16_9) {
             float desiredH = (photoAspectMode == AppSettings.ASPECT_1_1) ? (float) w : (w * 4f / 3f);
             if (desiredH < h - dp(20f)) {
-                // Bias 4:3 frame upward right below the top bar so bottom edge never touches 0.6/1x/2x zoom pill!
-                float spare = h - desiredH;
-                if (photoAspectMode == AppSettings.ASPECT_1_1) {
-                    frameTop = Math.max(dp(84f), spare * 0.34f);
+                float topLimit = (safeTopPx > 0f) ? (safeTopPx + dp(4f)) : dp(78f);
+                float botLimit = (safeBotPx > dp(100f)) ? (safeBotPx - dp(8f)) : (h - dp(224f));
+                float availH = botLimit - topLimit;
+                if (availH >= desiredH) {
+                    // Center cleanly inside the exact clear space between top bar and zoom pill!
+                    frameTop = topLimit + (availH - desiredH) * 0.5f;
+                    frameBot = frameTop + desiredH;
                 } else {
-                    frameTop = Math.max(dp(84f), Math.min(spare * 0.26f, dp(94f)));
+                    // Always keep bottom edge cleanly ABOVE the 0.6/1x/2x zoom buttons!
+                    frameBot = Math.min(h, botLimit);
+                    frameTop = Math.max(0f, frameBot - desiredH);
                 }
-                frameBot = Math.min(h, frameTop + desiredH);
                 canvas.drawRect(0f, 0f, w, frameTop, maskPaint);
                 canvas.drawRect(0f, frameBot, w, h, maskPaint);
                 canvas.drawLine(0f, frameTop, w, frameTop, frameLinePaint);

@@ -376,6 +376,7 @@ public class GlVideoEngine {
     private volatile float liveGlobalZoom = 1.0f;
     private volatile float appliedIspGlobalZoom = 1.0f;
     private volatile boolean activeLensIsUltrawide = false;
+    private volatile boolean gpuZoomForMain = false;
     private volatile float ultrawideBaseZoom = 0.6f;
 
     // Focus peaking, Leica real-time color grading, 3D Cinema LUT & iOS 27 Liquid Glass transparency slider
@@ -657,6 +658,11 @@ public class GlVideoEngine {
         this.ultrawideBaseZoom = Math.max(0.4f, uwBase);
     }
 
+    /** In 4K UHD video mode, run silky 60fps floating-point GPU zoom on Main while keeping 4K ISP steady at 1.0x! */
+    public void setGpuZoomForMain(boolean enabled) {
+        this.gpuZoomForMain = enabled;
+    }
+
     public void setLiquidGlassTint(float level) {
         this.liquidGlassTint = Math.max(0f, Math.min(1f, level));
     }
@@ -674,7 +680,7 @@ public class GlVideoEngine {
             frozenBaseGlobalZoom = Math.max(0.5f, currentGlobalZoom);
             frozenSourceScale = fromUltrawide
                     ? Math.max(1.0f, Math.min(4.0f, frozenBaseGlobalZoom / Math.max(0.4f, ultrawideBaseZoom)))
-                    : 1.0f;
+                    : (gpuZoomForMain ? Math.max(1.0f, Math.min(8.0f, frozenBaseGlobalZoom)) : 1.0f);
             liveGlobalZoom = frozenBaseGlobalZoom;
             waitingForNewLensFrame = true;
             newLensSignaled = false;
@@ -1099,13 +1105,17 @@ public class GlVideoEngine {
 
     /**
      * - On Ultrawide (0.6x..0.99x): drive exact 60fps GPU zoom (liveGlobalZoom / ultrawideBase)
-     *   while Camera2 UW stays at native 1.0x -> guarantees smooth gradual 0.6 -> 0.7 -> 0.8 -> 0.9 -> 1.0
-     *   even on Redmi Note 8 HALs where aux camera ID 21 ignores CONTROL_ZOOM_RATIO!
-     * - On Main/Front (1.0x..8.0x): keep at 1.0x so native Camera2 CONTROL_ZOOM_RATIO never twitches.
+     *   while Camera2 UW stays at native 1.0x -> smooth gradual 0.6 -> 0.7 -> 0.8 -> 0.9 -> 1.0.
+     * - In 4K UHD video mode (gpuZoomForMain): drive exact 60fps floating-point GPU zoom (1.0x..8.0x)
+     *   on the full 3840x2160 OES stream while keeping SD665 4K ISP steady at 1.0x -> zero stutter/twitch!
+     * - On 1080p / Photo Main/Front: keep at 1.0x so native Camera2 CONTROL_ZOOM_RATIO handles ISP zoom cleanly.
      */
     private float computeLiveMicroZoomScale() {
         if (activeLensIsUltrawide) {
             return Math.max(1.0f, Math.min(6.0f, liveGlobalZoom / Math.max(0.4f, ultrawideBaseZoom)));
+        }
+        if (gpuZoomForMain) {
+            return Math.max(1.0f, Math.min(8.0f, liveGlobalZoom));
         }
         return 1.0f;
     }
