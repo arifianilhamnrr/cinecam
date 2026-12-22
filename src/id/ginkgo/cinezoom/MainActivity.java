@@ -521,10 +521,14 @@ public class MainActivity extends Activity implements CameraController.Callback,
                 && (settingsSheet == null || settingsSheet.getVisibility() != View.VISIBLE);
 
         if (shouldRun) {
+            int wantedAspect = settings.getPhotoAspectRatio();
+            if (livePhotoBuffer.isRunning() && livePhotoBuffer.getActiveAspectRatio() != wantedAspect) {
+                stopLivePhotoBufferSync();
+            }
             if (!livePhotoBuffer.isRunning()) {
                 boolean wantAudio = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
                 try {
-                    Surface liveSurf = livePhotoBuffer.start(wantAudio);
+                    Surface liveSurf = livePhotoBuffer.start(wantAudio, wantedAspect);
                     if (liveSurf != null && glEngine != null) {
                         glEngine.attachEncoderSurface(
                                 liveSurf,
@@ -1096,27 +1100,6 @@ public class MainActivity extends Activity implements CameraController.Callback,
         apLp.rightMargin = dp(6);
         topRightRow.addView(aperturePill, apLp);
 
-        // Circular Live Photo Toggle Button (36dp x 36dp, visible in Photo / Portrait / Macro modes!)
-        btnLivePhoto = new ImageView(this);
-        btnLivePhoto.setImageResource(settings.isLivePhotoEnabled()
-                ? R.drawable.ic_live_photo_on : R.drawable.ic_live_photo_off);
-        btnLivePhoto.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        btnLivePhoto.setPadding(dp(7), dp(7), dp(7), dp(7));
-        btnLivePhoto.setBackgroundColor(Color.TRANSPARENT);
-        btnLivePhoto.setVisibility(View.GONE);
-        btnLivePhoto.setOnClickListener(v -> {
-            if (isRecording || !isPhotoMode) return;
-            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-            boolean next = !settings.isLivePhotoEnabled();
-            settings.setLivePhotoEnabled(next);
-            updateTopBarLabels();
-            syncLivePhotoBufferState();
-            Toast.makeText(this, next ? "Live Photo Aktif" : "Live Photo Nonaktif", Toast.LENGTH_SHORT).show();
-        });
-        LinearLayout.LayoutParams lpLive = new LinearLayout.LayoutParams(dp(36), dp(36));
-        lpLive.rightMargin = dp(6);
-        topRightRow.addView(btnLivePhoto, lpLive);
-
         // 3D Cinema LUT Studio Pill Button (36dp height, shows "LUT" or "LUT+" when stacked)
         btnLut = new TextView(this);
         btnLut.setText("LUT");
@@ -1148,7 +1131,28 @@ public class MainActivity extends Activity implements CameraController.Callback,
         flLp.rightMargin = dp(6);
         topRightRow.addView(btnFlash, flLp);
 
-        // Circular Settings Button (36dp x 36dp)
+        // Circular Live Photo Toggle Button (36dp x 36dp, placed right between Flash & Settings in Photo modes!)
+        btnLivePhoto = new ImageView(this);
+        btnLivePhoto.setImageResource(settings.isLivePhotoEnabled()
+                ? R.drawable.ic_live_photo_on : R.drawable.ic_live_photo_off);
+        btnLivePhoto.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        btnLivePhoto.setPadding(dp(7), dp(7), dp(7), dp(7));
+        btnLivePhoto.setBackgroundColor(Color.TRANSPARENT);
+        btnLivePhoto.setVisibility(View.GONE);
+        btnLivePhoto.setOnClickListener(v -> {
+            if (isRecording || !isPhotoMode) return;
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            boolean next = !settings.isLivePhotoEnabled();
+            settings.setLivePhotoEnabled(next);
+            updateTopBarLabels();
+            syncLivePhotoBufferState();
+            Toast.makeText(this, next ? "Live Photo Aktif" : "Live Photo Nonaktif", Toast.LENGTH_SHORT).show();
+        });
+        LinearLayout.LayoutParams lpLive = new LinearLayout.LayoutParams(dp(36), dp(36));
+        lpLive.rightMargin = dp(6);
+        topRightRow.addView(btnLivePhoto, lpLive);
+
+        // Circular Settings Button (36dp x 36dp, gear icon)
         btnSettings = new ImageView(this);
         btnSettings.setImageResource(R.drawable.ic_settings);
         btnSettings.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
@@ -1604,6 +1608,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
                 int next = (settings.getPhotoAspectRatio() + 1) % 3;
                 settings.setPhotoAspectRatio(next);
                 gridOverlay.setPhotoAspectFraming(true, next);
+                syncLivePhotoBufferState();
             } else {
                 boolean to4K = !isEffective4K();
                 if (to4K && !activeCameraSupports4K()) {
@@ -2029,16 +2034,16 @@ public class MainActivity extends Activity implements CameraController.Callback,
                 if (aperturePill != null && aperturePill.getVisibility() == View.VISIBLE) {
                     addViewGlass(list, aperturePill, svX, svY, -1f, 0x44FFD60A);
                 }
-                if (btnLivePhoto != null && btnLivePhoto.getVisibility() == View.VISIBLE) {
-                    int liveTint = settings.isLivePhotoEnabled() ? 0x44FFD60A : 0x00000000;
-                    addViewGlass(list, btnLivePhoto, svX, svY, -1f, liveTint);
-                }
                 if (btnLut != null && btnLut.getVisibility() == View.VISIBLE) {
                     int lutTint = (lutDrawerVisible || isAnyLutActive()) ? 0x44FFD60A : 0x00000000;
                     addViewGlass(list, btnLut, svX, svY, -1f, lutTint);
                 }
                 int flashTint = settings.getFlashMode() != AppSettings.FLASH_OFF ? 0x44FFD60A : 0x00000000;
                 addViewGlass(list, btnFlash, svX, svY, -1f, flashTint);
+                if (btnLivePhoto != null && btnLivePhoto.getVisibility() == View.VISIBLE) {
+                    int liveTint = settings.isLivePhotoEnabled() ? 0x44FFD60A : 0x00000000;
+                    addViewGlass(list, btnLivePhoto, svX, svY, -1f, liveTint);
+                }
                 addViewGlass(list, btnSettings, svX, svY, -1f, 0x00000000);
             }
             if (apertureDrawer != null && apertureDrawer.getVisibility() == View.VISIBLE) {
@@ -2616,7 +2621,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception e) {
-            return "0.8.0";
+            return "0.8.1";
         }
     }
 

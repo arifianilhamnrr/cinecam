@@ -28,10 +28,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import id.ginkgo.cinezoom.model.AppSettings;
+
 /**
  * Rolling Ring-Buffer Live Photo / Android Motion Photo Engine:
- * - Continuously encodes lightweight 720p30 H.264 (+ optional AAC audio) into an in-memory ~2.6s ring buffer
- *   while LIVE mode is enabled in Photo/Portrait/Macro modes (zero disk I/O until shutter!).
+ * - Continuously encodes lightweight aspect-matched 30fps H.264 (+ optional AAC audio) into an in-memory
+ *   ~2.6s ring buffer while LIVE mode is enabled in Photo/Portrait/Macro modes (zero disk I/O until shutter!).
+ * - Matches the user's selected Photo Aspect Ratio: 4:3 (768x1024), 16:9 (720x1280), or 1:1 (768x768).
  * - When shutter fires, waits ~1.1s post-capture, muxes ~1.3s pre-shutter + ~1.1s post-shutter (~2.4s clip)
  *   without re-encoding in <15ms, and embeds it into the final JPEG with standards-compliant
  *   Google Motion Photo v1 + MicroVideo v1 XMP metadata so it plays in Google Photos AND CineZoom Gallery!
@@ -39,8 +42,11 @@ import java.util.regex.Pattern;
 public class LivePhotoBuffer {
     private static final String TAG = "CineZoom.LivePhoto";
 
-    private static final int TARGET_W = 720;
-    private static final int TARGET_H = 1280;
+    private static final int TARGET_4_3_W = 768;
+    private static final int TARGET_4_3_H = 1024;
+    private static final int TARGET_16_9_W = 720;
+    private static final int TARGET_16_9_H = 1280;
+    private static final int TARGET_1_1_SIZE = 768;
     private static final int TARGET_FPS = 30;
     private static final int TARGET_BITRATE = 5_500_000;
     private static final long MAX_BUFFER_SPAN_US = 3_000_000L;
@@ -106,8 +112,9 @@ public class LivePhotoBuffer {
     private Thread audioThread;
 
     private volatile boolean running = false;
-    private int actualWidth = TARGET_W;
-    private int actualHeight = TARGET_H;
+    private int activeAspectRatio = AppSettings.ASPECT_4_3;
+    private int actualWidth = TARGET_4_3_W;
+    private int actualHeight = TARGET_4_3_H;
     private boolean landscapeRotated = false;
     private long startEpochNs = 0L;
 
@@ -115,19 +122,33 @@ public class LivePhotoBuffer {
         this.context = context.getApplicationContext();
     }
 
-    public synchronized Surface start(boolean withAudio) throws Exception {
+    public synchronized Surface start(boolean withAudio, int photoAspectRatio) throws Exception {
         stop();
 
+        activeAspectRatio = photoAspectRatio;
+        int wantW;
+        int wantH;
+        if (photoAspectRatio == AppSettings.ASPECT_16_9) {
+            wantW = TARGET_16_9_W;
+            wantH = TARGET_16_9_H;
+        } else if (photoAspectRatio == AppSettings.ASPECT_1_1) {
+            wantW = TARGET_1_1_SIZE;
+            wantH = TARGET_1_1_SIZE;
+        } else {
+            wantW = TARGET_4_3_W;
+            wantH = TARGET_4_3_H;
+        }
+
         videoCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
-        int encW = TARGET_W;
-        int encH = TARGET_H;
+        int encW = wantW;
+        int encH = wantH;
         landscapeRotated = false;
         try {
             MediaCodecInfo.VideoCapabilities vc = videoCodec.getCodecInfo()
                     .getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).getVideoCapabilities();
-            if (!vc.isSizeSupported(encW, encH) && vc.isSizeSupported(encH, encW)) {
-                encW = TARGET_H;
-                encH = TARGET_W;
+            if (!vc.isSizeSupported(encW, encH) && encW != encH && vc.isSizeSupported(encH, encW)) {
+                encW = wantH;
+                encH = wantW;
                 landscapeRotated = true;
             }
         } catch (Exception ignored) {
@@ -162,6 +183,10 @@ public class LivePhotoBuffer {
 
     public boolean isRunning() {
         return running;
+    }
+
+    public int getActiveAspectRatio() {
+        return activeAspectRatio;
     }
 
     public int getActualWidth() {

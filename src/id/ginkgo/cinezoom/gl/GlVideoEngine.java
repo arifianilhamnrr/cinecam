@@ -1138,8 +1138,8 @@ public class GlVideoEngine {
 
         int effW = rotateLandscape90 ? outH : outW;
         int effH = rotateLandscape90 ? outW : outH;
-        float camW = (effH > effW) ? Math.min(cameraBufW, cameraBufH) : Math.max(cameraBufW, cameraBufH);
-        float camH = (effH > effW) ? Math.max(cameraBufW, cameraBufH) : Math.min(cameraBufW, cameraBufH);
+        float camW = (effH >= effW) ? Math.min(cameraBufW, cameraBufH) : Math.max(cameraBufW, cameraBufH);
+        float camH = (effH >= effW) ? Math.max(cameraBufW, cameraBufH) : Math.min(cameraBufW, cameraBufH);
         float camAspect = camW / Math.max(1f, camH);
         float outAspect = effW / (float) Math.max(1, effH);
 
