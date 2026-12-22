@@ -197,6 +197,8 @@ public class MainActivity extends Activity implements CameraController.Callback,
     private GestureDetector gestureDetector;
     private boolean draggingEv = false;
     private float evDragStartY = 0f;
+    private float evDragStartX = 0f;
+    private float uiRotCurrent = 0f;
     private int evDragStartIndex = 0;
 
     private final Runnable recTimerTick = new Runnable() {
@@ -2646,7 +2648,7 @@ public class MainActivity extends Activity implements CameraController.Callback,
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception e) {
-            return "0.8.8";
+            return "0.8.9";
         }
     }
 
@@ -2714,10 +2716,14 @@ public class MainActivity extends Activity implements CameraController.Callback,
                     case MotionEvent.ACTION_DOWN:
                         draggingEv = false;
                         evDragStartY = event.getY();
+                        evDragStartX = event.getX();
                         evDragStartIndex = cameraController != null ? cameraController.getEvIndex() : 0;
                         break;
                     case MotionEvent.ACTION_MOVE:
-                        float dy = evDragStartY - event.getY();
+                        // Project the drag onto the user's "up" axis (follows landscape rotation)
+                        double thRad = Math.toRadians(uiRotCurrent);
+                        float dy = (float) ((event.getX() - evDragStartX) * Math.sin(thRad)
+                                + (evDragStartY - event.getY()) * Math.cos(thRad));
                         if (Math.abs(dy) > dp(14)) draggingEv = true;
                         if (draggingEv && cameraController != null) {
                             CameraProfile p = getSelectedProfile();
@@ -2786,6 +2792,8 @@ public class MainActivity extends Activity implements CameraController.Callback,
                     float uiRot = (360 - snapped) % 360;
                     if (uiRot > 180) uiRot -= 360;
                     zoomWheel.setIconRotation(uiRot);
+                    uiRotCurrent = uiRot;
+                    focusOverlay.setUiRotationDegrees(uiRot);
                     gridOverlay.setDeviceOrientationDegrees(uiRot);
                     flipBtn.animate().rotation(uiRot).setDuration(180).start();
                     thumbBtn.animate().rotation(uiRot).setDuration(180).start();

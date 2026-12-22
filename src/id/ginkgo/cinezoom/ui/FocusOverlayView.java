@@ -103,6 +103,14 @@ public class FocusOverlayView extends View {
         invalidate();
     }
 
+    private float uiRotDeg = 0f;
+
+    /** Device orientation (same value used for rotated icons) so the EV slider follows landscape. */
+    public void setUiRotationDegrees(float deg) {
+        uiRotDeg = deg;
+        invalidate();
+    }
+
     @Override
     protected void onDraw(Canvas canvas) {
         if (showFaceBracket && getWidth() > 0 && getHeight() > 0) {
@@ -137,10 +145,28 @@ public class FocusOverlayView extends View {
         canvas.drawLine(focusX + half, focusY, focusX + half - tick, focusY, boxPaint);
 
         // Vertical EV slider beside the box (left if box near right edge)
-        float sliderX = (focusX + half + dp(24f) < getWidth() - dp(12f))
-                ? focusX + half + dp(18f)
-                : focusX - half - dp(18f);
         float sliderHalfH = dp(48f);
+        double th = Math.toRadians(uiRotDeg);
+        float cs = (float) Math.cos(th);
+        float sn = (float) Math.sin(th);
+        float off = half + dp(18f);
+        float margin = dp(14f);
+        // Pick the side (in the user's rotated frame) where the whole slider stays on screen.
+        float side = 1f;
+        for (int pass = 0; pass < 2; pass++) {
+            float lx = side * off;
+            // slider centre in screen coords after rotating about the focus point
+            float cx = focusX + lx * cs;
+            float cy = focusY + lx * sn;
+            float ext = Math.abs(sliderHalfH * sn) + dp(8f);
+            float extY = Math.abs(sliderHalfH * cs) + dp(8f);
+            if (cx - ext >= margin && cx + ext <= getWidth() - margin
+                    && cy - extY >= margin && cy + extY <= getHeight() - margin) break;
+            side = -side;
+        }
+        canvas.save();
+        canvas.rotate(uiRotDeg, focusX, focusY);
+        float sliderX = focusX + side * off;
         float sunY = focusY - evNorm * sliderHalfH;
 
         canvas.drawLine(sliderX, focusY - sliderHalfH, sliderX, sunY - dp(10f), linePaint);
@@ -160,6 +186,7 @@ public class FocusOverlayView extends View {
                     sunY + (float) Math.sin(rad) * r2,
                     linePaint);
         }
+        canvas.restore();
     }
 
     private float dp(float v) {
