@@ -160,6 +160,7 @@ jobs:
             gh release upload "$TAG" "$APK_RELEASE" build/SHA256SUMS.txt --clobber
           else
             gh release create "$TAG" "$APK_RELEASE" build/SHA256SUMS.txt \
+              --target "$GITHUB_SHA" \
               --title "CineZoom ${TAG}" \
               --generate-notes \
               --latest
