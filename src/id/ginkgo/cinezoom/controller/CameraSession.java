@@ -150,7 +150,8 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
     }
 
     public void open() {
-        DeviceCameras cameras = discover();
+        // Cameras do not change while the app runs, so they are only probed once
+        DeviceCameras cameras = state.cameras() != null ? state.cameras() : discover();
         if (cameras.main == null) {
             Toast.makeText(activity, "Tidak ada kamera yang terdeteksi", Toast.LENGTH_LONG).show();
             return;

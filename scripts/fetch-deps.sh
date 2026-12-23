@@ -5,8 +5,8 @@ cd "$(dirname "$0")/.."
 
 VERSION=1.4.0
 BASE=https://dl.google.com/dl/android/maven2/com/google/ai/edge/litert
-LITERT_SHA256=__LITERT_SHA__
-API_SHA256=__API_SHA__
+LITERT_SHA256=54b567572cb2d1295571c785198f87597809cbf22d6cb8acfeac23869041887d
+API_SHA256=6308d3789d7905d36f7aa98111295dde3e57f094f16b76794d5c41f1e1919865
 
 STAMP="libs/.litert-$VERSION"
 [ -f "$STAMP" ] && exit 0

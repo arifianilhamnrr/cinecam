@@ -2,7 +2,9 @@ package id.ginkgo.cinezoom.media.watermark;
 
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.LinearGradient;
 import android.graphics.Paint;
+import android.graphics.Shader;
 import android.graphics.Typeface;
 
 /** Two lines of text on the picture itself; the photo keeps its size. */
@@ -23,6 +25,11 @@ final class MinimalStamp implements WatermarkRenderer {
         Text.fit(data, exposure, w - pad * 2f);
 
         Canvas c = new Canvas(photo);
+        // A soft shade keeps the white text readable on bright sand or sky
+        float shadeTop = h - unit * 0.18f;
+        Paint shade = new Paint();
+        shade.setShader(new LinearGradient(0f, shadeTop, 0f, h, 0x00000000, 0x73000000, Shader.TileMode.CLAMP));
+        c.drawRect(0f, shadeTop, w, h, shade);
         c.drawText(info.deviceName, pad, h - pad - unit * 0.035f, title);
         c.drawText(exposure, pad, h - pad, data);
         return photo;
