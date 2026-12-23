@@ -306,7 +306,7 @@ public final class ControlsPopover extends LinearLayout {
                 ch.setOnClickListener(v -> tick(v, () -> actions.onTimeLapseSelected(spd)));
                 ctrlContextRow.addView(ch);
             }
-        } else if (!state.isStillMode()) {
+        } else if (!state.isStillMode() && !state.isPanorama()) {
             ctrlContextRow.setVisibility(View.VISIBLE);
             boolean isCineZoom = settings.getZoomSpeed() == AppSettings.ZOOM_SPEED_CINEMATIC;
             TextView zNorm = Ui.chip(context, "Zoom Normal");

@@ -122,22 +122,19 @@ public class LivePhotoBuffer {
         this.context = context.getApplicationContext();
     }
 
-    public synchronized Surface start(boolean withAudio, int photoAspectRatio) throws Exception {
+    /** The camera picture size for a photo aspect ratio, as {width, height} in portrait. */
+    public static int[] sizeFor(int photoAspectRatio) {
+        if (photoAspectRatio == AppSettings.ASPECT_16_9) return new int[]{TARGET_16_9_W, TARGET_16_9_H};
+        if (photoAspectRatio == AppSettings.ASPECT_1_1) return new int[]{TARGET_1_1_SIZE, TARGET_1_1_SIZE};
+        return new int[]{TARGET_4_3_W, TARGET_4_3_H};
+    }
+
+    /** @param wantW and wantH frame size, larger than the picture when a watermark frames it */
+    public synchronized Surface start(boolean withAudio, int photoAspectRatio, int wantW, int wantH)
+            throws Exception {
         stop();
 
         activeAspectRatio = photoAspectRatio;
-        int wantW;
-        int wantH;
-        if (photoAspectRatio == AppSettings.ASPECT_16_9) {
-            wantW = TARGET_16_9_W;
-            wantH = TARGET_16_9_H;
-        } else if (photoAspectRatio == AppSettings.ASPECT_1_1) {
-            wantW = TARGET_1_1_SIZE;
-            wantH = TARGET_1_1_SIZE;
-        } else {
-            wantW = TARGET_4_3_W;
-            wantH = TARGET_4_3_H;
-        }
 
         videoCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
         int encW = wantW;

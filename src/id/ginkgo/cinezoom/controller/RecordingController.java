@@ -15,6 +15,10 @@ import java.util.Locale;
 import id.ginkgo.cinezoom.gl.GlVideoEngine;
 import id.ginkgo.cinezoom.gl.VideoFinisher;
 import id.ginkgo.cinezoom.media.VideoRecorder;
+import id.ginkgo.cinezoom.media.watermark.VideoOverlay;
+import id.ginkgo.cinezoom.media.watermark.WatermarkInfo;
+import id.ginkgo.cinezoom.media.watermark.WatermarkRenderer;
+import id.ginkgo.cinezoom.media.watermark.Watermarks;
 import id.ginkgo.cinezoom.model.AppSettings;
 import id.ginkgo.cinezoom.model.CameraProfile;
 import id.ginkgo.cinezoom.model.CameraState;
@@ -37,6 +41,7 @@ public final class RecordingController {
     /** Taps of the running recording when it will be finished afterwards, else null. */
     private TapTrack taps;
     private float finishingFStop;
+    private int stampHint;
     private boolean finishingMirrored;
     private float finishingAspect;
 
@@ -141,6 +146,12 @@ public final class RecordingController {
                 finishingAspect = session.viewAspect();
             }
             gl.setCleanRecording(taps != null);
+            // Stamped live, unless the finishing pass will redo the frames and stamp them then
+            stampHint = orientHint;
+            if (taps == null) {
+                VideoOverlay overlay = renderStamp(recorder.getActualWidth(), recorder.getActualHeight(), stampHint);
+                if (overlay != null) gl.setEncoderOverlay(overlay.bitmap, overlay.content);
+            }
 
             if (!settings.isAutoSwitchLensWhileRecording() && !state.isFront()) {
                 session.zoom().setSingleLensLock(true, state.lens());
@@ -161,6 +172,22 @@ public final class RecordingController {
         }
     }
 
+    /**
+     * The video watermark for a recording, turned for storage; null when it is off.
+     *
+     * @param hint player rotation from how the phone is held
+     */
+    private VideoOverlay renderStamp(int encodedW, int encodedH, int hint) {
+        WatermarkRenderer renderer = Watermarks.video(settings.getVideoStamp());
+        if (renderer == null) return null;
+        int portraitW = Math.min(encodedW, encodedH);
+        int portraitH = Math.max(encodedW, encodedH);
+        boolean sideways = hint != 0;
+        return VideoOverlay.create(renderer, WatermarkSource.now(settings, state, session),
+                        sideways ? portraitH : portraitW, sideways ? portraitW : portraitH)
+                .counterRotated(hint);
+    }
+
     /** Call when the tapped subject changes, so the finishing pass can follow. */
     public void noteSubject() {
         if (taps != null && state.isRecording()) {
@@ -171,7 +198,11 @@ public final class RecordingController {
     /** Hands the saved clip to the finishing pass if it was recorded for it. */
     private void finish(Uri saved, TapTrack track) {
         if (saved == null || track == null) return;
-        VideoFinisher.Job job = new VideoFinisher.Job(saved, track, finishingAspect, finishingMirrored, finishingFStop);
+        // The finished file is turned by the player as a whole, stamp included
+        WatermarkRenderer renderer = Watermarks.video(settings.getVideoStamp());
+        WatermarkInfo caption = renderer != null ? WatermarkSource.now(settings, state, session) : null;
+        VideoFinisher.Job job = new VideoFinisher.Job(saved, track, finishingAspect, finishingMirrored,
+                finishingFStop, renderer, caption);
         mainHandler.post(() -> finishing.finishVideo(job));
     }
 

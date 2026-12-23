@@ -174,6 +174,14 @@ public class AppSettings implements VideoPreferences {
         prefs.edit().putInt("watermark_style", style.ordinal()).apply();
     }
 
+    public VideoStamp getVideoStamp() {
+        return VideoStamp.fromIndex(prefs.getInt("video_stamp", 0));
+    }
+
+    public void setVideoStamp(VideoStamp stamp) {
+        prefs.edit().putInt("video_stamp", stamp.ordinal()).apply();
+    }
+
     /** Reprocess bokeh after the shot, at higher quality than the live preview. */
     public boolean isFinishingEnabled() {
         return prefs.getBoolean("finishing", false);

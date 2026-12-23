@@ -5,6 +5,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
+import id.ginkgo.cinezoom.media.pano.PanoramaStitcher;
 import id.ginkgo.cinezoom.model.*;
 import id.ginkgo.cinezoom.segmentation.*;
 
@@ -28,6 +29,7 @@ public final class LogicTests {
         faceOutputIsDecoded();
         cropsAreUndone();
         tapsAreReplayedByTime();
+        panoramaIsStitched();
 
         System.out.println(checks + " checks, " + failures.size() + " failed");
         for (String f : failures) System.out.println("  FAIL " + f);
@@ -294,6 +296,33 @@ public final class LogicTests {
         check("tall screen edge is inside the stream", near(p[0], 0.5f + 0.5f * 16f / 19.5f) && near(p[1], 0.5f));
         float[] q = CoordinateMapper.fullToCrop(p[0], p[1], 9f / 19.5f, 9f / 16f);
         check("crop round trip", near(q[0], 1f) && near(q[1], 0.5f));
+    }
+
+    /** A textured scene swept sideways in 7 pixel steps, in both directions. */
+    private static void panoramaIsStitched() {
+        int worldW = 1400, frameW = 320, frameH = 480;
+        java.util.Random random = new java.util.Random(7);
+        int[] blocks = new int[(worldW / 16 + 1) * (frameH / 16 + 1)];
+        for (int i = 0; i < blocks.length; i++) blocks[i] = random.nextInt(256);
+        for (int dir : new int[]{1, -1}) {
+            // a very long focal length makes turning the same as sliding
+            PanoramaStitcher stitcher = new PanoramaStitcher(frameW, frameH, 40000f, 3000);
+            int[] frame = new int[frameW * frameH];
+            for (int step = 0; step <= 60; step++) {
+                int left = dir > 0 ? step * 14 : worldW - frameW - step * 14;
+                for (int y = 0; y < frameH; y++) {
+                    for (int x = 0; x < frameW; x++) {
+                        int v = blocks[(y / 16) * (worldW / 16 + 1) + (left + x) / 16];
+                        frame[y * frameW + x] = 0xFF000000 | v * 0x010101;
+                    }
+                }
+                stitcher.add(frame, Float.NaN);
+            }
+            PanoramaStitcher.Image image = stitcher.finish();
+            check("panorama made, direction " + dir, image != null && stitcher.direction() == dir);
+            check("panorama width " + dir, image != null && Math.abs(image.width - (frameW + 840)) < 40);
+        }
+        check("one frame is not a panorama", new PanoramaStitcher(frameW, frameH, 500f, 2000).finish() == null);
     }
 
     private static void tapsAreReplayedByTime() {

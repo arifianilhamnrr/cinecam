@@ -245,13 +245,14 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         boolean front = state.isFront();
         boolean macroLens = state.usesMacroLens();
         boolean macro = state.mode() == CaptureMode.MACRO;
+        boolean pano = state.isPanorama();
 
         ZoomPlan plan = state.zoomPlan();
         zoom.configure(plan);
-        view.configureZoom(plan, !(front || macroLens));
+        view.configureZoom(plan, !(front || macroLens || pano));
 
         float initGlobal;
-        if (front || macroLens) {
+        if (front || macroLens || pano) {
             initGlobal = 1.0f;
         } else if (macro) {
             // Main-lens macro fallback uses 2.0x magnification for close-up detail
@@ -279,8 +280,8 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         boolean still = state.isStillMode();
         boolean slowMo = state.mode() == CaptureMode.SLOMO;
         int stabMode = settings.getStabilizationMode();
-        boolean hwEis = !still && !slowMo && stabMode == AppSettings.STAB_HW_EIS && p.supportsHardwareEis;
-        gyro.setEisActive(!still && !slowMo && stabMode == AppSettings.STAB_GYRO_EIS);
+        boolean hwEis = !still && !slowMo && !pano && stabMode == AppSettings.STAB_HW_EIS && p.supportsHardwareEis;
+        gyro.setEisActive(!still && !slowMo && !pano && stabMode == AppSettings.STAB_GYRO_EIS);
         boolean bokehActive = state.isBokehMode();
         gl.setAuxLensZoomState(auxLens, plan.baseZoom(lens));
         gl.setGpuZoomForMain(gpuMain);
@@ -306,7 +307,7 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
                 hwEis,
                 plainLens && settings.isRawPhotoEnabled(),
                 plainLens && settings.isHighRes48MpEnabled(),
-                settings.getFlashMode()
+                pano ? AppSettings.FLASH_OFF : settings.getFlashMode()
         );
         view.renderFraming(state);
         view.renderBokehHint(state);

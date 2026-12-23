@@ -37,7 +37,7 @@ public final class GestureController {
         scaleDetector = new ScaleGestureDetector(context, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
             @Override
             public boolean onScale(ScaleGestureDetector detector) {
-                if (!screen.state().isFront()) {
+                if (!screen.state().isFront() && !screen.state().isPanorama()) {
                     screen.session().zoom().scaleByFactor(detector.getScaleFactor());
                 }
                 return true;

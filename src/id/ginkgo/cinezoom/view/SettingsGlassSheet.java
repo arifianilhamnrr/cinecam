@@ -22,6 +22,7 @@ import java.util.function.Consumer;
 
 import id.ginkgo.cinezoom.media.watermark.GinkgoEmblem;
 import id.ginkgo.cinezoom.model.AppSettings;
+import id.ginkgo.cinezoom.model.VideoStamp;
 import id.ginkgo.cinezoom.model.WatermarkStyle;
 
 /**
@@ -55,6 +56,7 @@ public class SettingsGlassSheet extends FrameLayout {
     private final TextView glassModeLabel;
     private final TextView[] timerBtns = new TextView[4];
     private final TextView[] aspectBtns = new TextView[3];
+    private final TextView[] stampBtns = new TextView[VideoStamp.values().length];
     private final TextView[] styleBtns = new TextView[WatermarkStyle.values().length];
     private TextView crashBtn;
 
@@ -344,6 +346,22 @@ public class SettingsGlassSheet extends FrameLayout {
         }
         photoGroup.addView(styleRow);
         addDivider(photoGroup);
+
+        addInlineLabel(photoGroup, "Watermark Video");
+        LinearLayout stampRow = new LinearLayout(context);
+        stampRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (VideoStamp stamp : VideoStamp.values()) {
+            TextView b = makeUniformSegBtn(stamp.label());
+            b.setOnClickListener(x -> {
+                x.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                settings.setVideoStamp(stamp);
+                updateStampHighlights();
+            });
+            stampBtns[stamp.ordinal()] = b;
+            stampRow.addView(b);
+        }
+        photoGroup.addView(stampRow);
+        addDivider(photoGroup);
         addSwitchRow(photoGroup, "Simpan RAW DNG",
                 "Simpan file .dng mentah bersamaan dengan JPEG",
                 settings.isRawPhotoEnabled(),
@@ -425,6 +443,7 @@ public class SettingsGlassSheet extends FrameLayout {
         updateTimerHighlights();
         updateAspectHighlights();
         updateStyleHighlights();
+        updateStampHighlights();
     }
 
     public View getGlassCardView() {
@@ -481,6 +500,17 @@ public class SettingsGlassSheet extends FrameLayout {
         }
     }
 
+    private void updateStampHighlights() {
+        float d = getResources().getDisplayMetrics().density;
+        float tint = settings.getLiquidGlassTint();
+        int cur = settings.getVideoStamp().ordinal();
+        for (int i = 0; i < stampBtns.length; i++) {
+            boolean active = (i == cur);
+            stampBtns[i].setTextColor(active ? 0xFFFFD60A : 0xDDFFFFFF);
+            stampBtns[i].setBackground(LiquidGlassDrawable.pill(d, active, active, tint));
+        }
+    }
+
     private void updateStyleHighlights() {
         float d = getResources().getDisplayMetrics().density;
         float tint = settings.getLiquidGlassTint();
@@ -513,6 +543,7 @@ public class SettingsGlassSheet extends FrameLayout {
         updateTimerHighlights();
         updateAspectHighlights();
         updateStyleHighlights();
+        updateStampHighlights();
     }
 
     private LinearLayout createGroupCard(float density, float tint) {

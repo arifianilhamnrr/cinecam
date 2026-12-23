@@ -232,6 +232,15 @@ public class Camera2Engine {
         return activeCaptureFps;
     }
 
+    /** Sensitivity and exposure the camera last metered, for photo captions. */
+    public int meteredIso() {
+        return lastMeteredIso;
+    }
+
+    public long meteredExposureNs() {
+        return lastMeteredExpNs;
+    }
+
     public boolean isHighSpeedSessionActive() {
         return activeHighSpeedSession;
     }

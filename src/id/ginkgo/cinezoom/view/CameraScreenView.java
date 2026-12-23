@@ -28,6 +28,7 @@ import id.ginkgo.cinezoom.model.ZoomPlan;
 public final class CameraScreenView extends FrameLayout {
     final SurfaceView surfaceView;
     final GridOverlayView gridOverlay;
+    private final PanoramaGuideView panoramaGuide;
     final FocusOverlayView focusOverlay;
     private final View shutterFlashOverlay;
     private final TextView timerCountdownView;
@@ -85,6 +86,11 @@ public final class CameraScreenView extends FrameLayout {
         timerCountdownView.setVisibility(View.GONE);
         addView(timerCountdownView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+
+        panoramaGuide = new PanoramaGuideView(context);
+        panoramaGuide.setVisibility(View.GONE);
+        addView(panoramaGuide, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, Ui.dp(context, 150), Gravity.CENTER));
 
         top = new TopBarView(context, settings, actions);
         addView(top, new FrameLayout.LayoutParams(
@@ -230,7 +236,9 @@ public final class CameraScreenView extends FrameLayout {
     }
 
     public void renderShutter(CameraState state) {
-        bottom.renderShutter(state.isStillMode(), state.isRecording());
+        // A panorama starts from the white photo button and shows the stop square while sweeping
+        boolean still = state.isStillMode() || (state.isPanorama() && !state.isRecording());
+        bottom.renderShutter(still, state.isRecording());
     }
 
     public void renderLutButton() {
@@ -325,6 +333,15 @@ public final class CameraScreenView extends FrameLayout {
     public void clearLiveCapturing() {
         removeCallbacks(hideLiveBadgeRunnable);
         top.badgeLiveCapturing.setVisibility(View.GONE);
+    }
+
+    public PanoramaGuideView panoramaGuide() {
+        return panoramaGuide;
+    }
+
+    public void renderPanoramaGuide(boolean panoramaMode) {
+        panoramaGuide.setVisibility(panoramaMode ? View.VISIBLE : View.GONE);
+        if (panoramaMode) panoramaGuide.reset();
     }
 
     public void showProgress(String text) {

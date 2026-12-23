@@ -39,6 +39,7 @@ public final class ScreenController implements ScreenActions, CameraSession.List
     private LivePhotoController livePhoto;
     private PhotoController photo;
     private RecordingController recording;
+    private PanoramaController panorama;
     private SettingsController settingsSheet;
     private boolean restoringMode = false;
 
@@ -56,6 +57,8 @@ public final class ScreenController implements ScreenActions, CameraSession.List
         FinishingController finishing = new FinishingController(activity, view);
         finishing.setOnSaved(this::refreshThumbnail);
         recording = new RecordingController(activity, settings, state, view, session, livePhoto, finishing);
+        panorama = new PanoramaController(activity, settings, state, view, session, luts);
+        panorama.setOnSaved(this::refreshThumbnail);
         recording.setOnSaved(this::refreshThumbnail);
         settingsSheet = new SettingsController(activity, state, view, session, livePhoto, presenter);
         session.connect(bokeh, livePhoto, luts, this);
@@ -93,9 +96,15 @@ public final class ScreenController implements ScreenActions, CameraSession.List
         photo.cancelTimer();
         photo.endScreenFlash();
         view.clearLiveCapturing();
+        panorama.stop(); // first: a sweep also sets the recording state
         recording.stopNow();
         livePhoto.stop();
         session.pause();
+    }
+
+    /** The phone was turned: a framed Live Photo clip has to be laid out again. */
+    public void onOrientationChanged() {
+        livePhoto.sync();
     }
 
     public void onDestroy() {
@@ -176,6 +185,8 @@ public final class ScreenController implements ScreenActions, CameraSession.List
         view.closePanels();
         if (state.isStillMode()) {
             photo.onShutter();
+        } else if (state.isPanorama()) {
+            panorama.toggle();
         } else {
             recording.toggle();
         }
@@ -209,11 +220,13 @@ public final class ScreenController implements ScreenActions, CameraSession.List
         if (session.camera() != null) session.camera().setCinematicMode(mode.usesBokeh());
         view.renderFraming(state);
         view.renderShutter(state);
+        view.renderPanoramaGuide(state.isPanorama());
         presenter.topBarAndControls();
 
         boolean needReopen = previous.isStill() != mode.isStill()
                 || (previous == CaptureMode.SLOMO) != (mode == CaptureMode.SLOMO)
                 || (previous == CaptureMode.MACRO) != (mode == CaptureMode.MACRO)
+                || (previous == CaptureMode.PANORAMA) != (mode == CaptureMode.PANORAMA)
                 || ((previous == CaptureMode.TIMELAPSE) != (mode == CaptureMode.TIMELAPSE)
                         && settings.getVideoResolution() == AppSettings.RES_4K);
         if (restoringMode) return; // no pipeline yet; opening it will use this mode
@@ -228,7 +241,7 @@ public final class ScreenController implements ScreenActions, CameraSession.List
     @Override
     public void onFlipCamera() {
         DeviceCameras cameras = state.cameras();
-        if (state.isRecording() || cameras == null || cameras.front == null) return;
+        if (state.isRecording() || state.isPanorama() || cameras == null || cameras.front == null) return;
         view.animateFlipButton();
         state.flipCamera();
         session.reopen();
@@ -243,7 +256,7 @@ public final class ScreenController implements ScreenActions, CameraSession.List
 
     @Override
     public void onFormatPill() {
-        if (state.isRecording()) return;
+        if (state.isRecording() || state.isPanorama()) return;
         if (state.isStillMode() || state.mode() == CaptureMode.SLOMO || state.mode() == CaptureMode.TIMELAPSE) {
             onControlsToggle();
             return;
@@ -310,6 +323,10 @@ public final class ScreenController implements ScreenActions, CameraSession.List
 
     @Override
     public void onAspectOrResolutionToggle() {
+        if (state.isPanorama()) {
+            toast("Panorama memakai resolusi tetap");
+            return;
+        }
         if (!state.isStillMode()) {
             onResolutionSelected(state.isEffective4K() ? AppSettings.RES_1080P : AppSettings.RES_4K);
             return;
@@ -447,6 +464,8 @@ public final class ScreenController implements ScreenActions, CameraSession.List
 
     /** Tap (focus) or long press (focus and lock) on the viewfinder. */
     public void focusAt(float x, float y, boolean lock) {
+        // Exposure stays locked for the whole sweep
+        if (state.isPanorama() && state.isRecording()) return;
         Camera2Engine camera = session.camera();
         View viewfinder = view.viewfinder();
         if (camera == null || viewfinder.getWidth() <= 0 || viewfinder.getHeight() <= 0) return;

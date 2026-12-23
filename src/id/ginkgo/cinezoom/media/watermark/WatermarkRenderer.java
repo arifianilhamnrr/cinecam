@@ -9,4 +9,9 @@ public interface WatermarkRenderer {
      * @return a new framed bitmap, or {@code photo} itself after drawing on it
      */
     Bitmap render(Bitmap photo, WatermarkInfo info);
+
+    /** Where the photo's top left corner lands in a framed result. */
+    default int[] photoOrigin(int width, int height) {
+        return new int[]{0, 0};
+    }
 }

@@ -30,6 +30,7 @@ public final class CameraState {
     public int deviceRotation() { return deviceRotation; }
 
     public boolean isStillMode() { return mode.isStill(); }
+    public boolean isPanorama() { return mode == CaptureMode.PANORAMA; }
     public boolean isBokehMode() { return mode.usesBokeh(); }
 
     public void setCameras(DeviceCameras cameras) { this.cameras = cameras; }
@@ -39,7 +40,7 @@ public final class CameraState {
 
     public void setMode(CaptureMode next) {
         mode = next;
-        if (next == CaptureMode.MACRO) {
+        if (next == CaptureMode.MACRO || next == CaptureMode.PANORAMA) {
             front = false;
             lens = LensRole.MAIN;
         }
@@ -66,7 +67,8 @@ public final class CameraState {
     public ZoomPlan zoomPlan() {
         CameraProfile p = selectedProfile();
         if (p == null) return ZoomPlan.singleLens(8f);
-        if (front || usesMacroLens()) return ZoomPlan.singleLens(p.maxZoomRatio);
+        // A panorama is swept with the main lens at 1x
+        if (front || usesMacroLens() || mode == CaptureMode.PANORAMA) return ZoomPlan.singleLens(p.maxZoomRatio);
         CameraProfile main = cameras.main;
         if (mode == CaptureMode.MACRO) {
             return ZoomPlan.rear(1f, main.maxZoomRatio, 0f, 0f, 0f, 0f);
@@ -94,12 +96,14 @@ public final class CameraState {
 
     public boolean isEffective4K() {
         return !mode.isStill() && mode != CaptureMode.SLOMO && mode != CaptureMode.TIMELAPSE
-                && supports4K()
+                && mode != CaptureMode.PANORAMA && supports4K()
                 && prefs.getVideoResolution() == AppSettings.RES_4K;
     }
 
     public int effectiveVideoFps() {
-        if (mode == CaptureMode.SLOMO || mode == CaptureMode.TIMELAPSE) return AppSettings.FPS_30;
+        if (mode == CaptureMode.SLOMO || mode == CaptureMode.TIMELAPSE || mode == CaptureMode.PANORAMA) {
+            return AppSettings.FPS_30;
+        }
         int wanted = prefs.getVideoFps();
         if (isEffective4K()) {
             // 4K is kept at 24 or 30 fps.

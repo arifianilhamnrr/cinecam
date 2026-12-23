@@ -19,5 +19,6 @@ javac -encoding UTF-8 -nowarn -cp "$JAR" -d "$OUT" \
     $SRC/model/*.java $SRC/lut/LutManager.java \
     $SEG/MaskOps.java $SEG/ColorSegmenter.java $SEG/Region.java $SEG/FaceBox.java $SEG/BlazeFace.java \
     $SEG/ProbabilityModel.java $SEG/FaceModel.java $SEG/ObjectModel.java $SEG/SceneSegmenter.java \
+    $SRC/media/pano/PanoramaStitcher.java \
     tests/LogicTests.java
 java -cp "$OUT:$JAR" LogicTests

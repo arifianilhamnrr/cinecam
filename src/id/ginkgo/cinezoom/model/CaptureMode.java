@@ -11,7 +11,8 @@ public enum CaptureMode {
     VIDEO("VIDEO"),
     PHOTO("PHOTO"),
     PORTRAIT("PORTRAIT"),
-    MACRO("MACRO");
+    MACRO("MACRO"),
+    PANORAMA("PANO");
 
     private final String label;
 

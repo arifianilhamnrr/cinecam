@@ -1,6 +1,9 @@
 package id.ginkgo.cinezoom.gl;
 
+import android.graphics.Bitmap;
+import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
+import android.opengl.GLUtils;
 import android.opengl.EGLSurface;
 import android.opengl.GLES11Ext;
 import android.opengl.GLES20;
@@ -299,6 +302,16 @@ public class GlVideoEngine {
             "  gl_FragColor = vec4(col, cov);\n" +
             "}\n";
 
+    static final String FRAGMENT_SHADER_OVERLAY =
+            "precision mediump float;\n" +
+            "uniform sampler2D uOverlay;\n" +
+            "uniform float uRotated;\n" +
+            "varying vec2 vScreenUv;\n" +
+            "void main() {\n" +
+            "  vec2 uv = (uRotated > 0.5) ? vec2(vScreenUv.y, 1.0 - vScreenUv.x) : vScreenUv;\n" +
+            "  gl_FragColor = texture2D(uOverlay, vec2(uv.x, 1.0 - uv.y));\n" +
+            "}\n";
+
     public interface SurfaceReadyCallback {
         void onCameraSurfaceReady(SurfaceTexture surfaceTexture, Surface cameraSurface);
     }
@@ -323,6 +336,15 @@ public class GlVideoEngine {
     /** Tells when a bokeh subject appears or disappears. */
     public interface SubjectListener {
         void onSubjectChanged(boolean present);
+    }
+
+    /** Receives upright copies of whole camera frames, at its own pace. */
+    public interface FrameTap {
+        /** Asked on the GL thread before each copy; return false while still busy. */
+        boolean wantsFrame();
+
+        /** @param rgba bottom-up pixels as read from OpenGL */
+        void onFrame(byte[] rgba);
     }
 
     public interface FaceListener {
@@ -423,6 +445,15 @@ public class GlVideoEngine {
     private volatile FaceListener faceListener;
     private volatile SubjectListener subjectListener;
     private volatile boolean reportPresence = false;
+    // GL thread only: watermark laid over the encoded frames
+    private Bitmap overlayBitmap;
+    private Rect overlayContent;
+    private int overlayTex = 0, overlayProgram = 0;
+    private boolean overlayDirty = false;
+    private volatile FrameTap frameTap;
+    private int frameTapW = 0, frameTapH = 0;
+    private int frameTapFbo = 0, frameTapTex = 0;
+    private ByteBuffer frameTapBuf;
     private final Supplier<SceneSegmenter> segmenterSource;
     private SceneSegmenter segmenter; // segmentation thread only
     private volatile boolean resetSegmenter = false;
@@ -672,6 +703,8 @@ public class GlVideoEngine {
         encoderRotateLandscape90 = false;
         trueHighSpeedSlowMo = false;
         cleanEncoder = false;
+        overlayBitmap = null;
+        overlayContent = null;
         onEncoderFrameRendered = null;
     }
 
@@ -783,6 +816,21 @@ public class GlVideoEngine {
     }
 
     /**
+     * Lays a watermark over everything recorded from now until the encoder is detached.
+     *
+     * @param overlay transparent picture covering the whole frame, in portrait orientation
+     * @param content where in it the camera image goes (equal to the whole for plain stamps)
+     */
+    public void setEncoderOverlay(Bitmap overlay, Rect content) {
+        if (glHandler == null) return;
+        glHandler.post(() -> {
+            overlayBitmap = overlay;
+            overlayContent = content;
+            overlayDirty = true;
+        });
+    }
+
+    /**
      * Records the plain picture while the preview keeps its bokeh, so that the finishing pass
      * can redo the blur from untouched pixels.
      */
@@ -792,6 +840,7 @@ public class GlVideoEngine {
     }
 
     public void release() {
+        frameTap = null;
         if (glHandler == null) return;
         final Object lock = new Object();
         glHandler.post(() -> {
@@ -855,6 +904,101 @@ public class GlVideoEngine {
             }
         }
         renderAllOutputs(System.nanoTime());
+        copyFrameForTap();
+    }
+
+    /** Starts or stops copying whole frames (no screen crop, no zoom) at the given size. */
+    public void setFrameTap(FrameTap tap, int width, int height) {
+        if (glHandler == null) return;
+        glHandler.post(() -> {
+            frameTap = tap;
+            if (tap != null) {
+                frameTapW = width;
+                frameTapH = height;
+            }
+        });
+    }
+
+    /** Camera image into its place inside the encoder frame, then the watermark on top. */
+    private void drawWithOverlay(float frozenMix) {
+        // Content rectangle as fractions of the portrait frame, origin bottom left
+        float fullW = overlayBitmap.getWidth();
+        float fullH = overlayBitmap.getHeight();
+        float left = overlayContent.left / fullW;
+        float bottom = 1f - overlayContent.bottom / fullH;
+        float width = overlayContent.width() / fullW;
+        float height = overlayContent.height() / fullH;
+        boolean rotated = encoderRotateLandscape90;
+        int x = Math.round(encoderW * (rotated ? 1f - bottom - height : left));
+        int y = Math.round(encoderH * (rotated ? left : bottom));
+        int w = Math.round(encoderW * (rotated ? height : width));
+        int h = Math.round(encoderH * (rotated ? width : height));
+
+        GLES20.glViewport(x, y, w, h);
+        buildMatrices(w, h, false, rotated);
+        drawMainPass(frozenMix, false, w, h, false, rotated, !cleanEncoder);
+
+        GLES20.glViewport(0, 0, encoderW, encoderH);
+        if (overlayProgram == 0) overlayProgram = createProgram(VERTEX_SHADER, FRAGMENT_SHADER_OVERLAY);
+        if (overlayTex == 0) {
+            int[] ids = new int[1];
+            GLES20.glGenTextures(1, ids, 0);
+            overlayTex = ids[0];
+            overlayDirty = true;
+        }
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, overlayTex);
+        if (overlayDirty) {
+            overlayDirty = false;
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, overlayBitmap, 0);
+        }
+        GLES20.glUseProgram(overlayProgram);
+        int aPos = GLES20.glGetAttribLocation(overlayProgram, "aPos");
+        int aTex = GLES20.glGetAttribLocation(overlayProgram, "aTex");
+        for (String name : new String[]{"uTexMatrix", "uLiveMatrix", "uFrozenMatrix"}) {
+            int location = GLES20.glGetUniformLocation(overlayProgram, name);
+            if (location >= 0) GLES20.glUniformMatrix4fv(location, 1, false, identityMatrix, 0);
+        }
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(overlayProgram, "uRotated"), rotated ? 1f : 0f);
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(overlayProgram, "uOverlay"), 0);
+        // Bitmaps upload with premultiplied alpha
+        GLES20.glEnable(GLES20.GL_BLEND);
+        GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA);
+        bindQuad(aPos, aTex);
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+        GLES20.glDisable(GLES20.GL_BLEND);
+    }
+
+    private void copyFrameForTap() {
+        FrameTap tap = frameTap;
+        if (tap == null || !hasFrame || !tap.wantsFrame()) return;
+        eglCore.makeDummyCurrent();
+        if (frameTapFbo == 0) {
+            int[] ids = new int[1];
+            GLES20.glGenTextures(1, ids, 0);
+            frameTapTex = ids[0];
+            GLES20.glGenFramebuffers(1, ids, 0);
+            frameTapFbo = ids[0];
+        }
+        if (frameTapBuf == null || frameTapBuf.capacity() != frameTapW * frameTapH * 4) {
+            frameTapBuf = ByteBuffer.allocateDirect(frameTapW * frameTapH * 4).order(ByteOrder.nativeOrder());
+            setupFboTexture(frameTapFbo, frameTapTex, frameTapW, frameTapH);
+        }
+        float[] matrix = new float[16];
+        buildSingleMatrix(matrix, frameTapW, frameTapH, false, 1.0f, false);
+        captureLiveFrameToFbo(frameTapFbo, frameTapW, frameTapH, matrix);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, frameTapFbo);
+        frameTapBuf.position(0);
+        GLES20.glReadPixels(0, 0, frameTapW, frameTapH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, frameTapBuf);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+        byte[] rgba = new byte[frameTapW * frameTapH * 4];
+        frameTapBuf.position(0);
+        frameTapBuf.get(rgba);
+        tap.onFrame(rgba);
     }
 
     private float computeFrozenMix() {
@@ -1146,9 +1290,13 @@ public class GlVideoEngine {
                 encodedFrameCount++;
 
                 eglCore.makeCurrent(encoderEglSurface);
-                GLES20.glViewport(0, 0, encoderW, encoderH);
-                buildMatrices(encoderW, encoderH, false, encoderRotateLandscape90);
-                drawMainPass(frozenMix, false, encoderW, encoderH, false, encoderRotateLandscape90, !cleanEncoder);
+                if (overlayBitmap == null) {
+                    GLES20.glViewport(0, 0, encoderW, encoderH);
+                    buildMatrices(encoderW, encoderH, false, encoderRotateLandscape90);
+                    drawMainPass(frozenMix, false, encoderW, encoderH, false, encoderRotateLandscape90, !cleanEncoder);
+                } else {
+                    drawWithOverlay(frozenMix);
+                }
                 eglCore.setPresentationTime(encoderEglSurface, ptsNs);
                 eglCore.swapBuffers(encoderEglSurface);
                 if (onEncoderFrameRendered != null) {

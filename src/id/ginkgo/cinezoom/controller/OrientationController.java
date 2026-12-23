@@ -13,6 +13,7 @@ public final class OrientationController {
     private final CameraState state;
     private final CameraScreenView view;
     private final CameraSession session;
+    private final ScreenController screen;
     private final OrientationEventListener listener;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
@@ -25,6 +26,7 @@ public final class OrientationController {
     };
 
     public OrientationController(Context context, ScreenController screen) {
+        this.screen = screen;
         this.state = screen.state();
         this.view = screen.view();
         this.session = screen.session();
@@ -49,6 +51,7 @@ public final class OrientationController {
             float uiRotation = (360 - snapped) % 360;
             if (uiRotation > 180) uiRotation -= 360;
             view.setUiRotation(uiRotation);
+            screen.onOrientationChanged();
         }
     }
 

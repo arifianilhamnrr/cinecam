@@ -1,6 +1,8 @@
 package id.ginkgo.cinezoom.gl;
 
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.opengl.GLUtils;
 import android.graphics.SurfaceTexture;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
@@ -24,6 +26,9 @@ import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 
 import id.ginkgo.cinezoom.media.MediaStoreHelper;
+import id.ginkgo.cinezoom.media.watermark.VideoOverlay;
+import id.ginkgo.cinezoom.media.watermark.WatermarkInfo;
+import id.ginkgo.cinezoom.media.watermark.WatermarkRenderer;
 import id.ginkgo.cinezoom.model.CoordinateMapper;
 import id.ginkgo.cinezoom.model.TapTrack;
 import id.ginkgo.cinezoom.segmentation.SceneSegmenter;
@@ -46,8 +51,14 @@ public final class VideoFinisher {
         /** The preview was mirrored but the recording is not. */
         public final boolean mirrored;
         public final float fStop;
+        /** Video watermark to add, or null. */
+        public final WatermarkRenderer stamp;
+        public final WatermarkInfo caption;
 
-        public Job(Uri source, TapTrack taps, float viewAspect, boolean mirrored, float fStop) {
+        public Job(Uri source, TapTrack taps, float viewAspect, boolean mirrored, float fStop,
+                   WatermarkRenderer stamp, WatermarkInfo caption) {
+            this.stamp = stamp;
+            this.caption = caption;
             this.source = source;
             this.taps = taps;
             this.viewAspect = viewAspect;
@@ -91,7 +102,7 @@ public final class VideoFinisher {
     private final Context context;
     private volatile boolean cancelled = false;
 
-    private int program, blurProgram, copyProgram;
+    private int program, blurProgram, copyProgram, stampProgram, stampTex;
     private int oesTex, maskTex, analysisTex, analysisFbo, sharpTex, sharpFbo, blurATex, blurAFbo, blurBTex, blurBFbo;
     private final FloatBuffer quad;
     private final float[] stMatrix = new float[16];
@@ -171,6 +182,10 @@ public final class VideoFinisher {
             int analysisW = Math.min(ANALYSIS_WIDTH, uprightW) & ~1;
             int analysisH = Math.round(analysisW * uprightH / (float) uprightW) & ~1;
             createResources(analysisW, analysisH);
+            if (job.stamp != null) {
+                uploadStamp(VideoOverlay.create(job.stamp, job.caption, uprightW, uprightH)
+                        .counterRotated(rotation).bitmap);
+            }
             Matrix.setIdentityM(identity, 0);
             Matrix.setIdentityM(toCoded, 0);
             Matrix.rotateM(toCoded, 0, rotation, 0f, 0f, 1f);
@@ -246,6 +261,7 @@ public final class VideoFinisher {
                             blur(analysisW, analysisH, job.fStop);
                             egl.makeCurrent(output);
                             composite(width, height, strength(job.fStop) * fade);
+                            if (job.stamp != null) drawStamp();
                             egl.setPresentationTime(output, timeUs * 1000L);
                             egl.swapBuffers(output);
 
@@ -504,6 +520,29 @@ public final class VideoFinisher {
         bind(program, "uBlur", 1, GLES20.GL_TEXTURE_2D, blurBTex);
         bind(program, "uMask", 2, GLES20.GL_TEXTURE_2D, maskTex);
         draw(program);
+    }
+
+    private void uploadStamp(Bitmap bitmap) {
+        stampProgram = GlVideoEngine.createProgram(GlVideoEngine.VERTEX_SHADER, GlVideoEngine.FRAGMENT_SHADER_OVERLAY);
+        int[] ids = new int[1];
+        GLES20.glGenTextures(1, ids, 0);
+        stampTex = ids[0];
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, stampTex);
+        parameters(GLES20.GL_TEXTURE_2D);
+        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0);
+    }
+
+    private void drawStamp() {
+        GLES20.glUseProgram(stampProgram);
+        matrix(stampProgram, "uTexMatrix", identity);
+        matrix(stampProgram, "uLiveMatrix", identity);
+        matrix(stampProgram, "uFrozenMatrix", identity);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(stampProgram, "uRotated"), 0f);
+        bind(stampProgram, "uOverlay", 0, GLES20.GL_TEXTURE_2D, stampTex);
+        GLES20.glEnable(GLES20.GL_BLEND);
+        GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA);
+        draw(stampProgram);
+        GLES20.glDisable(GLES20.GL_BLEND);
     }
 
     private static void closeQuietly(MediaCodec codec) {

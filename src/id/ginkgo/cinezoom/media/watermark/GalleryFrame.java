@@ -7,12 +7,22 @@ import android.graphics.Typeface;
 
 /** An even white border with a wider caption strip underneath, like a mounted print. */
 final class GalleryFrame implements WatermarkRenderer {
+    private static int border(int width, int height) {
+        return Math.max(16, Math.round(Math.min(width, height) * 0.035f));
+    }
+
+    @Override
+    public int[] photoOrigin(int width, int height) {
+        int b = border(width, height);
+        return new int[]{b, b};
+    }
+
     @Override
     public Bitmap render(Bitmap photo, WatermarkInfo info) {
         int w = photo.getWidth();
         int h = photo.getHeight();
         int shortSide = Math.min(w, h);
-        int border = Math.max(16, Math.round(shortSide * 0.035f));
+        int border = border(w, h);
         int caption = Math.max(100, Math.round(shortSide * 0.13f));
 
         Bitmap out = Bitmap.createBitmap(w + border * 2, h + border + caption, Bitmap.Config.ARGB_8888);

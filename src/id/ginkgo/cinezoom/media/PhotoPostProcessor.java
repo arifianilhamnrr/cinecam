@@ -230,6 +230,26 @@ public class PhotoPostProcessor {
         }
     }
 
+    /** Applies the chosen look and watermark to a stitched panorama and saves it. */
+    public static Uri savePanorama(Context ctx, Bitmap panorama, PhotoMeta meta) throws Exception {
+        Bitmap work = panorama;
+        if (meta.leicaFilter != AppSettings.LEICA_OFF) applyLeicaFilter(work, meta.leicaFilter);
+        if (meta.composedLutRgba != null && meta.composedLutRgba.length >= LutManager.ATLAS_BYTES) {
+            LutManager.applyLutToBitmap(work, meta.composedLutRgba);
+        }
+        if (meta.leicaWatermark) {
+            Bitmap framed = Watermarks.of(meta.watermarkStyle).render(work, captionFor(meta));
+            if (framed != work) {
+                work.recycle();
+                work = framed;
+            }
+        }
+        byte[] jpeg = compressWithExif(ctx, work, meta);
+        work.recycle();
+        return MediaStoreHelper.savePhotoBytes(ctx, jpeg,
+                MediaStoreHelper.timestampName("PANO", "jpg"), "image/jpeg");
+    }
+
     private static Uri finalizeAndSave(Context ctx, byte[] finalJpeg, PhotoMeta meta) throws Exception {
         if (meta != null && meta.livePhotoTicket != null) {
             LivePhotoBuffer.CaptureResultData live = meta.livePhotoTicket.await(2600L);

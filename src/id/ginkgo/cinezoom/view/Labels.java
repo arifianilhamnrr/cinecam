@@ -35,6 +35,8 @@ public final class Labels {
                 String lens = state.usesMacroLens() ? profile.photoMegapixels(false) + "MP" : "2x";
                 return "MACRO · " + lens + " · " + aspect + timer;
             }
+            case PANORAMA:
+                return "PANORAMA";
             case PORTRAIT:
                 return "PORTRAIT · " + aspect + timer;
             case PHOTO: {
