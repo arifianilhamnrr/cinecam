@@ -24,6 +24,7 @@ public final class PhotoController {
     private final CameraSession session;
     private final LivePhotoController livePhoto;
     private final LutController luts;
+    private final DoubleExposureController doubleExposure;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private int timerRemainingSec = 0;
@@ -47,7 +48,9 @@ public final class PhotoController {
     private final Runnable endFlashRunnable = this::endScreenFlash;
 
     public PhotoController(Activity activity, AppSettings settings, CameraState state, CameraScreenView view,
-                           CameraSession session, LivePhotoController livePhoto, LutController luts) {
+                           CameraSession session, LivePhotoController livePhoto, LutController luts,
+                           DoubleExposureController doubleExposure) {
+        this.doubleExposure = doubleExposure;
         this.activity = activity;
         this.settings = settings;
         this.state = state;
@@ -153,8 +156,9 @@ public final class PhotoController {
 
     private void capture() {
         Camera2Engine camera = session.camera();
-        if (camera == null) return;
+        if (camera == null || doubleExposure.isBusy()) return;
         final PhotoPostProcessor.PhotoMeta meta = buildMeta();
+        doubleExposure.prepare(meta);
         final int rotation = state.deviceRotation();
         meta.livePhotoTicket = livePhoto.trigger(rotation);
         if (meta.finishing) {

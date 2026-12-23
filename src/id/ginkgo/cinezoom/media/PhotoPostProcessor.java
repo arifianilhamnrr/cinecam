@@ -35,6 +35,7 @@ import id.ginkgo.cinezoom.segmentation.SceneSegmenter;
 import id.ginkgo.cinezoom.segmentation.Segmenters;
 import id.ginkgo.cinezoom.lut.LutManager;
 import id.ginkgo.cinezoom.model.AppSettings;
+import id.ginkgo.cinezoom.model.ExposureBlend;
 import id.ginkgo.cinezoom.media.watermark.WatermarkInfo;
 import id.ginkgo.cinezoom.media.watermark.Watermarks;
 import id.ginkgo.cinezoom.model.WatermarkStyle;
@@ -80,6 +81,12 @@ public class PhotoPostProcessor {
         public int photoAspectRatio = AppSettings.ASPECT_4_3;
         public LivePhotoBuffer.CaptureTicket livePhotoTicket = null;
 
+        /** Set when this shot is one half of a double exposure. */
+        public DoubleExposure doubleExposure = null;
+        public ExposureBlend exposureBlend = ExposureBlend.AVERAGE;
+        /** Clockwise degrees from the phone's portrait view to the upright picture. */
+        public int exposureTurn = 0;
+
         public PhotoMeta copy() {
             PhotoMeta m = new PhotoMeta();
             m.iso = this.iso;
@@ -105,16 +112,21 @@ public class PhotoPostProcessor {
             m.leicaWatermark = this.leicaWatermark;
             m.photoAspectRatio = this.photoAspectRatio;
             m.livePhotoTicket = this.livePhotoTicket;
+            m.doubleExposure = this.doubleExposure;
+            m.exposureBlend = this.exposureBlend;
+            m.exposureTurn = this.exposureTurn;
             return m;
         }
     }
 
+    /** @return the saved photo, or null when it was kept as the first half of a double exposure. */
     public static Uri processAndSave(Context ctx, byte[] jpegBytes, PhotoMeta meta) throws Exception {
         if (meta == null) meta = new PhotoMeta();
         boolean needsCrop = meta.photoAspectRatio != AppSettings.ASPECT_4_3;
         boolean needsDigitalZoom = meta.digitalCropZoom > 1.02f;
         boolean hasLut = meta.composedLutRgba != null && meta.composedLutRgba.length >= LutManager.ATLAS_BYTES;
         boolean needsProcessing = meta.portraitBokeh
+                || meta.doubleExposure != null
                 || meta.leicaFilter != AppSettings.LEICA_OFF
                 || hasLut
                 || meta.leicaWatermark
@@ -180,6 +192,17 @@ public class PhotoPostProcessor {
                 applyPortraitBokeh(ctx, work, meta);
             }
 
+            // Mirrored before blending, so that both halves match the viewfinder
+            boolean flip = meta.isFront && meta.flipFront;
+            if (meta.doubleExposure != null) {
+                if (flip) work = mirrored(work);
+                flip = false;
+                if (!meta.doubleExposure.add(work, meta.exposureTurn, meta.exposureBlend)) {
+                    work = null; // now owned by the double exposure
+                    return null;
+                }
+            }
+
             // 2. Leica Color Grading Filter
             if (meta.leicaFilter != AppSettings.LEICA_OFF) {
                 applyLeicaFilter(work, meta.leicaFilter);
@@ -192,15 +215,7 @@ public class PhotoPostProcessor {
 
             // 2c. Selfie mirror: some front HALs already mirror the JPEG and most do not; flip
             // whenever the file does not yet match what the user chose.
-            if (meta.isFront && meta.flipFront) {
-                android.graphics.Matrix mm = new android.graphics.Matrix();
-                mm.postScale(-1f, 1f, work.getWidth() / 2f, work.getHeight() / 2f);
-                Bitmap mirrored = Bitmap.createBitmap(work, 0, 0, work.getWidth(), work.getHeight(), mm, true);
-                if (mirrored != work) {
-                    work.recycle();
-                    work = mirrored;
-                }
-            }
+            if (flip) work = mirrored(work);
 
             // 3. Ginkgo Optics Watermark Frame
             if (meta.leicaWatermark) {
@@ -228,6 +243,18 @@ public class PhotoPostProcessor {
                 work.recycle();
             }
         }
+    }
+
+    /** @return the picture flipped left to right; the original is recycled. */
+    private static Bitmap mirrored(Bitmap picture) {
+        Matrix flip = new Matrix();
+        flip.postScale(-1f, 1f, picture.getWidth() / 2f, picture.getHeight() / 2f);
+        Bitmap out = Bitmap.createBitmap(picture, 0, 0, picture.getWidth(), picture.getHeight(), flip, true);
+        if (out != picture) picture.recycle();
+        if (out.isMutable()) return out;
+        Bitmap editable = out.copy(Bitmap.Config.ARGB_8888, true);
+        out.recycle();
+        return editable;
     }
 
     /** Applies the chosen look and watermark to a stitched panorama and saves it. */
@@ -260,7 +287,8 @@ public class PhotoPostProcessor {
                 return MediaStoreHelper.savePhotoBytes(ctx, motionPhotoBytes, mvName, "image/jpeg");
             }
         }
-        String name = MediaStoreHelper.timestampName((meta != null && meta.portraitBokeh) ? "PRT" : "IMG", "jpg");
+        String name = MediaStoreHelper.timestampName(meta == null ? "IMG"
+                : meta.doubleExposure != null ? "DBL" : meta.portraitBokeh ? "PRT" : "IMG", "jpg");
         return MediaStoreHelper.savePhotoBytes(ctx, finalJpeg, name, "image/jpeg");
     }
 

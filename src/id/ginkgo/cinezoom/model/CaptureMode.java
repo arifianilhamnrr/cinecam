@@ -12,7 +12,8 @@ public enum CaptureMode {
     PHOTO("PHOTO"),
     PORTRAIT("PORTRAIT"),
     MACRO("MACRO"),
-    PANORAMA("PANO");
+    PANORAMA("PANO"),
+    DOUBLE_EXPOSURE("DOUBLE");
 
     private final String label;
 
@@ -26,7 +27,12 @@ public enum CaptureMode {
 
     /** Modes where the shutter takes a still photo. */
     public boolean isStill() {
-        return this == PHOTO || this == PORTRAIT || this == MACRO;
+        return this == PHOTO || this == PORTRAIT || this == MACRO || this == DOUBLE_EXPOSURE;
+    }
+
+    /** Still modes that can also record a Live Photo clip. */
+    public boolean allowsLivePhoto() {
+        return isStill() && this != DOUBLE_EXPOSURE;
     }
 
     /** Modes that blur the background behind a subject. */

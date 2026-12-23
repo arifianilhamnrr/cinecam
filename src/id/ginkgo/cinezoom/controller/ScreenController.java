@@ -40,6 +40,7 @@ public final class ScreenController implements ScreenActions, CameraSession.List
     private PhotoController photo;
     private RecordingController recording;
     private PanoramaController panorama;
+    private DoubleExposureController doubleExposure;
     private SettingsController settingsSheet;
     private boolean restoringMode = false;
 
@@ -53,7 +54,8 @@ public final class ScreenController implements ScreenActions, CameraSession.List
         bokeh = new BokehController(settings, state, view);
         luts = new LutController(activity, settings, view, session);
         livePhoto = new LivePhotoController(activity, settings, state, view, session);
-        photo = new PhotoController(activity, settings, state, view, session, livePhoto, luts);
+        doubleExposure = new DoubleExposureController(settings, state, view, session);
+        photo = new PhotoController(activity, settings, state, view, session, livePhoto, luts, doubleExposure);
         FinishingController finishing = new FinishingController(activity, view);
         finishing.setOnSaved(this::refreshThumbnail);
         recording = new RecordingController(activity, settings, state, view, session, livePhoto, finishing);
@@ -94,6 +96,7 @@ public final class ScreenController implements ScreenActions, CameraSession.List
 
     public void onPause() {
         photo.cancelTimer();
+        doubleExposure.reset(); // the ghost lives in the GL engine, which goes away
         photo.endScreenFlash();
         view.clearLiveCapturing();
         panorama.stop(); // first: a sweep also sets the recording state
@@ -129,6 +132,7 @@ public final class ScreenController implements ScreenActions, CameraSession.List
             view.closePanels();
             return true;
         }
+        if (doubleExposure.reset()) return true;
         return false;
     }
 
@@ -162,11 +166,13 @@ public final class ScreenController implements ScreenActions, CameraSession.List
     @Override
     public void onFailure(String message) {
         photo.onCameraError();
+        doubleExposure.onFailure();
         toast(message);
     }
 
     @Override
     public void onShutterFired() {
+        doubleExposure.onShutterFired();
         photo.onShutterFired();
     }
 
@@ -174,7 +180,10 @@ public final class ScreenController implements ScreenActions, CameraSession.List
     public void onPhotoSaved(boolean isRaw) {
         refreshThumbnail();
         if (isRaw) toast("Foto + RAW DNG tersimpan");
-        else photo.onPhotoSaved();
+        else {
+            photo.onPhotoSaved();
+            doubleExposure.onPhotoSaved();
+        }
     }
 
     // ==================== Modes and shutter ====================
@@ -221,6 +230,7 @@ public final class ScreenController implements ScreenActions, CameraSession.List
         view.renderFraming(state);
         view.renderShutter(state);
         view.renderPanoramaGuide(state.isPanorama());
+        doubleExposure.reset();
         presenter.topBarAndControls();
 
         boolean needReopen = previous.isStill() != mode.isStill()
@@ -386,6 +396,17 @@ public final class ScreenController implements ScreenActions, CameraSession.List
     public void onTimeLapseSelected(int speed) {
         settings.setTimeLapseSpeed(speed);
         presenter.topBarAndControls();
+    }
+
+    @Override
+    public void onExposureBlendSelected(int blend) {
+        doubleExposure.selectBlend(blend);
+        presenter.topBarAndControls();
+    }
+
+    @Override
+    public void onDoubleExposureReset() {
+        doubleExposure.reset();
     }
 
     @Override

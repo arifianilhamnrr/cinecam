@@ -51,7 +51,7 @@ public final class LivePhotoController {
     /** Starts or stops the buffer so that it matches the current screen. */
     public void sync() {
         GlVideoEngine gl = session.gl();
-        boolean shouldRun = state.isStillMode()
+        boolean shouldRun = state.mode().allowsLivePhoto()
                 && !state.isRecording()
                 && settings.isLivePhotoEnabled()
                 && gl != null
@@ -131,7 +131,7 @@ public final class LivePhotoController {
 
     /** A ticket for the clip around this shutter press, or null when Live Photo is off. */
     public LivePhotoBuffer.CaptureTicket trigger(int deviceRotation) {
-        if (!state.isStillMode() || !settings.isLivePhotoEnabled() || !buffer.isRunning()) return null;
+        if (!state.mode().allowsLivePhoto() || !settings.isLivePhotoEnabled() || !buffer.isRunning()) return null;
         LivePhotoBuffer.CaptureTicket ticket = buffer.triggerCapture(deviceRotation);
         view.showLiveCapturing(LivePhotoBuffer.POST_SHUTTER_MS + 160L);
         return ticket;

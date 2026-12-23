@@ -27,6 +27,8 @@ public final class TopBarView extends LinearLayout {
     TextView rackFocusBadge, bokehHintBadge, badgeRecTimer, badgeAeAfLock, badgeLiveCapturing;
     /** Progress of the finishing pass, styled like the subject hint. */
     TextView progressBadge;
+    /** Which of the two shots comes next; tapping starts over. */
+    TextView doubleBadge;
     LinearLayout topRightRow, aperturePill, apertureDrawer;
     QuickSettingsPopover quickPopover;
     ImageView btnLivePhoto, btnFlash, btnSettings;
@@ -221,6 +223,17 @@ public final class TopBarView extends LinearLayout {
         bokehHintBadge.setBackground(hintBg);
         bokehHintBadge.setVisibility(View.GONE);
         subStatusRow.addView(bokehHintBadge);
+
+        doubleBadge = new TextView(context);
+        doubleBadge.setTextSize(10.5f);
+        doubleBadge.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        doubleBadge.setPadding(Ui.dp(context, 12), Ui.dp(context, 5), Ui.dp(context, 12), Ui.dp(context, 5));
+        doubleBadge.setVisibility(View.GONE);
+        doubleBadge.setOnClickListener(v -> actions.onDoubleExposureReset());
+        LinearLayout.LayoutParams dbLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        dbLp.rightMargin = Ui.dp(context, 6);
+        subStatusRow.addView(doubleBadge, dbLp);
 
         progressBadge = new TextView(context);
         progressBadge.setTextColor(0xFFFFD60A);

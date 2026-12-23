@@ -3,6 +3,7 @@ package id.ginkgo.cinezoom.view;
 import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.view.Gravity;
 import android.view.SurfaceView;
 import android.view.View;
@@ -208,7 +209,7 @@ public final class CameraScreenView extends FrameLayout {
         int fm = settings.getFlashMode();
         top.btnFlash.setImageResource(fm == AppSettings.FLASH_ON ? R.drawable.ic_flash_on
                 : (fm == AppSettings.FLASH_AUTO ? R.drawable.ic_flash_auto : R.drawable.ic_flash_off));
-        top.btnLivePhoto.setVisibility(state.isStillMode() ? View.VISIBLE : View.GONE);
+        top.btnLivePhoto.setVisibility(state.mode().allowsLivePhoto() ? View.VISIBLE : View.GONE);
         top.btnLivePhoto.setImageResource(settings.isLivePhotoEnabled()
                 ? R.drawable.ic_live_photo_on : R.drawable.ic_live_photo_off);
         top.formatPill.setText(formatText);
@@ -342,6 +343,18 @@ public final class CameraScreenView extends FrameLayout {
     public void renderPanoramaGuide(boolean panoramaMode) {
         panoramaGuide.setVisibility(panoramaMode ? View.VISIBLE : View.GONE);
         if (panoramaMode) panoramaGuide.reset();
+    }
+
+    public void renderDoubleExposure(boolean active, boolean hasFirst) {
+        TextView badge = top.doubleBadge;
+        badge.setVisibility(active ? View.VISIBLE : View.GONE);
+        badge.setText(hasFirst ? "Jepretan 2 dari 2 · Tap Ulang" : "Jepretan 1 dari 2");
+        badge.setTextColor(hasFirst ? Color.BLACK : 0xE6FFFFFF);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(hasFirst ? 0xEEFFD60A : 0x7814141A);
+        bg.setCornerRadius(Ui.dp(getContext(), 14));
+        badge.setBackground(bg);
+        badge.setClickable(hasFirst);
     }
 
     public void showProgress(String text) {

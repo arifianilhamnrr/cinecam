@@ -27,6 +27,8 @@ public interface ScreenActions extends ProDrawerView.Listener {
     void onApertureChanged(float fStop);
     void onSlowMoSelected(int factor);
     void onTimeLapseSelected(int speed);
+    void onExposureBlendSelected(int blend);
+    void onDoubleExposureReset();
     void onZoomSpeedSelected(int speed);
     void onResolutionSelected(int resolution);
     void onFpsSelected(int fps);

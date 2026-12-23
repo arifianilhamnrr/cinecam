@@ -21,6 +21,7 @@ import java.nio.FloatBuffer;
 import java.util.function.Supplier;
 
 import id.ginkgo.cinezoom.lut.LutManager;
+import id.ginkgo.cinezoom.model.ExposureBlend;
 import id.ginkgo.cinezoom.segmentation.FaceBox;
 import id.ginkgo.cinezoom.segmentation.SceneSegmenter;
 import id.ginkgo.cinezoom.segmentation.Segmenters;
@@ -124,6 +125,7 @@ public class GlVideoEngine {
             "uniform float uFrozenMix;\n" +
             "uniform float uPeaking;\n" +
             "uniform float uBokehStrength;\n" +
+            "uniform float uGhostMode;\n" +
             "uniform float uRotateEnc90;\n" +
             "uniform float uFlipMaskX;\n" +
             "uniform vec2 uMaskScale;\n" +
@@ -196,6 +198,14 @@ public class GlVideoEngine {
             "      vec4 bokeh = texture2D(uBokehTex, mapUv);\n" +
             "      col = mix(col, bokeh, blurMask);\n" +
             "    }\n" +
+            "  }\n" +
+            "  if (uGhostMode > 0.5) {\n" +
+            "    // First half of a double exposure; same formulas as ExposureBlend\n" +
+            "    vec3 ghost = texture2D(uBokehTex, uprightUv).rgb;\n" +
+            "    if (uGhostMode < 1.5) col.rgb = (col.rgb + ghost) * 0.5;\n" +
+            "    else if (uGhostMode < 2.5) col.rgb = 1.0 - (1.0 - col.rgb) * (1.0 - ghost);\n" +
+            "    else if (uGhostMode < 3.5) col.rgb = max(col.rgb, ghost);\n" +
+            "    else col.rgb = min(col.rgb, ghost);\n" +
             "  }\n" +
             "  col.rgb = applyLeicaColor(col.rgb, uLeicaFilter, uprightUv);\n" +
             "  if (uLutEnabled > 0.5) {\n" +
@@ -450,6 +460,9 @@ public class GlVideoEngine {
     private Rect overlayContent;
     private int overlayTex = 0, overlayProgram = 0;
     private boolean overlayDirty = false;
+    // GL thread only: 0 = no ghost, else ExposureBlend ordinal + 1
+    private int ghostMode = 0;
+    private int ghostFbo = 0, ghostTex = 0;
     private volatile FrameTap frameTap;
     private int frameTapW = 0, frameTapH = 0;
     private int frameTapFbo = 0, frameTapTex = 0;
@@ -905,6 +918,41 @@ public class GlVideoEngine {
         }
         renderAllOutputs(System.nanoTime());
         copyFrameForTap();
+    }
+
+    /** Keeps what the viewfinder shows now and blends it over the live picture from here on. */
+    public void captureGhost(ExposureBlend blend) {
+        if (glHandler == null) return;
+        glHandler.post(() -> {
+            if (!hasFrame || eglCore == null) return;
+            eglCore.makeDummyCurrent();
+            int w = 720;
+            int h = Math.max(16, Math.round(w * previewH / (float) Math.max(1, previewW)));
+            if (ghostTex == 0) {
+                int[] ids = new int[1];
+                GLES20.glGenTextures(1, ids, 0);
+                ghostTex = ids[0];
+                GLES20.glGenFramebuffers(1, ids, 0);
+                ghostFbo = ids[0];
+            }
+            setupFboTexture(ghostFbo, ghostTex, w, h);
+            float[] matrix = new float[16];
+            buildSingleMatrix(matrix, previewW, previewH, frontMirrored && frontPreviewMirror,
+                    computeLiveMicroZoomScale(), false);
+            captureLiveFrameToFbo(ghostFbo, w, h, matrix);
+            ghostMode = blend.ordinal() + 1;
+        });
+    }
+
+    public void setGhostBlend(ExposureBlend blend) {
+        if (glHandler == null) return;
+        glHandler.post(() -> {
+            if (ghostMode > 0) ghostMode = blend.ordinal() + 1;
+        });
+    }
+
+    public void clearGhost() {
+        if (glHandler != null) glHandler.post(() -> ghostMode = 0);
     }
 
     /** Starts or stops copying whole frames (no screen crop, no zoom) at the given size. */
@@ -1470,6 +1518,10 @@ public class GlVideoEngine {
             float fStr = Math.max(0.32f, Math.min(1.0f, (8.8f - cinematicFStop) / 7.4f));
             bokehStrength = fStr * curBokehAlpha;
         }
+        // The ghost takes the bokeh texture's place; the two are never used together
+        boolean ghost = isPreview && ghostMode > 0;
+        if (ghost) bokehStrength = 0f;
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(mainProgram, "uGhostMode"), ghost ? ghostMode : 0f);
         GLES20.glUniform1f(uBokehStr, bokehStrength);
         if (uRot90 >= 0) GLES20.glUniform1f(uRot90, rotateEnc90 ? 1.0f : 0.0f);
         if (uFlipX >= 0) {
@@ -1490,7 +1542,7 @@ public class GlVideoEngine {
         GLES20.glUniform1i(uFrozen, 1);
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE2);
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, blurTexBId);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ghost ? ghostTex : blurTexBId);
         GLES20.glUniform1i(uBokeh, 2);
 
         if (uMask >= 0) {

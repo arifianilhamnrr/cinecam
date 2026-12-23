@@ -18,6 +18,7 @@ import id.ginkgo.cinezoom.R;
 import id.ginkgo.cinezoom.model.AppSettings;
 import id.ginkgo.cinezoom.model.CameraState;
 import id.ginkgo.cinezoom.model.CaptureMode;
+import id.ginkgo.cinezoom.model.ExposureBlend;
 
 /**
  * The 6-dot popover: a row of round toggles, the photographic style bar, and one row that
@@ -304,6 +305,14 @@ public final class ControlsPopover extends LinearLayout {
                 TextView ch = Ui.chip(context, "Lapse " + spd + "x");
                 Ui.styleChip(ch, cur == spd, tint);
                 ch.setOnClickListener(v -> tick(v, () -> actions.onTimeLapseSelected(spd)));
+                ctrlContextRow.addView(ch);
+            }
+        } else if (state.mode() == CaptureMode.DOUBLE_EXPOSURE) {
+            ctrlContextRow.setVisibility(View.VISIBLE);
+            for (ExposureBlend blend : ExposureBlend.values()) {
+                TextView ch = Ui.chip(context, blend.label());
+                Ui.styleChip(ch, settings.getExposureBlend() == blend, tint);
+                ch.setOnClickListener(v -> tick(v, () -> actions.onExposureBlendSelected(blend.ordinal())));
                 ctrlContextRow.addView(ch);
             }
         } else if (!state.isStillMode() && !state.isPanorama()) {

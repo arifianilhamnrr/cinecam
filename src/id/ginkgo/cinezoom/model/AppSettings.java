@@ -174,6 +174,14 @@ public class AppSettings implements VideoPreferences {
         prefs.edit().putInt("watermark_style", style.ordinal()).apply();
     }
 
+    public ExposureBlend getExposureBlend() {
+        return ExposureBlend.fromIndex(prefs.getInt("exposure_blend", 0));
+    }
+
+    public void setExposureBlend(int index) {
+        prefs.edit().putInt("exposure_blend", index).apply();
+    }
+
     public VideoStamp getVideoStamp() {
         return VideoStamp.fromIndex(prefs.getInt("video_stamp", 0));
     }

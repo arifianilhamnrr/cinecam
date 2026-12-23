@@ -2,12 +2,13 @@
 
 Native Android Camera2 + OpenGL ES 2.0 camera app, built without Gradle (also directly in Termux on ARM64). It started on the **Xiaomi Redmi Note 8 (`ginkgo`)** and now adapts to the cameras of any phone with Android 11 or newer.
 
-## Features (v0.11.0)
+## Features (v0.12.0)
 - **Works with each phone's cameras:** main, ultrawide, telephoto, macro and front are recognised from their characteristics, including logical multi-cameras that reach ultrawide and tele through the zoom ratio. *Settings → Cek Kamera HP Ini* lists what every camera supports, tests them one by one and shares the report.
 - **AI portrait bokeh, offline:** people are found through their faces (also small or low in the frame), any tapped object is cut out and followed, and without people the object in the middle is chosen. Uses MediaPipe BlazeFace, Selfie Segmentation and Magic Touch on LiteRT.
 - **Finishing AI (optional):** after a Portrait photo or Cinematic video the blur is redone at higher quality from the untouched picture.
 - **Five watermark styles:** Ginkgo, Master, Cine, Galeri, Minimal. A Live Photo's clip carries the same frame as its still.
 - **Video watermarks:** Shot On, Aksi or Cine, burnt into recordings.
+- **Double exposure:** two shots in one photo, with the first as a ghost in the viewfinder. Average, Additive, Bright or Dark.
 - **Panorama:** sweep left or right; stitched on the phone with no extra library.
 - **Live Photo / Android Motion Photo (`MVIMG_*.jpg`):** Rolling in-memory H.264 + AAC ring buffer (`~1.3s` pre-shutter + `~1.1s` post-shutter) in Photo, Portrait, and Macro modes with golden `◉ LIVE` capture indicator. Packaged as a standards-compliant single JPEG (Google Motion Photo v1 + MicroVideo v1 XMP) compatible with Google Photos and CineZoom Gallery, preserving LUTs, Portrait Bokeh, Aspect Ratio, Watermark, and EXIF.
 - **iPhone Photos-Style Liquid Glass Gallery & Media Viewer:** Press-and-hold (or tap floating `◉ LIVE` pill) to play Live Photos with audio and subtle zoom; Pinch-to-Zoom (`1x–5x`), Double-Tap Zoom (`1x ↔ 2.6x`), Pan, Single-Tap immersive chrome toggle; custom floating iOS Liquid Glass Video Scrubber Player; edge-to-edge 3-column square grid gallery (`Semua · Foto · Video`, multi-select Share/Delete), inset-safe EXIF/Video Info Sheet, and detached Delete Confirmation Sheet.

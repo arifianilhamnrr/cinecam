@@ -30,6 +30,7 @@ public final class LogicTests {
         cropsAreUndone();
         tapsAreReplayedByTime();
         panoramaIsStitched();
+        exposuresBlend();
 
         System.out.println(checks + " checks, " + failures.size() + " failed");
         for (String f : failures) System.out.println("  FAIL " + f);
@@ -296,6 +297,15 @@ public final class LogicTests {
         check("tall screen edge is inside the stream", near(p[0], 0.5f + 0.5f * 16f / 19.5f) && near(p[1], 0.5f));
         float[] q = CoordinateMapper.fullToCrop(p[0], p[1], 9f / 19.5f, 9f / 16f);
         check("crop round trip", near(q[0], 1f) && near(q[1], 0.5f));
+    }
+
+    private static void exposuresBlend() {
+        int dark = 0xFF000000, grey = 0xFF808080, white = 0xFFFFFFFF, red = 0xFFFF0000, blue = 0xFF0000FF;
+        check("average", ExposureBlend.AVERAGE.mix(dark, white) == 0xFF808080);
+        check("additive keeps the other in shadows", ExposureBlend.ADDITIVE.mix(dark, grey) == grey);
+        check("additive never clips past white", ExposureBlend.ADDITIVE.mix(white, grey) == white);
+        check("bright per channel", ExposureBlend.BRIGHT.mix(red, blue) == 0xFFFF00FF);
+        check("dark per channel", ExposureBlend.DARK.mix(red, blue) == dark);
     }
 
     /** A textured scene swept sideways in 7 pixel steps, in both directions. */
