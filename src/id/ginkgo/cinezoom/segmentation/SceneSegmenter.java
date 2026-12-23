@@ -51,10 +51,13 @@ public final class SceneSegmenter {
         public final boolean found;
         /** The main face, or null. */
         public final FaceBox face;
+        /** The slow any-object model was needed for this frame. */
+        public final boolean usedObjectModel;
 
-        Result(boolean found, FaceBox face) {
+        Result(boolean found, FaceBox face, boolean usedObjectModel) {
             this.found = found;
             this.face = face;
+            this.usedObjectModel = usedObjectModel;
         }
     }
 
@@ -99,10 +102,12 @@ public final class SceneSegmenter {
         float[] subject = new float[maskW * maskH];
         FaceBox face = null;
         boolean found;
+        boolean usedObject = false;
         if (person == null) {
             found = byColor(argb, w, h, target, subject, maskW, maskH);
         } else if (target.tap && object != null) {
             found = tappedObject(argb, w, h, target, subject, maskW, maskH);
+            usedObject = true;
         } else {
             tapX = tapY = -1f;
             if (faceModel != null && (thorough || (frame & 1) == 0)) faces = findFaces(argb, w, h);
@@ -112,15 +117,16 @@ public final class SceneSegmenter {
                 pointX = pointY = -1f;
             } else if (object != null) {
                 found = prominentObject(argb, w, h, found, subject, maskW, maskH);
+                usedObject = true;
             }
         }
         frame++;
         if (!found) {
             hasPrevious = false;
-            return new Result(false, face);
+            return new Result(false, face, usedObject);
         }
         refine(argb, w, h, subject, maskW, maskH, background);
-        return new Result(true, face);
+        return new Result(true, face, usedObject);
     }
 
     // ==================== faces and people ====================

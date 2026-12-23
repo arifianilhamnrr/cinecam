@@ -580,6 +580,7 @@ public class GlVideoEngine {
             cameraBufW = safeW;
             cameraBufH = safeH;
             frontMirrored = isFront;
+            resetSegmenter = true; // another lens or format: forget the old scene
             if (cameraSurfaceTexture != null) {
                 cameraSurfaceTexture.setDefaultBufferSize(cameraBufW, cameraBufH);
             }
@@ -670,6 +671,7 @@ public class GlVideoEngine {
         }
         encoderRotateLandscape90 = false;
         trueHighSpeedSlowMo = false;
+        cleanEncoder = false;
         onEncoderFrameRendered = null;
     }
 
@@ -785,7 +787,8 @@ public class GlVideoEngine {
      * can redo the blur from untouched pixels.
      */
     public void setCleanRecording(boolean clean) {
-        this.cleanEncoder = clean;
+        // Queued behind attachEncoderSurface; detaching the encoder switches it off again
+        if (glHandler != null) glHandler.post(() -> cleanEncoder = clean);
     }
 
     public void release() {

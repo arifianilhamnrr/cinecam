@@ -205,6 +205,8 @@ public final class VideoFinisher {
             boolean decoded = false;
             int lastPercent = -1;
             float fade = 0f;
+            int untilNextAnalysis = 0;
+            boolean found = false;
             float camera = uprightW / (float) uprightH;
 
             while (!tracks.videoDone) {
@@ -223,16 +225,20 @@ public final class VideoFinisher {
                             texture.updateTexImage();
                             texture.getTransformMatrix(stMatrix);
 
-                            // 1. upright copy for the segmenter
-                            drawCapture(analysisFbo, analysisW, analysisH, toCoded);
-                            int[] argb = read(analysisFbo, analysisW, analysisH, pixels);
-                            SceneSegmenter.Target subject = subjectAt(job, timeUs, camera);
-                            int maskW = analysisW / 2;
-                            int maskH = analysisH / 2;
-                            float[] mask = new float[maskW * maskH];
-                            boolean found = segmenter.segment(argb, analysisW, analysisH, subject,
-                                    maskW, maskH, mask).found;
-                            if (found) uploadMask(mask, maskW, maskH);
+                            // 1. upright copy for the segmenter. The matte is reused for a
+                            // frame or two, which keeps long clips from taking forever.
+                            if (untilNextAnalysis-- <= 0) {
+                                drawCapture(analysisFbo, analysisW, analysisH, toCoded);
+                                int[] argb = read(analysisFbo, analysisW, analysisH, pixels);
+                                int maskW = analysisW / 2;
+                                int maskH = analysisH / 2;
+                                float[] mask = new float[maskW * maskH];
+                                SceneSegmenter.Result result = segmenter.segment(argb, analysisW, analysisH,
+                                        subjectAt(job, timeUs, camera), maskW, maskH, mask);
+                                found = result.found;
+                                if (found) uploadMask(mask, maskW, maskH);
+                                untilNextAnalysis = result.usedObjectModel ? 2 : 1;
+                            }
                             fade += ((found ? 1f : 0f) - fade) * 0.25f;
 
                             // 2. background-only blur, then 3. the composite into the encoder
