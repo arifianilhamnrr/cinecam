@@ -31,10 +31,8 @@ import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
 
-import id.ginkgo.cinezoom.segmentation.ColorSegmenter;
-import id.ginkgo.cinezoom.segmentation.MaskOps;
+import id.ginkgo.cinezoom.segmentation.SceneSegmenter;
 import id.ginkgo.cinezoom.segmentation.Segmenters;
-import id.ginkgo.cinezoom.segmentation.SubjectSegmenter;
 import id.ginkgo.cinezoom.lut.LutManager;
 import id.ginkgo.cinezoom.model.AppSettings;
 import id.ginkgo.cinezoom.media.watermark.WatermarkInfo;
@@ -61,6 +59,8 @@ public class PhotoPostProcessor {
         public float equivalentFocalMm = 0f;
         public boolean isFront = false;
         public boolean flipFront = false;
+        /** Spend more time on a better portrait blur. */
+        public boolean finishing = false;
         public WatermarkStyle watermarkStyle = WatermarkStyle.GINKGO;
         public float digitalCropZoom = 1.0f;
 
@@ -89,6 +89,7 @@ public class PhotoPostProcessor {
             m.equivalentFocalMm = this.equivalentFocalMm;
             m.isFront = this.isFront;
             m.flipFront = this.flipFront;
+            m.finishing = this.finishing;
             m.watermarkStyle = this.watermarkStyle;
             m.digitalCropZoom = this.digitalCropZoom;
             m.portraitBokeh = this.portraitBokeh;
@@ -423,74 +424,47 @@ public class PhotoPostProcessor {
         return cropped;
     }
 
-    /** Long side of the plane the portrait matte and background blur are computed on. */
-    private static final int BOKEH_LONG_SIDE = 768;
-
     /**
-     * Portrait mode background blur. Nothing is blurred unless a person was found or the
-     * user tapped a subject.
+     * Portrait mode background blur. A tapped object stays sharp; otherwise the people, or
+     * the object in the middle. Nothing is blurred when none of those is found.
+     * The finishing option works at a higher resolution, checks every result twice and
+     * renders round lens-like highlights.
      */
     private static void applyPortraitBokeh(Context ctx, Bitmap src, PhotoMeta meta) {
-        SubjectSegmenter segmenter = Segmenters.get(ctx);
-        int size = segmenter.inputSize();
         int w = src.getWidth();
         int h = src.getHeight();
-        int[] full = squareView(src, 0, 0, w, h, size);
+        int longSide = Math.max(w, h);
 
-        boolean hasFace = meta.isFaceTracked;
-        boolean hasManual = meta.manualSubjectTapped;
+        float analysisScale = Math.min(1f, (meta.finishing ? 1600f : 1024f) / longSide);
+        int analysisW = Math.max(16, Math.round(w * analysisScale));
+        int analysisH = Math.max(16, Math.round(h * analysisScale));
+        float maskScale = Math.min(1f, (meta.finishing ? 1280f : 768f) / longSide);
+        int smallW = Math.max(16, Math.round(w * maskScale));
+        int smallH = Math.max(16, Math.round(h * maskScale));
+
         // The subject is in preview coordinates; flip X when the JPEG is still mirrored differently.
         float subjX = (meta.isFront && meta.flipFront) ? (1.0f - meta.subjectNormX) : meta.subjectNormX;
-        float subjY = meta.subjectNormY;
-        float subjW = meta.subjectNormW;
-        float subjH = meta.subjectNormH;
+        SceneSegmenter.Target target = new SceneSegmenter.Target(meta.manualSubjectTapped, meta.isFaceTracked,
+                subjX, meta.subjectNormY, meta.subjectNormW, meta.subjectNormH);
 
-        // Without a face from the camera or a tap, look for one in the photo itself
-        if (!hasFace && !hasManual) {
-            int faceW = 192;
-            int faceH = Math.max(64, Math.round(faceW * (h / (float) Math.max(1, w))));
-            float[] det = new float[4];
-            if (ColorSegmenter.detectFace(pixelsAt(src, faceW, faceH), faceW, faceH, det)) {
-                hasFace = true;
-                subjX = det[0];
-                subjY = det[1];
-                subjW = det[2];
-                subjH = det[3];
-            }
+        float[] mask = new float[smallW * smallH];
+        if (!Segmenters.create(ctx, meta.finishing)
+                .segment(pixelsAt(src, analysisW, analysisH), analysisW, analysisH, target, smallW, smallH, mask)
+                .found) {
+            return;
         }
-        SubjectSegmenter.Hint hint = new SubjectSegmenter.Hint(hasFace, hasManual, subjX, subjY, subjW, subjH);
-
-        float scale = Math.min(1f, BOKEH_LONG_SIDE / (float) Math.max(w, h));
-        int smallW = Math.max(16, Math.round(w * scale));
-        int smallH = Math.max(16, Math.round(h * scale));
         int[] srcPx = pixelsAt(src, smallW, smallH);
 
-        float[] person = segmenter.personInPhoto(full, box -> squareView(src,
-                Math.round(box[0] * w), Math.round(box[1] * h),
-                Math.round((box[2] - box[0]) * w), Math.round((box[3] - box[1]) * h), size), hint);
-        boolean fromModel = person != null;
-        if (!fromModel) {
-            float[] coarse = new float[size * size];
-            if (!segmenter.segment(full, hint, coarse)) return;
-            person = coarse;
-            for (int i = 0; i < person.length; i++) person[i] = 1f - person[i];
-        }
-
-        // Upscale and snap the matte to the photo's own edges (hair, shoulders)
-        float[] matte = MaskOps.resize(person, size, size, smallW, smallH);
-        float[] refined = new float[smallW * smallH];
-        MaskOps.guidedFilter(MaskOps.luma(srcPx, smallW * smallH), matte, refined, smallW, smallH,
-                Math.max(4, smallW / 96), 0.001f);
-        float[] mask = new float[smallW * smallH];
-        for (int i = 0; i < mask.length; i++) {
-            mask[i] = 1f - MaskOps.smoothstep(0.25f, 0.75f, refined[i]);
-        }
-
-        // Background-weighted 2-pass blur, so the subject never leaves a halo
         float fFactor = Math.max(0.25f, Math.min(1.0f, (8.5f - meta.portraitFStop) / 7.1f));
         int radius = Math.max(5, Math.round((7 + fFactor * 14) * Math.min(smallW, smallH) / 260f));
-        int[] blurredBg = weightedBackgroundBlur(srcPx, mask, smallW, smallH, radius);
-        blurredBg = weightedBackgroundBlur(blurredBg, mask, smallW, smallH, Math.max(3, radius * 2 / 3));
+        int[] blurredBg;
+        if (meta.finishing) {
+            blurredBg = LensBlur.apply(srcPx, mask, smallW, smallH, Math.round(radius * 0.9f));
+        } else {
+            // Background-weighted 2-pass blur, so the subject never leaves a halo
+            blurredBg = weightedBackgroundBlur(srcPx, mask, smallW, smallH, radius);
+            blurredBg = weightedBackgroundBlur(blurredBg, mask, smallW, smallH, Math.max(3, radius * 2 / 3));
+        }
 
         // Pack as overlay: RGB = blurred background, alpha = matte times aperture strength
         float strength = Math.max(0.38f, Math.min(0.98f, fFactor * 0.97f));
@@ -514,18 +488,6 @@ public class PhotoPostProcessor {
         int[] px = new int[w * h];
         scaled.getPixels(px, 0, w, 0, 0, w, h);
         if (scaled != src) scaled.recycle();
-        return px;
-    }
-
-    /** A region of the photo stretched to a square, the shape the model expects. */
-    private static int[] squareView(Bitmap src, int x, int y, int w, int h, int size) {
-        int left = Math.max(0, Math.min(src.getWidth() - 1, x));
-        int top = Math.max(0, Math.min(src.getHeight() - 1, y));
-        int width = Math.max(1, Math.min(src.getWidth() - left, w));
-        int height = Math.max(1, Math.min(src.getHeight() - top, h));
-        Bitmap region = Bitmap.createBitmap(src, left, top, width, height);
-        int[] px = pixelsAt(region, size, size);
-        if (region != src) region.recycle();
         return px;
     }
 

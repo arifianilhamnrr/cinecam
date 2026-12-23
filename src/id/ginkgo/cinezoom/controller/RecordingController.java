@@ -13,11 +13,13 @@ import android.widget.Toast;
 import java.util.Locale;
 
 import id.ginkgo.cinezoom.gl.GlVideoEngine;
+import id.ginkgo.cinezoom.gl.VideoFinisher;
 import id.ginkgo.cinezoom.media.VideoRecorder;
 import id.ginkgo.cinezoom.model.AppSettings;
 import id.ginkgo.cinezoom.model.CameraProfile;
 import id.ginkgo.cinezoom.model.CameraState;
 import id.ginkgo.cinezoom.model.CaptureMode;
+import id.ginkgo.cinezoom.model.TapTrack;
 import id.ginkgo.cinezoom.view.CameraScreenView;
 
 /** Video, slo-mo and time-lapse recording. */
@@ -31,6 +33,12 @@ public final class RecordingController {
     private final VideoRecorder recorder;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private Runnable onSaved;
+    private final FinishingController finishing;
+    /** Taps of the running recording when it will be finished afterwards, else null. */
+    private TapTrack taps;
+    private float finishingFStop;
+    private boolean finishingMirrored;
+    private float finishingAspect;
 
     private long startUptimeMs = 0L;
     private final Runnable timerTick = new Runnable() {
@@ -46,7 +54,9 @@ public final class RecordingController {
     };
 
     public RecordingController(Activity activity, AppSettings settings, CameraState state,
-                               CameraScreenView view, CameraSession session, LivePhotoController livePhoto) {
+                               CameraScreenView view, CameraSession session, LivePhotoController livePhoto,
+                               FinishingController finishing) {
+        this.finishing = finishing;
         this.activity = activity;
         this.settings = settings;
         this.state = state;
@@ -122,6 +132,16 @@ public final class RecordingController {
             state.setRecording(true);
             startUptimeMs = SystemClock.uptimeMillis();
 
+            taps = null;
+            if (state.mode() == CaptureMode.CINEMATIC && settings.isFinishingEnabled()) {
+                taps = new TapTrack();
+                taps.add(0L, state.subject());
+                finishingFStop = settings.getCinematicFStop();
+                finishingMirrored = state.isFront() && settings.isMirrorFrontPhotoEnabled();
+                finishingAspect = session.viewAspect();
+            }
+            gl.setCleanRecording(taps != null);
+
             if (!settings.isAutoSwitchLensWhileRecording() && !state.isFront()) {
                 session.zoom().setSingleLensLock(true, state.lens());
             }
@@ -141,6 +161,20 @@ public final class RecordingController {
         }
     }
 
+    /** Call when the tapped subject changes, so the finishing pass can follow. */
+    public void noteSubject() {
+        if (taps != null && state.isRecording()) {
+            taps.add((SystemClock.uptimeMillis() - startUptimeMs) * 1000L, state.subject());
+        }
+    }
+
+    /** Hands the saved clip to the finishing pass if it was recorded for it. */
+    private void finish(Uri saved, TapTrack track) {
+        if (saved == null || track == null) return;
+        VideoFinisher.Job job = new VideoFinisher.Job(saved, track, finishingAspect, finishingMirrored, finishingFStop);
+        mainHandler.post(() -> finishing.finishVideo(job));
+    }
+
     private void leaveRecordingState() {
         state.setRecording(false);
         mainHandler.removeCallbacks(timerTick);
@@ -154,9 +188,11 @@ public final class RecordingController {
         leaveRecordingState();
         view.scheduleGlassSync();
 
+        final TapTrack track = taps;
+        taps = null;
         GlVideoEngine gl = session.gl();
         if (gl == null) {
-            recorder.stop();
+            finish(recorder.stop(), track);
             return;
         }
         gl.detachEncoderSurface(() -> {
@@ -164,6 +200,7 @@ public final class RecordingController {
             mainHandler.post(() -> {
                 if (onSaved != null) onSaved.run();
                 if (saved == null) return;
+                finish(saved, track);
                 String kind = state.mode() == CaptureMode.TIMELAPSE ? "Time-Lapse"
                         : (state.mode() == CaptureMode.SLOMO ? "Slo-Mo" : "Video");
                 Toast.makeText(activity, kind + " tersimpan di DCIM/CineZoom", Toast.LENGTH_SHORT).show();
@@ -175,11 +212,13 @@ public final class RecordingController {
     public void stopNow() {
         if (!state.isRecording()) return;
         leaveRecordingState();
+        final TapTrack track = taps;
+        taps = null;
         GlVideoEngine gl = session.gl();
         if (gl != null) {
-            gl.detachEncoderSurfaceSync(() -> recorder.stop());
+            gl.detachEncoderSurfaceSync(() -> finish(recorder.stop(), track));
         } else {
-            recorder.stop();
+            finish(recorder.stop(), track);
         }
     }
 }

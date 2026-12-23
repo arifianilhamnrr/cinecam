@@ -8,6 +8,7 @@ import id.ginkgo.cinezoom.gl.GlVideoEngine;
 import id.ginkgo.cinezoom.model.AppSettings;
 import id.ginkgo.cinezoom.model.CameraState;
 import id.ginkgo.cinezoom.model.SubjectState;
+import id.ginkgo.cinezoom.segmentation.Segmenters;
 import id.ginkgo.cinezoom.view.CameraScreenView;
 
 /** Keeps track of the subject that stays sharp in Cinematic and Portrait modes. */
@@ -37,13 +38,15 @@ public final class BokehController {
 
     /** Face reported by the camera HAL. */
     public void onCameraFace(GlVideoEngine gl, boolean found, float x, float y, float w, float h) {
+        // The face model sees exactly what is on screen, so it wins over the camera's report
+        if (Segmenters.detectsFaces()) return;
         if (!state.isBokehMode() || !state.subject().updateFace(found, x, y, w, h)) return;
         if (gl != null) sendSubject(gl, found);
         showBracket(found, x, y, w, h);
     }
 
-    /** Face found by the GL engine's own detector when the HAL reports none. */
-    public void onFallbackFace(boolean found, float x, float y, float w, float h) {
+    /** Face found by the face model in the viewfinder picture. */
+    public void onDetectedFace(boolean found, float x, float y, float w, float h) {
         if (!state.isBokehMode() || !state.subject().updateFace(found, x, y, w, h)) return;
         showBracket(found, x, y, w, h);
     }

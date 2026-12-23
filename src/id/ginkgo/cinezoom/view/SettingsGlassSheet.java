@@ -271,6 +271,11 @@ public class SettingsGlassSheet extends FrameLayout {
                     callbacks.onMirrorFrontToggled(checked);
                 }, true);
 
+        addSwitchRow(capGroup, "Finishing AI (bokeh)",
+                "Proses ulang foto Portrait & video Cinematic setelah diambil. Lebih rapi, butuh waktu",
+                settings.isFinishingEnabled(),
+                checked -> settings.setFinishingEnabled(checked), true);
+
         addSwitchRow(capGroup, "Ingat Mode Terakhir",
                 "Buka aplikasi langsung di mode kamera sebelum ditutup",
                 settings.isRememberLastModeEnabled(),

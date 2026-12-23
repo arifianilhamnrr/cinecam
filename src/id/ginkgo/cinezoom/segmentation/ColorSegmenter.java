@@ -1,9 +1,5 @@
 package id.ginkgo.cinezoom.segmentation;
 
-import android.graphics.Bitmap;
-import android.graphics.PointF;
-import android.media.FaceDetector;
-
 import java.util.Arrays;
 
 import static id.ginkgo.cinezoom.segmentation.MaskOps.clamp;
@@ -12,66 +8,11 @@ import static id.ginkgo.cinezoom.segmentation.MaskOps.smoothstep;
 /**
  * Color-and-edge based segmentation without a model. It is used for tapped objects that are
  * not people, and as a fallback when the model cannot run:
- * geodesic propagation from the face or tapped point, refined with a guided filter. It also
- * wraps android.media.FaceDetector for cameras that do not report faces.
+ * geodesic propagation from the face or tapped point, refined with a guided filter.
  */
 public final class ColorSegmenter {
 
     private ColorSegmenter() {}
-
-    /**
-     * Fallback CPU face detector on a small upright ARGB buffer (e.g. 96x128 or 192x256).
-     * Writes normalized [centerX, centerY, width, height] (top-left origin) into outRect4.
-     */
-    public static boolean detectFace(int[] argbPx, int w, int h, float[] outRect4) {
-        if (argbPx == null || outRect4 == null || outRect4.length < 4 || w < 32 || h < 32) {
-            return false;
-        }
-        int evenW = w & ~1;
-        if (evenW < 32) return false;
-        Bitmap bmp565 = null;
-        try {
-            bmp565 = Bitmap.createBitmap(evenW, h, Bitmap.Config.RGB_565);
-            bmp565.setPixels(argbPx, 0, w, 0, 0, evenW, h);
-            FaceDetector detector = new FaceDetector(evenW, h, 2);
-            FaceDetector.Face[] faces = new FaceDetector.Face[2];
-            int count = detector.findFaces(bmp565, faces);
-            FaceDetector.Face best = null;
-            float bestScore = 0f;
-            for (int i = 0; i < count; i++) {
-                FaceDetector.Face f = faces[i];
-                if (f == null) continue;
-                float conf = f.confidence();
-                float eyeD = f.eyesDistance();
-                if (conf >= 0.36f && eyeD >= evenW * 0.045f) {
-                    float score = eyeD * (0.5f + conf);
-                    if (score > bestScore) {
-                        bestScore = score;
-                        best = f;
-                    }
-                }
-            }
-            if (best == null) return false;
-            PointF mid = new PointF();
-            best.getMidPoint(mid);
-            float eyeD = best.eyesDistance();
-            float nx = clamp(mid.x / (float) evenW, 0.08f, 0.92f);
-            float ny = clamp((mid.y + eyeD * 0.18f) / (float) h, 0.08f, 0.90f);
-            float nw = clamp((eyeD * 2.35f) / (float) evenW, 0.14f, 0.62f);
-            float nh = clamp((eyeD * 2.75f) / (float) h, 0.14f, 0.56f);
-            outRect4[0] = nx;
-            outRect4[1] = ny;
-            outRect4[2] = nw;
-            outRect4[3] = nh;
-            return true;
-        } catch (Throwable ignored) {
-            return false;
-        } finally {
-            if (bmp565 != null && !bmp565.isRecycled()) {
-                bmp565.recycle();
-            }
-        }
-    }
 
     /**
      * Computes a real edge-preserving background blur mask in outMask:

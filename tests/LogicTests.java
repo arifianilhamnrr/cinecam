@@ -23,7 +23,11 @@ public final class LogicTests {
         orientationFollowsTheDevice();
         videoFormatRules();
         maskKeepsTheChosenPeople();
-        segmenterNeedsASubject();
+        segmenterPrefersTapThenPeopleThenObject();
+        regionsMapBackToTheFrame();
+        faceOutputIsDecoded();
+        cropsAreUndone();
+        tapsAreReplayedByTime();
 
         System.out.println(checks + " checks, " + failures.size() + " failed");
         for (String f : failures) System.out.println("  FAIL " + f);
@@ -198,24 +202,107 @@ public final class LogicTests {
         check("specks are removed", prob[7 * w + 117] == 0f);
     }
 
-    private static void segmenterNeedsASubject() {
-        final int size = 64;
-        final float[] answer = new float[size * size];
-        SubjectSegmenter segmenter = new SubjectSegmenter(new ProbabilityModel() {
-            public int size() { return size; }
-            public float[] predict(int[] argb) { return answer.clone(); }
-        });
-        int[] image = new int[size * size];
-        Arrays.fill(image, 0xFF808080);
-        float[] out = new float[size * size];
-        SubjectSegmenter.Hint none = new SubjectSegmenter.Hint(false, false, 0.5f, 0.5f, 0.3f, 0.3f);
-        check("empty scene is not blurred", !segmenter.segment(image, none, out));
-        fill(answer, size, 16, 16, 48, 64);
-        for (int y = 16; y < 64; y++) {
-            for (int x = 16; x < 48; x++) image[y * size + x] = 0xFF203040;
+    private static final class FakePeople implements ProbabilityModel {
+        float[] answer = new float[64 * 64];
+        public int size() { return 64; }
+        public float[] predict(int[] argb) { return answer.clone(); }
+    }
+
+    private static final class FakeObjects implements ObjectModel {
+        boolean nothing = false;
+        float lastX = -1f, lastY = -1f;
+        public int size() { return 64; }
+        /** A small square object around whatever point it is given. */
+        public float[] segment(int[] argb, float x, float y) {
+            lastX = x;
+            lastY = y;
+            float[] out = new float[64 * 64];
+            if (!nothing) {
+                int cx = (int) (x * 64), cy = (int) (y * 64);
+                fill(out, 64, Math.max(0, cx - 10), Math.max(0, cy - 10), Math.min(64, cx + 10), Math.min(64, cy + 10));
+            }
+            return out;
         }
-        check("person found without a face", segmenter.segment(image, none, out));
-        check("person stays sharp", out[40 * size + 32] < 0.05f);
-        check("background is blurred", out[8 * size + 4] > 0.95f);
+    }
+
+    private static void segmenterPrefersTapThenPeopleThenObject() {
+        int w = 64, h = 128;
+        int[] image = new int[w * h];
+        Arrays.fill(image, 0xFF808080);
+        FakePeople people = new FakePeople();
+        FakeObjects objects = new FakeObjects();
+        SceneSegmenter segmenter = new SceneSegmenter(people, null, objects, false);
+        float[] out = new float[w * h];
+
+        check("central object without people", segmenter.segment(image, w, h, null, w, h, out).found);
+        check("middle stays sharp", out[64 * w + 32] < 0.1f);
+        check("corner is blurred", out[2 * w + 2] > 0.9f);
+
+        objects.nothing = true;
+        segmenter.reset();
+        check("empty scene is not blurred", !segmenter.segment(image, w, h, null, w, h, out).found);
+
+        objects.nothing = false;
+        segmenter.reset();
+        SceneSegmenter.Target tap = SceneSegmenter.Target.tapAt(0.25f, 0.8f);
+        check("tapped object found", segmenter.segment(image, w, h, tap, w, h, out).found);
+        check("tapped spot is sharp", out[(int) (0.8f * h) * w + 16] < 0.1f);
+        check("middle blurred after tap", out[64 * w + 32] > 0.9f);
+        objects.nothing = true;
+        check("tapped object survives a lost frame", segmenter.segment(image, w, h, tap, w, h, out).found);
+        for (int i = 0; i < 8; i++) segmenter.segment(image, w, h, tap, w, h, out);
+        check("tapped object given up eventually", !segmenter.segment(image, w, h, tap, w, h, out).found);
+
+        fill(people.answer, 64, 8, 8, 56, 56);
+        segmenter.reset();
+        check("people win over the central object", segmenter.segment(image, w, h, null, w, h, out).found);
+    }
+
+    private static void regionsMapBackToTheFrame() {
+        float[] prob = new float[16 * 16];
+        fill(prob, 16, 0, 0, 16, 16);
+        float[] plane = new float[40 * 80];
+        new Region(0f, 40f, 40f).paste(prob, 16, plane, 40, 80, 40, 80);
+        check("region covers its square", plane[60 * 40 + 20] > 0.9f && plane[41 * 40 + 1] > 0.9f);
+        check("region leaves the rest", plane[10 * 40 + 20] == 0f);
+        int[] frame = new int[40 * 80];
+        Arrays.fill(frame, 0xFF102030);
+        int[] view = new Region(-10f, 0f, 60f).sample(frame, 40, 80, 12);
+        check("outside the frame is black", view[0] == 0 && view[6 * 12 + 6] == 0xFF102030);
+    }
+
+    private static void faceOutputIsDecoded() {
+        float[] boxes = new float[48 * 48 * 16];
+        float[] logits = new float[48 * 48];
+        Arrays.fill(logits, -20f);
+        int anchor = 30 * 48 + 10;
+        logits[anchor] = 5f;
+        logits[anchor + 1] = 3f; // neighbour reporting the same face
+        boxes[anchor * 16 + 2] = 24f;
+        boxes[anchor * 16 + 3] = 24f;
+        boxes[(anchor + 1) * 16] = -4f;
+        boxes[(anchor + 1) * 16 + 2] = 24f;
+        boxes[(anchor + 1) * 16 + 3] = 24f;
+        List<FaceBox> faces = BlazeFace.decode(boxes, logits);
+        check("one face from two anchors", faces.size() == 1);
+        check("face position", near(faces.get(0).x, 10.5f / 48) && near(faces.get(0).y, 30.5f / 48)
+                && near(faces.get(0).width, 0.125f));
+    }
+
+    private static void cropsAreUndone() {
+        float[] p = CoordinateMapper.cropToFull(1f, 0.5f, 9f / 19.5f, 9f / 16f);
+        check("tall screen edge is inside the stream", near(p[0], 0.5f + 0.5f * 16f / 19.5f) && near(p[1], 0.5f));
+        float[] q = CoordinateMapper.fullToCrop(p[0], p[1], 9f / 19.5f, 9f / 16f);
+        check("crop round trip", near(q[0], 1f) && near(q[1], 0.5f));
+    }
+
+    private static void tapsAreReplayedByTime() {
+        TapTrack track = new TapTrack();
+        SubjectState subject = new SubjectState();
+        track.add(0L, subject);
+        subject.selectByTap(0.2f, 0.7f);
+        track.add(2_000_000L, subject);
+        check("before the tap", !track.at(1_000_000L).tapped);
+        check("after the tap", track.at(3_000_000L).tapped && near(track.at(3_000_000L).x, 0.2f));
     }
 }

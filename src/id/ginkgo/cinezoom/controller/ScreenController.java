@@ -53,7 +53,9 @@ public final class ScreenController implements ScreenActions, CameraSession.List
         luts = new LutController(activity, settings, view, session);
         livePhoto = new LivePhotoController(activity, settings, state, view, session);
         photo = new PhotoController(activity, settings, state, view, session, livePhoto, luts);
-        recording = new RecordingController(activity, settings, state, view, session, livePhoto);
+        FinishingController finishing = new FinishingController(activity, view);
+        finishing.setOnSaved(this::refreshThumbnail);
+        recording = new RecordingController(activity, settings, state, view, session, livePhoto, finishing);
         recording.setOnSaved(this::refreshThumbnail);
         settingsSheet = new SettingsController(activity, state, view, session, livePhoto, presenter);
         session.connect(bokeh, livePhoto, luts, this);
@@ -149,6 +151,12 @@ public final class ScreenController implements ScreenActions, CameraSession.List
     }
 
     @Override
+    public void onFailure(String message) {
+        photo.onCameraError();
+        toast(message);
+    }
+
+    @Override
     public void onShutterFired() {
         photo.onShutterFired();
     }
@@ -157,6 +165,7 @@ public final class ScreenController implements ScreenActions, CameraSession.List
     public void onPhotoSaved(boolean isRaw) {
         refreshThumbnail();
         if (isRaw) toast("Foto + RAW DNG tersimpan");
+        else photo.onPhotoSaved();
     }
 
     // ==================== Modes and shutter ====================
@@ -433,6 +442,7 @@ public final class ScreenController implements ScreenActions, CameraSession.List
     @Override
     public void onReleaseTapFocus() {
         bokeh.releaseTap(session.gl());
+        recording.noteSubject();
     }
 
     /** Tap (focus) or long press (focus and lock) on the viewfinder. */
@@ -444,6 +454,7 @@ public final class ScreenController implements ScreenActions, CameraSession.List
         float ny = y / viewfinder.getHeight();
         camera.triggerTapFocus(nx, ny, lock);
         bokeh.selectByTap(session.gl(), nx, ny);
+        recording.noteSubject();
 
         CameraProfile p = state.selectedProfile();
         float normEv = 0f;

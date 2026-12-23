@@ -41,6 +41,7 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         void onPipelineOpened();
         void onCameraReconfigured();
         void onShutterFired();
+        void onFailure(String message);
         void onPhotoSaved(boolean isRaw);
     }
 
@@ -64,6 +65,7 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
     /** The GL engine's input surface, kept so a new camera engine can attach to it. */
     private volatile Surface cameraSurface;
     private boolean surfaceReady = false;
+    private float viewAspect = 9f / 16f;
 
     public CameraSession(Activity activity, AppSettings settings, CameraState state, CameraScreenView view) {
         this.activity = activity;
@@ -94,6 +96,8 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
     public DeviceQuirks quirks() { return quirks; }
     public CameraHealthStore health() { return health; }
     public boolean isSurfaceReady() { return surfaceReady; }
+    /** Width / height of the viewfinder. */
+    public float viewAspect() { return viewAspect; }
 
     private void bindViewfinder(SurfaceView surfaceView) {
         surfaceView.getHolder().addCallback(new SurfaceHolder.Callback() {
@@ -106,6 +110,10 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
 
             @Override
             public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+                if (height > 0) {
+                    viewAspect = width / (float) height;
+                    if (camera != null) camera.setViewAspect(viewAspect);
+                }
                 if (gl != null) {
                     gl.setPreviewSurface(holder.getSurface(), width, height);
                     view.scheduleGlassSync();
@@ -171,10 +179,10 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
 
         camera = newCamera();
         final Context appContext = activity.getApplicationContext();
-        gl = new GlVideoEngine(gyro, () -> Segmenters.get(appContext));
+        gl = new GlVideoEngine(gyro, () -> Segmenters.create(appContext, false));
         gl.setSubjectListener(bokeh::onSubjectPresence);
         gl.setFrontPreviewMirror(settings.isMirrorFrontPhotoEnabled());
-        gl.setFallbackFaceListener(bokeh::onFallbackFace);
+        gl.setFaceListener(bokeh::onDetectedFace);
         gl.start((st, surface) -> {
             cameraSurface = surface;
             if (camera != null) camera.setPreviewSurface(surface);
@@ -208,6 +216,7 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         Camera2Engine engine = new Camera2Engine(activity, this, quirks);
         engine.start();
         engine.setFrontPreviewMirrored(settings.isMirrorFrontPhotoEnabled());
+        engine.setViewAspect(viewAspect);
         if (cameraSurface != null) engine.setPreviewSurface(cameraSurface);
         return engine;
     }
@@ -397,7 +406,7 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
 
     @Override
     public void onCameraError(String message) {
-        mainHandler.post(() -> Toast.makeText(activity, message, Toast.LENGTH_SHORT).show());
+        mainHandler.post(() -> listener.onFailure(message));
     }
 
     @Override

@@ -327,6 +327,15 @@ public final class CameraScreenView extends FrameLayout {
         top.badgeLiveCapturing.setVisibility(View.GONE);
     }
 
+    public void showProgress(String text) {
+        top.progressBadge.setText(text);
+        top.progressBadge.setVisibility(View.VISIBLE);
+    }
+
+    public void hideProgress() {
+        top.progressBadge.setVisibility(View.GONE);
+    }
+
     public void setRecordingTime(String text) {
         top.badgeRecTimer.setText(text);
     }

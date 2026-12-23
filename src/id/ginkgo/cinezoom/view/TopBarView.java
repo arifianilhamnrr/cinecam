@@ -25,6 +25,8 @@ public final class TopBarView extends LinearLayout {
     private final AppSettings settings;
     TextView formatPill, btnLut, aperturePillText, apertureDrawerLabel;
     TextView rackFocusBadge, bokehHintBadge, badgeRecTimer, badgeAeAfLock, badgeLiveCapturing;
+    /** Progress of the finishing pass, styled like the subject hint. */
+    TextView progressBadge;
     LinearLayout topRightRow, aperturePill, apertureDrawer;
     QuickSettingsPopover quickPopover;
     ImageView btnLivePhoto, btnFlash, btnSettings;
@@ -219,6 +221,18 @@ public final class TopBarView extends LinearLayout {
         bokehHintBadge.setBackground(hintBg);
         bokehHintBadge.setVisibility(View.GONE);
         subStatusRow.addView(bokehHintBadge);
+
+        progressBadge = new TextView(context);
+        progressBadge.setTextColor(0xFFFFD60A);
+        progressBadge.setTextSize(10.5f);
+        progressBadge.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        progressBadge.setPadding(Ui.dp(context, 12), Ui.dp(context, 5), Ui.dp(context, 12), Ui.dp(context, 5));
+        GradientDrawable progressBg = new GradientDrawable();
+        progressBg.setColor(0x9014141A);
+        progressBg.setCornerRadius(Ui.dp(context, 14));
+        progressBadge.setBackground(progressBg);
+        progressBadge.setVisibility(View.GONE);
+        subStatusRow.addView(progressBadge);
 
         addView(subStatusRow);
 

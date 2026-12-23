@@ -174,6 +174,15 @@ public class AppSettings implements VideoPreferences {
         prefs.edit().putInt("watermark_style", style.ordinal()).apply();
     }
 
+    /** Reprocess bokeh after the shot, at higher quality than the live preview. */
+    public boolean isFinishingEnabled() {
+        return prefs.getBoolean("finishing", false);
+    }
+
+    public void setFinishingEnabled(boolean enabled) {
+        prefs.edit().putBoolean("finishing", enabled).apply();
+    }
+
     /** True when LUT slot 1 or 2 changes the picture. */
     public boolean isLutSlotActive(int slot) {
         String id = slot == 1 ? getLut1Id() : getLut2Id();

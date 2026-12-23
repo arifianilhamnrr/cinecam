@@ -41,6 +41,7 @@ public final class PhotoController {
         }
     };
 
+    private int pendingFinishing = 0;
     private boolean screenFlashActive = false;
     private float previousBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
     private final Runnable endFlashRunnable = this::endScreenFlash;
@@ -89,6 +90,17 @@ public final class PhotoController {
         }
     }
 
+    /** A processed photo reached the gallery. */
+    public void onPhotoSaved() {
+        if (pendingFinishing > 0 && --pendingFinishing == 0) view.hideProgress();
+    }
+
+    /** Capture or processing failed: nothing more will arrive. */
+    public void onCameraError() {
+        pendingFinishing = 0;
+        view.hideProgress();
+    }
+
     private void startScreenFlash() {
         screenFlashActive = true;
         WindowManager.LayoutParams lp = activity.getWindow().getAttributes();
@@ -133,6 +145,7 @@ public final class PhotoController {
         meta.composedLutRgba = luts.composed();
         meta.leicaWatermark = settings.isLeicaWatermarkEnabled();
         meta.watermarkStyle = settings.getWatermarkStyle();
+        meta.finishing = settings.isFinishingEnabled() && meta.portraitBokeh;
         meta.flipFront = OrientationMath.needsMirrorFlip(settings.isMirrorFrontPhotoEnabled(), session.quirks());
         meta.photoAspectRatio = settings.getPhotoAspectRatio();
         return meta;
@@ -144,6 +157,10 @@ public final class PhotoController {
         final PhotoPostProcessor.PhotoMeta meta = buildMeta();
         final int rotation = state.deviceRotation();
         meta.livePhotoTicket = livePhoto.trigger(rotation);
+        if (meta.finishing) {
+            pendingFinishing++;
+            view.showProgress("Memproses foto…");
+        }
 
         if (state.isFront() && settings.getFlashMode() == AppSettings.FLASH_ON) {
             startScreenFlash();

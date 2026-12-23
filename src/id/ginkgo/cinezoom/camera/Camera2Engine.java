@@ -74,6 +74,9 @@ public class Camera2Engine {
     private final Callback callback;
     private final DeviceQuirks quirks;
     private volatile boolean frontPreviewMirrored = true;
+    /** Width / height of the viewfinder, which shows a center crop of the camera stream. */
+    private volatile float viewAspect = 9f / 16f;
+    private volatile float streamAspect = 9f / 16f;
     /** Set after a configuration was rejected, to retry with a lighter one. */
     private boolean rawUnsupportedInSession = false;
     private boolean fourKUnsupportedInSession = false;
@@ -186,6 +189,10 @@ public class Camera2Engine {
     /** Keeps touch and face coordinates in step with how the front preview is drawn. */
     public void setFrontPreviewMirrored(boolean mirrored) {
         frontPreviewMirrored = mirrored;
+    }
+
+    public void setViewAspect(float aspect) {
+        if (aspect > 0f) viewAspect = aspect;
     }
 
     public void setPreviewSurface(Surface surface) {
@@ -372,7 +379,11 @@ public class Camera2Engine {
             if (activeRect == null) return;
 
             if (activeProfile == null) return;
-            float[] sensor = CoordinateMapper.previewToSensor(normX, normY,
+            // viewfinder -> camera stream -> whole sensor, both of which are cropped
+            float[] stream = CoordinateMapper.cropToFull(normX, normY, viewAspect, streamAspect);
+            float[] upright = CoordinateMapper.cropToFull(stream[0], stream[1], streamAspect,
+                    uprightAspect(activeRect));
+            float[] sensor = CoordinateMapper.previewToSensor(upright[0], upright[1],
                     activeProfile.sensorOrientation, isMirrored(activeProfile));
 
             int cx = activeRect.left + (int) (sensor[0] * activeRect.width());
@@ -681,6 +692,8 @@ public class Camera2Engine {
                 activeCaptureFps = 30;
             }
 
+            streamAspect = Math.min(previewSize.getWidth(), previewSize.getHeight())
+                    / (float) Math.max(previewSize.getWidth(), previewSize.getHeight());
             if (callback != null) {
                 callback.onCameraOpened(activeProfile, previewSize);
             }
@@ -838,6 +851,11 @@ public class Camera2Engine {
 
     private static boolean isFront(CameraProfile p) {
         return p.lensFacing == CameraCharacteristics.LENS_FACING_FRONT;
+    }
+
+    /** Width / height of the sensor as held upright in portrait. */
+    private static float uprightAspect(Rect sensor) {
+        return Math.min(sensor.width(), sensor.height()) / (float) Math.max(sensor.width(), sensor.height());
     }
 
     private boolean isMirrored(CameraProfile p) {
@@ -1003,13 +1021,19 @@ public class Camera2Engine {
         float sw = fb.width() / (float) ref.width();
         float sh = fb.height() / (float) ref.height();
 
-        float[] screen = CoordinateMapper.sensorToPreview(sx, sy,
+        float[] upright = CoordinateMapper.sensorToPreview(sx, sy,
                 activeProfile.sensorOrientation, isMirrored(activeProfile));
+        float sensorAspect = uprightAspect(activeRect);
+        float[] stream = CoordinateMapper.fullToCrop(upright[0], upright[1], streamAspect, sensorAspect);
+        float[] screen = CoordinateMapper.fullToCrop(stream[0], stream[1], viewAspect, streamAspect);
+        // How much the two crops magnify, horizontally and vertically
+        float scaleX = 1f / (Math.min(1f, streamAspect / sensorAspect) * Math.min(1f, viewAspect / streamAspect));
+        float scaleY = 1f / (Math.min(1f, sensorAspect / streamAspect) * Math.min(1f, streamAspect / viewAspect));
         boolean swap = CoordinateMapper.swapsAxes(activeProfile.sensorOrientation);
         float screenX = Math.max(0.08f, Math.min(0.92f, screen[0]));
         float screenY = Math.max(0.08f, Math.min(0.92f, screen[1]));
-        float screenW = Math.max(0.14f, Math.min(0.65f, swap ? sh : sw));
-        float screenH = Math.max(0.14f, Math.min(0.55f, swap ? sw : sh));
+        float screenW = Math.max(0.14f, Math.min(0.65f, (swap ? sh : sw) * scaleX));
+        float screenH = Math.max(0.14f, Math.min(0.55f, (swap ? sw : sh) * scaleY));
         callback.onCinematicFaceDetected(true, screenX, screenY, screenW, screenH);
     }
 

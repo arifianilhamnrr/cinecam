@@ -36,6 +36,23 @@ public final class CoordinateMapper {
         return o == 90 || o == 270;
     }
 
+    /**
+     * A point in a center crop, expressed in the full image. Both images are upright; the
+     * aspects are width / height.
+     */
+    public static float[] cropToFull(float x, float y, float cropAspect, float fullAspect) {
+        float sx = Math.min(1f, cropAspect / fullAspect);
+        float sy = Math.min(1f, fullAspect / cropAspect);
+        return new float[]{0.5f + (x - 0.5f) * sx, 0.5f + (y - 0.5f) * sy};
+    }
+
+    /** Inverse of {@link #cropToFull}. */
+    public static float[] fullToCrop(float x, float y, float cropAspect, float fullAspect) {
+        float sx = Math.min(1f, cropAspect / fullAspect);
+        float sy = Math.min(1f, fullAspect / cropAspect);
+        return new float[]{0.5f + (x - 0.5f) / sx, 0.5f + (y - 0.5f) / sy};
+    }
+
     private static int normalize(int degrees) {
         return ((degrees % 360) + 360) % 360;
     }
