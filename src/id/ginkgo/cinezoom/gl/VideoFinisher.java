@@ -204,7 +204,7 @@ public final class VideoFinisher {
             boolean inputDone = false;
             boolean decoded = false;
             int lastPercent = -1;
-            float fade = 0f;
+            float fade = -1f; // the finished clip starts with its blur already in place
             int untilNextAnalysis = 0;
             boolean found = false;
             float camera = uprightW / (float) uprightH;
@@ -239,7 +239,8 @@ public final class VideoFinisher {
                                 if (found) uploadMask(mask, maskW, maskH);
                                 untilNextAnalysis = result.usedObjectModel ? 2 : 1;
                             }
-                            fade += ((found ? 1f : 0f) - fade) * 0.25f;
+                            float aim = found ? 1f : 0f;
+                            fade = fade < 0f ? aim : fade + (aim - fade) * 0.25f;
 
                             // 2. background-only blur, then 3. the composite into the encoder
                             blur(analysisW, analysisH, job.fStop);
