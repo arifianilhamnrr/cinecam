@@ -48,6 +48,14 @@ public final class BokehController {
         showBracket(found, x, y, w, h);
     }
 
+    /** The segmenter found (or lost) something to keep sharp, with or without a face. */
+    public void onSubjectPresence(boolean present) {
+        mainHandler.post(() -> {
+            state.subject().setVisible(present);
+            view.renderBokehHint(state);
+        });
+    }
+
     private void showBracket(boolean found, float x, float y, float w, float h) {
         mainHandler.post(() -> {
             view.focus().updateCinematicFaceBracket(found && !state.subject().isManual(), x, y, w, h);

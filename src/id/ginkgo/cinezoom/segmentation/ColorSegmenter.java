@@ -1,4 +1,4 @@
-package id.ginkgo.cinezoom.gl;
+package id.ginkgo.cinezoom.segmentation;
 
 import android.graphics.Bitmap;
 import android.graphics.PointF;
@@ -6,21 +6,18 @@ import android.media.FaceDetector;
 
 import java.util.Arrays;
 
-/**
- * Pure-Java Real-Time Edge-Preserving Person & Subject Segmenter (Zero External Dependencies):
- * 1. Never applies a fake default round blur on empty scenes: returns false (zero blur) unless
- *    a person/face is detected OR the user explicitly tapped a subject.
- * 2. Uses adaptive per-frame Foreground vs. Background color modeling + Fast GeoS (Geodesic
- *    Connected-Component Distance Transform) seeded from the detected face/torso or tapped point,
- *    so the focus matte follows the REAL irregular person/object contour instead of a circle/oval.
- * 3. Refines the matte with an O(N) Guided Image Filter (He et al.) to snap cleanly to hair,
- *    head, shoulders, arms, and foreground edges.
- * 4. Includes a lightweight android.media.FaceDetector fallback for ROMs/modes where Camera2 HAL
- *    does not populate STATISTICS_FACES.
- */
-public final class PersonSegmenter {
+import static id.ginkgo.cinezoom.segmentation.MaskOps.clamp;
+import static id.ginkgo.cinezoom.segmentation.MaskOps.smoothstep;
 
-    private PersonSegmenter() {}
+/**
+ * Color-and-edge based segmentation without a model. It is used for tapped objects that are
+ * not people, and as a fallback when the model cannot run:
+ * geodesic propagation from the face or tapped point, refined with a guided filter. It also
+ * wraps android.media.FaceDetector for cameras that do not report faces.
+ */
+public final class ColorSegmenter {
+
+    private ColorSegmenter() {}
 
     /**
      * Fallback CPU face detector on a small upright ARGB buffer (e.g. 96x128 or 192x256).
@@ -392,7 +389,7 @@ public final class PersonSegmenter {
 
         // 7. Fast O(N) Guided Image Filter (snaps matte pixel-tight to hair, shoulders, and foreground edges!)
         int guideRadius = (w >= 160) ? 5 : 3;
-        guidedFilter(luma, rawMask, outMask, w, h, guideRadius, 0.008f);
+        MaskOps.guidedFilter(luma, rawMask, outMask, w, h, guideRadius, 0.008f);
 
         // 8. Final S-curve clean contrast + guarantee inner face core stays 100% crisp
         float coreRx = Math.max(3f, fw * 0.38f);
@@ -459,104 +456,5 @@ public final class PersonSegmenter {
         float dg = g1 - g2;
         float db = b1 - b2;
         return (float) Math.sqrt(0.30f * dr * dr + 0.59f * dg * dg + 0.11f * db * db);
-    }
-
-    /** Fast O(N) Guided Image Filter using separable sliding box averages */
-    private static void guidedFilter(
-            float[] guideI, float[] srcP, float[] outQ, int w, int h, int r, float eps) {
-        int n = w * h;
-        float[] tmp = new float[n];
-        float[] meanI = new float[n];
-        float[] meanP = new float[n];
-        float[] prod = new float[n];
-        float[] corrI = new float[n];
-        float[] corrIP = new float[n];
-
-        boxFilter(guideI, meanI, tmp, w, h, r);
-        boxFilter(srcP, meanP, tmp, w, h, r);
-
-        for (int i = 0; i < n; i++) prod[i] = guideI[i] * guideI[i];
-        boxFilter(prod, corrI, tmp, w, h, r);
-
-        for (int i = 0; i < n; i++) prod[i] = guideI[i] * srcP[i];
-        boxFilter(prod, corrIP, tmp, w, h, r);
-
-        float[] a = corrI;  // reuse buffer
-        float[] b = corrIP; // reuse buffer
-        for (int i = 0; i < n; i++) {
-            float varI = Math.max(0f, corrI[i] - meanI[i] * meanI[i]);
-            float covIP = corrIP[i] - meanI[i] * meanP[i];
-            float ai = covIP / (varI + eps);
-            float bi = meanP[i] - ai * meanI[i];
-            a[i] = ai;
-            b[i] = bi;
-        }
-
-        float[] meanA = meanI; // reuse buffer
-        float[] meanB = meanP; // reuse buffer
-        boxFilter(a, meanA, tmp, w, h, r);
-        boxFilter(b, meanB, tmp, w, h, r);
-
-        for (int i = 0; i < n; i++) {
-            outQ[i] = clamp(meanA[i] * guideI[i] + meanB[i], 0f, 1f);
-        }
-    }
-
-    /** O(N) separable sliding-window box filter */
-    private static void boxFilter(float[] src, float[] dst, float[] tmp, int w, int h, int r) {
-        // Horizontal pass
-        for (int y = 0; y < h; y++) {
-            int row = y * w;
-            float sum = 0f;
-            int cnt = 0;
-            for (int x = 0; x <= Math.min(w - 1, r); x++) {
-                sum += src[row + x];
-                cnt++;
-            }
-            for (int x = 0; x < w; x++) {
-                tmp[row + x] = sum / Math.max(1, cnt);
-                int addX = x + r + 1;
-                if (addX < w) {
-                    sum += src[row + addX];
-                    cnt++;
-                }
-                int remX = x - r;
-                if (remX >= 0) {
-                    sum -= src[row + remX];
-                    cnt--;
-                }
-            }
-        }
-        // Vertical pass
-        for (int x = 0; x < w; x++) {
-            float sum = 0f;
-            int cnt = 0;
-            for (int y = 0; y <= Math.min(h - 1, r); y++) {
-                sum += tmp[y * w + x];
-                cnt++;
-            }
-            for (int y = 0; y < h; y++) {
-                dst[y * w + x] = sum / Math.max(1, cnt);
-                int addY = y + r + 1;
-                if (addY < h) {
-                    sum += tmp[addY * w + x];
-                    cnt++;
-                }
-                int remY = y - r;
-                if (remY >= 0) {
-                    sum -= tmp[remY * w + x];
-                    cnt--;
-                }
-            }
-        }
-    }
-
-    private static float smoothstep(float edge0, float edge1, float x) {
-        float t = clamp((x - edge0) / Math.max(1e-5f, edge1 - edge0), 0f, 1f);
-        return t * t * (3f - 2f * t);
-    }
-
-    private static float clamp(float v, float lo, float hi) {
-        return Math.max(lo, Math.min(hi, v));
     }
 }

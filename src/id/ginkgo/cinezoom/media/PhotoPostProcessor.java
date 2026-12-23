@@ -31,7 +31,10 @@ import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
 
-import id.ginkgo.cinezoom.gl.PersonSegmenter;
+import id.ginkgo.cinezoom.segmentation.ColorSegmenter;
+import id.ginkgo.cinezoom.segmentation.MaskOps;
+import id.ginkgo.cinezoom.segmentation.Segmenters;
+import id.ginkgo.cinezoom.segmentation.SubjectSegmenter;
 import id.ginkgo.cinezoom.lut.LutManager;
 import id.ginkgo.cinezoom.model.AppSettings;
 import id.ginkgo.cinezoom.media.watermark.WatermarkInfo;
@@ -173,7 +176,7 @@ public class PhotoPostProcessor {
 
             // 1. Portrait Mode Optical Bokeh (real PersonSegmenter — zero blur when empty!)
             if (meta.portraitBokeh) {
-                applyPortraitBokeh(work, meta);
+                applyPortraitBokeh(ctx, work, meta);
             }
 
             // 2. Leica Color Grading Filter
@@ -420,24 +423,19 @@ public class PhotoPostProcessor {
         return cropped;
     }
 
+    /** Long side of the plane the portrait matte and background blur are computed on. */
+    private static final int BOKEH_LONG_SIDE = 768;
+
     /**
-     * Real Edge-Preserving Portrait Mode Optical Bokeh:
-     * 1. Zero blur when pointing at an empty scene (only activates if a face is detected OR user tapped a subject!).
-     * 2. Uses PersonSegmenter (GeoS Geodesic Foreground Propagation + Guided Image Filter) so bokeh hugs
-     *    actual hair, head, shoulders, and foreground contours instead of a fake circle/oval.
-     * 3. Background-weighted 2-pass optical blur so sharp foreground colors NEVER bleed a milky halo outward!
+     * Portrait mode background blur. Nothing is blurred unless a person was found or the
+     * user tapped a subject.
      */
-    private static void applyPortraitBokeh(Bitmap src, PhotoMeta meta) {
+    private static void applyPortraitBokeh(Context ctx, Bitmap src, PhotoMeta meta) {
+        SubjectSegmenter segmenter = Segmenters.get(ctx);
+        int size = segmenter.inputSize();
         int w = src.getWidth();
         int h = src.getHeight();
-        int smallW = Math.max(160, Math.min(260, w / 10));
-        smallW = smallW & ~1; // even width for FaceDetector compatibility
-        int smallH = Math.max(160, Math.round(smallW * (h / (float) Math.max(1, w))));
-
-        Bitmap smallSrc = Bitmap.createScaledBitmap(src, smallW, smallH, true);
-        int[] srcPx = new int[smallW * smallH];
-        smallSrc.getPixels(srcPx, 0, smallW, 0, 0, smallW, smallH);
-        smallSrc.recycle();
+        int[] full = squareView(src, 0, 0, w, h, size);
 
         boolean hasFace = meta.isFaceTracked;
         boolean hasManual = meta.manualSubjectTapped;
@@ -447,36 +445,54 @@ public class PhotoPostProcessor {
         float subjW = meta.subjectNormW;
         float subjH = meta.subjectNormH;
 
-        // If Camera2 HAL didn't report a face at shutter time and user didn't tap, check photo with FaceDetector
+        // Without a face from the camera or a tap, look for one in the photo itself
         if (!hasFace && !hasManual) {
+            int faceW = 192;
+            int faceH = Math.max(64, Math.round(faceW * (h / (float) Math.max(1, w))));
             float[] det = new float[4];
-            if (PersonSegmenter.detectFace(srcPx, smallW, smallH, det)) {
+            if (ColorSegmenter.detectFace(pixelsAt(src, faceW, faceH), faceW, faceH, det)) {
                 hasFace = true;
                 subjX = det[0];
                 subjY = det[1];
                 subjW = det[2];
                 subjH = det[3];
-            } else {
-                // Empty scene / no subject -> keep photo 100% sharp (NO default round blur!)
-                return;
             }
         }
+        SubjectSegmenter.Hint hint = new SubjectSegmenter.Hint(hasFace, hasManual, subjX, subjY, subjW, subjH);
 
+        float scale = Math.min(1f, BOKEH_LONG_SIDE / (float) Math.max(w, h));
+        int smallW = Math.max(16, Math.round(w * scale));
+        int smallH = Math.max(16, Math.round(h * scale));
+        int[] srcPx = pixelsAt(src, smallW, smallH);
+
+        float[] person = segmenter.personInPhoto(full, box -> squareView(src,
+                Math.round(box[0] * w), Math.round(box[1] * h),
+                Math.round((box[2] - box[0]) * w), Math.round((box[3] - box[1]) * h), size), hint);
+        boolean fromModel = person != null;
+        if (!fromModel) {
+            float[] coarse = new float[size * size];
+            if (!segmenter.segment(full, hint, coarse)) return;
+            person = coarse;
+            for (int i = 0; i < person.length; i++) person[i] = 1f - person[i];
+        }
+
+        // Upscale and snap the matte to the photo's own edges (hair, shoulders)
+        float[] matte = MaskOps.resize(person, size, size, smallW, smallH);
+        float[] refined = new float[smallW * smallH];
+        MaskOps.guidedFilter(MaskOps.luma(srcPx, smallW * smallH), matte, refined, smallW, smallH,
+                Math.max(4, smallW / 96), 0.001f);
         float[] mask = new float[smallW * smallH];
-        boolean ok = PersonSegmenter.computeMask(
-                srcPx, smallW, smallH,
-                hasFace, hasManual,
-                subjX, subjY, subjW, subjH,
-                mask);
-        if (!ok) return;
+        for (int i = 0; i < mask.length; i++) {
+            mask[i] = 1f - MaskOps.smoothstep(0.25f, 0.75f, refined[i]);
+        }
 
-        // Background-Weighted 2-Pass Separable Optical Blur (foreground NEVER bleeds halo into background!)
+        // Background-weighted 2-pass blur, so the subject never leaves a halo
         float fFactor = Math.max(0.25f, Math.min(1.0f, (8.5f - meta.portraitFStop) / 7.1f));
-        int radius = Math.max(5, Math.round(7 + fFactor * 14));
+        int radius = Math.max(5, Math.round((7 + fFactor * 14) * Math.min(smallW, smallH) / 260f));
         int[] blurredBg = weightedBackgroundBlur(srcPx, mask, smallW, smallH, radius);
         blurredBg = weightedBackgroundBlur(blurredBg, mask, smallW, smallH, Math.max(3, radius * 2 / 3));
 
-        // Pack final RGBA overlay (RGB = clean background bokeh, Alpha = refined contour mask * fStop strength)
+        // Pack as overlay: RGB = blurred background, alpha = matte times aperture strength
         float strength = Math.max(0.38f, Math.min(0.98f, fFactor * 0.97f));
         for (int i = 0; i < blurredBg.length; i++) {
             float m = mask[i];
@@ -487,11 +503,30 @@ public class PhotoPostProcessor {
 
         Bitmap bokehOverlay = Bitmap.createBitmap(smallW, smallH, Bitmap.Config.ARGB_8888);
         bokehOverlay.setPixels(blurredBg, 0, smallW, 0, 0, smallW, smallH);
-
         Canvas outC = new Canvas(src);
         Paint compPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
         outC.drawBitmap(bokehOverlay, null, new Rect(0, 0, w, h), compPaint);
         bokehOverlay.recycle();
+    }
+
+    private static int[] pixelsAt(Bitmap src, int w, int h) {
+        Bitmap scaled = Bitmap.createScaledBitmap(src, w, h, true);
+        int[] px = new int[w * h];
+        scaled.getPixels(px, 0, w, 0, 0, w, h);
+        if (scaled != src) scaled.recycle();
+        return px;
+    }
+
+    /** A region of the photo stretched to a square, the shape the model expects. */
+    private static int[] squareView(Bitmap src, int x, int y, int w, int h, int size) {
+        int left = Math.max(0, Math.min(src.getWidth() - 1, x));
+        int top = Math.max(0, Math.min(src.getHeight() - 1, y));
+        int width = Math.max(1, Math.min(src.getWidth() - left, w));
+        int height = Math.max(1, Math.min(src.getHeight() - top, h));
+        Bitmap region = Bitmap.createBitmap(src, left, top, width, height);
+        int[] px = pixelsAt(region, size, size);
+        if (region != src) region.recycle();
+        return px;
     }
 
     /** Background-weighted separable box blur: prevents foreground subject colors from bleeding into bokeh */
@@ -507,7 +542,7 @@ public class PhotoPostProcessor {
             float rSum = 0f, gSum = 0f, bSum = 0f, wSum = 0f;
             for (int i = -radius; i <= radius; i++) {
                 int idx = row + Math.max(0, Math.min(w - 1, i));
-                float wt = 0.08f + bgMask[idx];
+                float wt = 0.01f + bgMask[idx];
                 int p = src[idx];
                 rSum += ((p >> 16) & 0xFF) * wt;
                 gSum += ((p >> 8) & 0xFF) * wt;
@@ -520,12 +555,12 @@ public class PhotoPostProcessor {
                 int g = Math.max(0, Math.min(255, Math.round(gSum * inv)));
                 int b = Math.max(0, Math.min(255, Math.round(bSum * inv)));
                 tmp[row + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
-                tmpW[row + x] = 0.08f + bgMask[row + x];
+                tmpW[row + x] = 0.01f + bgMask[row + x];
 
                 int outIdx = row + Math.max(0, x - radius);
                 int inIdx = row + Math.min(w - 1, x + radius + 1);
-                float wOut = 0.08f + bgMask[outIdx];
-                float wIn = 0.08f + bgMask[inIdx];
+                float wOut = 0.01f + bgMask[outIdx];
+                float wIn = 0.01f + bgMask[inIdx];
                 int pOut = src[outIdx];
                 int pIn = src[inIdx];
                 rSum += ((pIn >> 16) & 0xFF) * wIn - ((pOut >> 16) & 0xFF) * wOut;

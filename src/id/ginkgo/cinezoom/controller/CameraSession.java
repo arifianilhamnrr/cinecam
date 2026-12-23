@@ -1,6 +1,7 @@
 package id.ginkgo.cinezoom.controller;
 
 import android.app.Activity;
+import android.content.Context;
 import android.hardware.camera2.CameraCharacteristics;
 import android.net.Uri;
 import android.os.Handler;
@@ -26,6 +27,7 @@ import id.ginkgo.cinezoom.model.DeviceQuirks;
 import id.ginkgo.cinezoom.model.LensRole;
 import id.ginkgo.cinezoom.model.ZoomLensSelector;
 import id.ginkgo.cinezoom.model.ZoomPlan;
+import id.ginkgo.cinezoom.segmentation.Segmenters;
 import id.ginkgo.cinezoom.view.CameraScreenView;
 
 /**
@@ -167,7 +169,9 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         listener.onPipelineOpened();
 
         camera = newCamera();
-        gl = new GlVideoEngine(gyro);
+        final Context appContext = activity.getApplicationContext();
+        gl = new GlVideoEngine(gyro, () -> Segmenters.get(appContext));
+        gl.setSubjectListener(bokeh::onSubjectPresence);
         gl.setFrontPreviewMirror(settings.isMirrorFrontPhotoEnabled());
         gl.setFallbackFaceListener(bokeh::onFallbackFace);
         gl.start((st, surface) -> {

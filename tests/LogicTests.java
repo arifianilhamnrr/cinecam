@@ -1,0 +1,221 @@
+import android.util.Size;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+
+import id.ginkgo.cinezoom.model.*;
+import id.ginkgo.cinezoom.segmentation.*;
+
+/** Plain JVM tests for the parts that do not need a phone. Run with tests/run.sh. */
+public final class LogicTests {
+    private static int checks = 0;
+    private static final List<String> failures = new ArrayList<>();
+
+    public static void main(String[] args) {
+        ginkgoKeepsItsLenses();
+        flagshipWithSeparateLenses();
+        logicalMultiCameraZoomsWithoutSwapping();
+        depthSensorIsNotAMacro();
+        zoomHandoffHasHysteresis();
+        coordinatesMatchTheOriginalMapping();
+        orientationFollowsTheDevice();
+        videoFormatRules();
+        maskKeepsTheChosenPeople();
+        segmenterNeedsASubject();
+
+        System.out.println(checks + " checks, " + failures.size() + " failed");
+        for (String f : failures) System.out.println("  FAIL " + f);
+        System.exit(failures.isEmpty() ? 0 : 1);
+    }
+
+    private static void check(String name, boolean ok) {
+        checks++;
+        if (!ok) failures.add(name);
+    }
+
+    private static boolean near(float a, float b) {
+        return Math.abs(a - b) < 0.011f;
+    }
+
+    private static LensSpec back(String id, float focal, float sw, float sh, float mp, float diopters) {
+        return new LensSpec(id, false, focal, sw, sh, mp, diopters, true);
+    }
+
+    private static LensSpec front(String id) {
+        return new LensSpec(id, true, 3.5f, 5.2f, 3.9f, 13f, 0f, true);
+    }
+
+    private static String id(LensSpec s) {
+        return s == null ? "-" : s.id;
+    }
+
+    // Redmi Note 8: main 0, depth 20, ultrawide 21, macro 22
+    private static void ginkgoKeepsItsLenses() {
+        DeviceQuirks quirks = DeviceQuirks.forDevice("Xiaomi", "ginkgo");
+        LensClassifier.Result r = LensClassifier.classify(Arrays.asList(
+                back("0", 4.74f, 6.4f, 4.8f, 48f, 10f), front("1"),
+                back("20", 1.75f, 2.8f, 2.1f, 2f, 0f), back("21", 1.77f, 4.6f, 3.4f, 8f, 0f),
+                back("22", 1.75f, 2.8f, 2.1f, 2f, 0f)), quirks);
+        check("ginkgo roles", id(r.main).equals("0") && id(r.ultrawide).equals("21")
+                && id(r.macro).equals("22") && r.tele == null && id(r.front).equals("1"));
+        check("ginkgo keeps the 0.6x label", near(r.ultrawideZoom, 0.6f));
+        ZoomPlan plan = ZoomPlan.rear(1f, 8f, r.ultrawideZoom, 0f, 0f, 0f);
+        check("ginkgo presets unchanged", Arrays.equals(plan.presets(), new float[]{0.6f, 1f, 2f}));
+        check("ginkgo zoom range unchanged", near(plan.min, 0.6f) && near(plan.max, 8f));
+    }
+
+    private static void flagshipWithSeparateLenses() {
+        DeviceQuirks quirks = DeviceQuirks.forDevice("Acme", "flagship");
+        LensClassifier.Result r = LensClassifier.classify(Arrays.asList(
+                back("0", 5.6f, 8.0f, 6.0f, 50f, 10f), front("1"),
+                back("2", 2.2f, 5.6f, 4.2f, 12f, 33f), back("3", 9.0f, 4.0f, 3.0f, 10f, 2f),
+                back("4", 19.0f, 4.0f, 3.0f, 10f, 1f)), quirks);
+        check("flagship roles", id(r.ultrawide).equals("2") && id(r.tele).equals("3") && id(r.main).equals("0"));
+        check("tele zoom about 3.2x", r.teleZoom > 2.8f && r.teleZoom < 3.6f);
+        check("ultrawide zoom about 0.6x", r.ultrawideZoom > 0.4f && r.ultrawideZoom < 0.7f);
+        ZoomPlan plan = ZoomPlan.rear(1f, 8f, r.ultrawideZoom, r.teleZoom, 4f, 0f);
+        float[] p = plan.presets();
+        check("tele gets a preset button", p.length == 4 && near(p[3], r.teleZoom));
+        check("tele local zoom starts at 1x", near(plan.localZoom(LensRole.TELEPHOTO, r.teleZoom), 1f));
+        check("max zoom reaches tele range", plan.max > 8f);
+    }
+
+    private static void logicalMultiCameraZoomsWithoutSwapping() {
+        ZoomPlan plan = ZoomPlan.rear(0.6f, 8f, 0f, 0f, 0f, 3f);
+        check("logical range starts below 1x", near(plan.min, 0.6f));
+        check("logical local zoom passes through", near(plan.localZoom(LensRole.MAIN, 0.6f), 0.6f));
+        check("logical never switches lens", ZoomLensSelector.select(plan, LensRole.MAIN, 0.6f, 0.6f) == LensRole.MAIN
+                && ZoomLensSelector.select(plan, LensRole.MAIN, 5f, 5f) == LensRole.MAIN);
+        check("optical tele shown as preset", near(plan.presets()[plan.presets().length - 1], 3f));
+    }
+
+    private static void depthSensorIsNotAMacro() {
+        LensClassifier.Result r = LensClassifier.classify(Arrays.asList(
+                back("0", 4.7f, 6.4f, 4.8f, 48f, 10f), back("2", 1.8f, 2.8f, 2.1f, 2f, 0f)),
+                DeviceQuirks.forDevice("Acme", "budget"));
+        check("fixed-focus 2MP is left alone", r.macro == null && r.ultrawide == null && r.tele == null);
+        r = LensClassifier.classify(Arrays.asList(
+                back("0", 4.7f, 6.4f, 4.8f, 48f, 10f), back("3", 1.8f, 2.8f, 2.1f, 5f, 25f)),
+                DeviceQuirks.forDevice("Acme", "budget"));
+        check("close focusing 5MP is a macro", id(r.macro).equals("3"));
+        r = LensClassifier.classify(Collections.singletonList(front("1")), DeviceQuirks.forDevice("a", "b"));
+        check("front only device has no back main", r.main == null && r.front != null);
+    }
+
+    private static void zoomHandoffHasHysteresis() {
+        ZoomPlan plan = ZoomPlan.rear(1f, 8f, 0.6f, 3f, 8f, 0f);
+        check("stays wide at 0.97x", ZoomLensSelector.select(plan, LensRole.ULTRAWIDE, 0.97f, 0.97f) == LensRole.ULTRAWIDE);
+        check("leaves wide at 1x", ZoomLensSelector.select(plan, LensRole.ULTRAWIDE, 1.0f, 1.0f) == LensRole.MAIN);
+        check("stays main at 0.97x", ZoomLensSelector.select(plan, LensRole.MAIN, 0.97f, 0.97f) == LensRole.MAIN);
+        check("goes wide below 0.94x", ZoomLensSelector.select(plan, LensRole.MAIN, 0.9f, 0.9f) == LensRole.ULTRAWIDE);
+        check("tele at its base", ZoomLensSelector.select(plan, LensRole.MAIN, 3f, 3f) == LensRole.TELEPHOTO);
+        check("tele held just below base", ZoomLensSelector.select(plan, LensRole.TELEPHOTO, 2.85f, 2.85f) == LensRole.TELEPHOTO);
+        check("tele released", ZoomLensSelector.select(plan, LensRole.TELEPHOTO, 2.5f, 2.5f) == LensRole.MAIN);
+    }
+
+    private static void coordinatesMatchTheOriginalMapping() {
+        for (float x = 0.1f; x < 1f; x += 0.2f) {
+            for (float y = 0.15f; y < 1f; y += 0.2f) {
+                float[] b = CoordinateMapper.previewToSensor(x, y, 90, false);
+                check("back tap", near(b[0], y) && near(b[1], 1f - x));
+                float[] f = CoordinateMapper.previewToSensor(x, y, 270, true);
+                check("front tap", near(f[0], 1f - y) && near(f[1], 1f - x));
+                for (int o : new int[]{0, 90, 180, 270}) {
+                    for (boolean m : new boolean[]{false, true}) {
+                        float[] s = CoordinateMapper.previewToSensor(x, y, o, m);
+                        float[] p = CoordinateMapper.sensorToPreview(s[0], s[1], o, m);
+                        check("round trip " + o + " " + m, near(p[0], x) && near(p[1], y));
+                    }
+                }
+            }
+        }
+    }
+
+    private static void orientationFollowsTheDevice() {
+        DeviceQuirks ginkgo = DeviceQuirks.forDevice("Xiaomi", "ginkgo");
+        DeviceQuirks other = DeviceQuirks.forDevice("Google", "panther");
+        for (int rot : new int[]{0, 90, 180, 270}) {
+            check("ginkgo back as before", OrientationMath.jpegOrientation(90, rot, false, ginkgo) == (90 + rot) % 360);
+            check("ginkgo front as before", OrientationMath.jpegOrientation(270, rot, true, ginkgo) == (270 + rot) % 360);
+            check("standard front", OrientationMath.jpegOrientation(270, rot, true, other) == (270 - rot + 360) % 360);
+        }
+        check("ginkgo mirror off flips", OrientationMath.needsMirrorFlip(false, ginkgo));
+        check("ginkgo mirror on keeps", !OrientationMath.needsMirrorFlip(true, ginkgo));
+        check("standard mirror on flips", OrientationMath.needsMirrorFlip(true, other));
+        check("standard mirror off keeps", !OrientationMath.needsMirrorFlip(false, other));
+    }
+
+    private static CameraProfile profile(String id, boolean fourK, boolean sixty, float maxZoom) {
+        CameraProfile.Builder b = new CameraProfile.Builder();
+        b.cameraId = id;
+        b.supports4KVideo = fourK;
+        b.supports60Fps = sixty;
+        b.maxZoomRatio = maxZoom;
+        b.bestPhoto12Mp = new Size(4000, 3000);
+        return b.build();
+    }
+
+    private static void videoFormatRules() {
+        final int[] res = {AppSettings.RES_1080P};
+        final int[] fps = {AppSettings.FPS_60};
+        CameraState state = new CameraState(new VideoPreferences() {
+            public int getVideoResolution() { return res[0]; }
+            public int getVideoFps() { return fps[0]; }
+        });
+        state.setCameras(new DeviceCameras(profile("0", true, true, 8f), null, null, null,
+                profile("1", false, false, 4f), 0f, 0f, null));
+        check("1080p60", state.effectiveVideoFps() == 60 && !state.isEffective4K());
+        res[0] = AppSettings.RES_4K;
+        check("4K caps at 30", state.isEffective4K() && state.effectiveVideoFps() == 30 && state.useGpuZoomOnMain());
+        state.setMode(CaptureMode.PHOTO);
+        check("photo is not 4K video", !state.isEffective4K());
+        state.setMode(CaptureMode.VIDEO);
+        state.flipCamera();
+        check("front without 4K", !state.isEffective4K() && state.selectedProfile().cameraId.equals("1"));
+        state.setMode(CaptureMode.MACRO);
+        check("macro returns to the back camera", !state.isFront() && state.selectedProfile().cameraId.equals("0"));
+        check("macro fallback has no own lens", !state.usesMacroLens());
+        check("megapixels", CameraProfile.megapixels(new Size(4000, 3000)) == 12
+                && CameraProfile.megapixels(new Size(8000, 6000)) == 48);
+    }
+
+    private static void fill(float[] plane, int w, int x0, int y0, int x1, int y1) {
+        for (int y = y0; y < y1; y++) {
+            for (int x = x0; x < x1; x++) plane[y * w + x] = 1f;
+        }
+    }
+
+    private static void maskKeepsTheChosenPeople() {
+        int w = 128;
+        float[] prob = new float[w * w];
+        fill(prob, w, 10, 30, 50, 120);   // big person
+        fill(prob, w, 70, 40, 100, 110);  // friend of similar size
+        fill(prob, w, 115, 5, 120, 10);   // speck
+        MaskOps.keepSubjects(prob, w, w, 0.5f, -1f, -1f);
+        check("people of similar size stay", prob[60 * w + 30] > 0f && prob[60 * w + 80] > 0f);
+        check("specks are removed", prob[7 * w + 117] == 0f);
+    }
+
+    private static void segmenterNeedsASubject() {
+        final int size = 64;
+        final float[] answer = new float[size * size];
+        SubjectSegmenter segmenter = new SubjectSegmenter(new ProbabilityModel() {
+            public int size() { return size; }
+            public float[] predict(int[] argb) { return answer.clone(); }
+        });
+        int[] image = new int[size * size];
+        Arrays.fill(image, 0xFF808080);
+        float[] out = new float[size * size];
+        SubjectSegmenter.Hint none = new SubjectSegmenter.Hint(false, false, 0.5f, 0.5f, 0.3f, 0.3f);
+        check("empty scene is not blurred", !segmenter.segment(image, none, out));
+        fill(answer, size, 16, 16, 48, 64);
+        for (int y = 16; y < 64; y++) {
+            for (int x = 16; x < 48; x++) image[y * size + x] = 0xFF203040;
+        }
+        check("person found without a face", segmenter.segment(image, none, out));
+        check("person stays sharp", out[40 * size + 32] < 0.05f);
+        check("background is blurred", out[8 * size + 4] > 0.95f);
+    }
+}

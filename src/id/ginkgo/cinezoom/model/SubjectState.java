@@ -8,6 +8,7 @@ public final class SubjectState {
     private float height = 0.24f;
     private boolean face;
     private boolean manual;
+    private boolean visible;
 
     public float x() { return x; }
     public float y() { return y; }
@@ -15,7 +16,9 @@ public final class SubjectState {
     public float height() { return height; }
     public boolean isFace() { return face; }
     public boolean isManual() { return manual; }
-    public boolean hasSubject() { return face || manual; }
+    public boolean hasSubject() { return face || manual || visible; }
+    /** Set by segmentation, which also finds people facing away. */
+    public void setVisible(boolean visible) { this.visible = visible; }
 
     /** Automatic face tracking; ignored while the user has tapped a subject. */
     public boolean updateFace(boolean found, float nx, float ny, float nw, float nh) {
@@ -44,6 +47,7 @@ public final class SubjectState {
     }
 
     public void reset() {
+        visible = false;
         manual = false;
         face = false;
     }
