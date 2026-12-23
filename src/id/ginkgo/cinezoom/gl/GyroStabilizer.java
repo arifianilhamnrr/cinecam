@@ -25,6 +25,9 @@ public class GyroStabilizer implements SensorEventListener {
     private volatile boolean eisActive = false;
 
     private long lastGyroTs = 0L;
+    private long lastTurnTs = 0L;
+    private volatile float turnX = 0f;
+    private volatile float turnY = 0f;
     private float hpPitch = 0f; // vertical shake
     private float hpYaw = 0f;   // horizontal shake
     private float hpRoll = 0f;  // rotational shake
@@ -44,6 +47,11 @@ public class GyroStabilizer implements SensorEventListener {
 
     public boolean hasGyroscope() {
         return gyroSensor != null;
+    }
+
+    /** Rotation about the phone's x and y axes in radians since some fixed moment. */
+    public float[] turned() {
+        return new float[]{turnX, turnY};
     }
 
     public void start() {
@@ -119,6 +127,12 @@ public class GyroStabilizer implements SensorEventListener {
     @Override
     public void onSensorChanged(SensorEvent event) {
         if (event.sensor.getType() == Sensor.TYPE_GYROSCOPE) {
+            if (lastTurnTs != 0L && event.timestamp - lastTurnTs < 100_000_000L) {
+                float step = (event.timestamp - lastTurnTs) * 1e-9f;
+                turnX += event.values[0] * step;
+                turnY += event.values[1] * step;
+            }
+            lastTurnTs = event.timestamp;
             if (!eisActive) return;
             if (lastGyroTs == 0L) {
                 lastGyroTs = event.timestamp;

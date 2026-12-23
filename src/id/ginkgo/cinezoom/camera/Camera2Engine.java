@@ -33,6 +33,7 @@ import android.view.Surface;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Supplier;
 
 import id.ginkgo.cinezoom.media.MediaStoreHelper;
 import id.ginkgo.cinezoom.media.PhotoPostProcessor;
@@ -41,6 +42,7 @@ import id.ginkgo.cinezoom.model.CameraProfile;
 import id.ginkgo.cinezoom.model.CoordinateMapper;
 import id.ginkgo.cinezoom.model.DeviceQuirks;
 import id.ginkgo.cinezoom.model.OrientationMath;
+import id.ginkgo.cinezoom.model.TapFocusPolicy;
 
 /**
  * Full Camera2 controller supporting:
@@ -129,6 +131,20 @@ public class Camera2Engine {
     private boolean aeAfLocked = false;
     private MeteringRectangle[] focusRegions = null;
 
+    // Tap to focus (camera thread)
+    private static final long TAP_SCAN_TIMEOUT_MS = 2000L;
+    private static final MeteringRectangle[] WHOLE_PICTURE = {new MeteringRectangle(0, 0, 0, 0, 0)};
+    private boolean tapActive = false;
+    private boolean tapScanning = false;
+    private boolean tapTriggered = false;
+    private boolean lockAfterFocus = false;
+    private int tapAttempts = 0;
+    private long tapScanStartMs = 0L;
+    private long tapSettledMs = 0L;
+    private float tapLight = Float.NaN;
+    private float[] tapOrientation;
+    private volatile Supplier<float[]> motionSource;
+
     // Semi-Pro manual controls (null / <=0 means AUTO)
     private Integer manualIso = null;
     private Long manualShutterNs = null;
@@ -189,6 +205,11 @@ public class Camera2Engine {
     /** Keeps touch and face coordinates in step with how the front preview is drawn. */
     public void setFrontPreviewMirrored(boolean mirrored) {
         frontPreviewMirrored = mirrored;
+    }
+
+    /** Supplies how far the phone has turned about its x and y axes, or null without gyroscope. */
+    public void setMotionSource(Supplier<float[]> source) {
+        motionSource = source;
     }
 
     public void setViewAspect(float aspect) {
@@ -354,6 +375,7 @@ public class Camera2Engine {
         if (camHandler == null) return;
         camHandler.post(() -> {
             manualFocusDiopters = diopters;
+            if (diopters != null) forgetTapFocus();
             scheduleRepeatingUpdate();
         });
     }
@@ -367,7 +389,7 @@ public class Camera2Engine {
             manualFocusDiopters = null;
             evIndex = 0;
             aeAfLocked = false;
-            focusRegions = null;
+            forgetTapFocus();
             scheduleRepeatingUpdate();
         });
     }
@@ -376,57 +398,168 @@ public class Camera2Engine {
         if (camHandler == null) return;
         camHandler.post(() -> {
             aeAfLocked = locked;
+            if (!locked) endTapFocus();
             scheduleRepeatingUpdate();
         });
     }
 
-    public void triggerTapFocus(float normX, float normY, boolean lockAfter) {
+    /**
+     * Focuses and meters on a point of the viewfinder, and stays there until the scene changes.
+     *
+     * @param gpuZoom   how much the GL engine magnifies the camera stream right now
+     * @param lockAfter keep focus and exposure until {@link #setAeAfLock} releases them
+     */
+    public void triggerTapFocus(float normX, float normY, float gpuZoom, boolean lockAfter) {
         if (camHandler == null) return;
         camHandler.post(() -> {
-            if (activeChars == null || previewBuilder == null || captureSession == null) return;
+            if (activeChars == null || previewBuilder == null || captureSession == null || activeProfile == null) return;
             Rect activeRect = activeChars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
             if (activeRect == null) return;
 
-            if (activeProfile == null) return;
             // viewfinder -> camera stream -> whole sensor, both of which are cropped
-            float[] stream = CoordinateMapper.cropToFull(normX, normY, viewAspect, streamAspect);
+            float zoom = Math.max(1f, gpuZoom);
+            float[] stream = CoordinateMapper.cropToFull(0.5f + (normX - 0.5f) / zoom, 0.5f + (normY - 0.5f) / zoom,
+                    viewAspect, streamAspect);
             float[] upright = CoordinateMapper.cropToFull(stream[0], stream[1], streamAspect,
                     uprightAspect(activeRect));
             float[] sensor = CoordinateMapper.previewToSensor(upright[0], upright[1],
                     activeProfile.sensorOrientation, isMirrored(activeProfile));
 
-            int cx = activeRect.left + (int) (sensor[0] * activeRect.width());
-            int cy = activeRect.top + (int) (sensor[1] * activeRect.height());
-            int halfW = activeRect.width() / 12;
-            int halfH = activeRect.height() / 12;
-
+            // Regions follow CONTROL_ZOOM_RATIO by themselves, but not a crop region
+            Rect area = activeProfile.supportsZoomRatio ? activeRect : zoomCrop(activeRect);
+            int cx = area.left + (int) (sensor[0] * area.width());
+            int cy = area.top + (int) (sensor[1] * area.height());
+            int halfW = (int) (area.width() / 12 / zoom);
+            int halfH = (int) (area.height() / 12 / zoom);
             Rect r = new Rect(
-                    Math.max(activeRect.left, cx - halfW),
-                    Math.max(activeRect.top, cy - halfH),
-                    Math.min(activeRect.right, cx + halfW),
-                    Math.min(activeRect.bottom, cy + halfH)
+                    Math.max(area.left, cx - halfW),
+                    Math.max(area.top, cy - halfH),
+                    Math.min(area.right, cx + halfW),
+                    Math.min(area.bottom, cy + halfH)
             );
+            if (r.width() <= 0 || r.height() <= 0) return;
+
             focusRegions = new MeteringRectangle[]{new MeteringRectangle(r, 900)};
             manualFocusDiopters = null; // return to AF on tap
-            aeAfLocked = lockAfter;
-
-            try {
-                configureBuilder(previewBuilder, false);
-                if (activeHighSpeedSession && captureSession instanceof CameraConstrainedHighSpeedCaptureSession) {
-                    CameraConstrainedHighSpeedCaptureSession hs = (CameraConstrainedHighSpeedCaptureSession) captureSession;
-                    previewBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE);
-                    List<CaptureRequest> burst = hs.createHighSpeedRequestList(previewBuilder.build());
-                    hs.setRepeatingBurst(burst, repeatingCallback, camHandler);
-                } else {
-                    previewBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START);
-                    captureSession.capture(previewBuilder.build(), null, camHandler);
-                    previewBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE);
-                    captureSession.setRepeatingRequest(previewBuilder.build(), repeatingCallback, camHandler);
-                }
-            } catch (Exception e) {
-                Log.w(TAG, "Tap focus failed", e);
-            }
+            aeAfLocked = false; // let exposure meter the new point before any lock
+            lockAfterFocus = lockAfter;
+            tapActive = true;
+            tapAttempts = 0;
+            startTapScan();
         });
+    }
+
+    private boolean canScanFocus() {
+        return activeProfile.minFocusDistance > 0f
+                && supports(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES, CameraMetadata.CONTROL_AF_MODE_AUTO);
+    }
+
+    /**
+     * One full search for the tapped point. This needs AF mode AUTO: in the continuous modes a
+     * trigger only freezes the lens where it is.
+     */
+    private void startTapScan() {
+        tapAttempts++;
+        tapTriggered = false;
+        tapScanning = true;
+        tapScanStartMs = android.os.SystemClock.uptimeMillis();
+        try {
+            if (canScanFocus()) {
+                sendAfTrigger(CameraMetadata.CONTROL_AF_TRIGGER_CANCEL, null);
+                applyRepeatingNow(); // AUTO mode and the new regions
+                sendAfTrigger(CameraMetadata.CONTROL_AF_TRIGGER_START, new CameraCaptureSession.CaptureCallback() {
+                    @Override
+                    public void onCaptureCompleted(CameraCaptureSession session, CaptureRequest request,
+                                                   TotalCaptureResult result) {
+                        tapTriggered = true; // focus states before this belong to the last search
+                    }
+                });
+            } else {
+                applyRepeatingNow(); // fixed lens: only exposure can follow the tap
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Tap focus failed", e);
+            tapScanning = false;
+        }
+    }
+
+    private void sendAfTrigger(int trigger, CameraCaptureSession.CaptureCallback done) throws CameraAccessException {
+        configureBuilder(previewBuilder, false);
+        previewBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, trigger);
+        try {
+            if (activeHighSpeedSession && captureSession instanceof CameraConstrainedHighSpeedCaptureSession) {
+                CameraConstrainedHighSpeedCaptureSession hs = (CameraConstrainedHighSpeedCaptureSession) captureSession;
+                hs.captureBurst(hs.createHighSpeedRequestList(previewBuilder.build()), done, camHandler);
+            } else {
+                captureSession.capture(previewBuilder.build(), done, camHandler);
+            }
+        } finally {
+            previewBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE);
+        }
+    }
+
+    /** Follows the search, applies a requested lock, and later hands back to autofocus. */
+    private void processTapFocus(TotalCaptureResult result) {
+        if (!tapActive) return;
+        long now = android.os.SystemClock.uptimeMillis();
+        if (tapScanning) {
+            Integer state = tapTriggered ? result.get(CaptureResult.CONTROL_AF_STATE) : null;
+            boolean focused = state != null && state == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED;
+            boolean missed = state != null && state == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED;
+            // A fixed lens has nothing to search; just let exposure settle
+            boolean timeout = now - tapScanStartMs > (canScanFocus() ? TAP_SCAN_TIMEOUT_MS : 700L);
+            // Contrast autofocus often misses on the first try
+            if (missed && tapAttempts < 2) {
+                startTapScan();
+                return;
+            }
+            if (!focused && !missed && !timeout) return;
+            tapScanning = false;
+            tapSettledMs = now;
+            tapLight = Float.NaN;
+            tapOrientation = motionSource != null ? motionSource.get() : null;
+            if (lockAfterFocus) {
+                aeAfLocked = true;
+                scheduleRepeatingUpdate();
+            }
+            return;
+        }
+        if (aeAfLocked) return;
+
+        float light = lightLevel();
+        // Exposure needs a moment to settle on the new point before it can serve as reference
+        if (now - tapSettledMs < 1000L || Float.isNaN(tapLight)) tapLight = light;
+        float turned = Float.NaN;
+        float[] at = motionSource != null ? motionSource.get() : null;
+        if (at != null && tapOrientation != null) {
+            turned = (float) Math.hypot(at[0] - tapOrientation[0], at[1] - tapOrientation[1]);
+        }
+        if (TapFocusPolicy.shouldRelease(now - tapSettledMs, turned, light - tapLight, !photoMode)) endTapFocus();
+    }
+
+    /** Metered light in stops; only differences mean anything. */
+    private float lightLevel() {
+        return (float) (Math.log(Math.max(1.0, lastMeteredIso) * Math.max(1.0, lastMeteredExpNs)) / Math.log(2));
+    }
+
+    /** Back to continuous autofocus over the whole picture. */
+    private void endTapFocus() {
+        if (!tapActive) return;
+        forgetTapFocus();
+        if (captureSession == null || previewBuilder == null || activeProfile == null) return;
+        try {
+            sendAfTrigger(CameraMetadata.CONTROL_AF_TRIGGER_CANCEL, null);
+        } catch (Exception e) {
+            Log.w(TAG, "Releasing tap focus failed", e);
+        }
+        applyRepeatingNow();
+    }
+
+    private void forgetTapFocus() {
+        tapActive = false;
+        tapScanning = false;
+        lockAfterFocus = false;
+        focusRegions = null;
     }
 
     public void capturePhoto(int deviceRotationDeg, PhotoPostProcessor.PhotoMeta postMeta) {
@@ -437,6 +570,12 @@ public class Camera2Engine {
             }
             if (captureState != CAPTURE_STATE_IDLE) {
                 return; // Precapture already in flight
+            }
+            if (tapScanning && canScanFocus()
+                    && android.os.SystemClock.uptimeMillis() - tapScanStartMs < TAP_SCAN_TIMEOUT_MS) {
+                // The lens is still moving; the photo would be soft
+                camHandler.postDelayed(() -> capturePhoto(deviceRotationDeg, postMeta), 40L);
+                return;
             }
             try {
                 pendingPhotoOrientation = OrientationMath.jpegOrientation(
@@ -614,6 +753,7 @@ public class Camera2Engine {
             return;
         }
         activeProfile = profile;
+        forgetTapFocus(); // the point belonged to another lens or session
         try {
             activeChars = cameraManager.getCameraCharacteristics(profile.cameraId);
             cameraManager.openCamera(profile.cameraId, new CameraDevice.StateCallback() {
@@ -873,14 +1013,21 @@ public class Camera2Engine {
 
     private void setIfSupported(CaptureRequest.Builder builder, CaptureRequest.Key<Integer> key, int value,
                                 CameraCharacteristics.Key<int[]> supported) {
-        int[] modes = activeChars != null ? activeChars.get(supported) : null;
-        if (modes == null) return;
+        if (supports(supported, value)) builder.set(key, value);
+    }
+
+    private boolean supports(CameraCharacteristics.Key<int[]> list, int value) {
+        int[] modes = activeChars != null ? activeChars.get(list) : null;
+        if (modes == null) return false;
         for (int m : modes) {
-            if (m == value) {
-                builder.set(key, value);
-                return;
-            }
+            if (m == value) return true;
         }
+        return false;
+    }
+
+    private boolean hasRegions(CameraCharacteristics.Key<Integer> maximum) {
+        Integer max = activeChars != null ? activeChars.get(maximum) : null;
+        return max != null && max > 0;
     }
 
     private void applyZoom(CaptureRequest.Builder b) {
@@ -891,12 +1038,16 @@ public class Camera2Engine {
         }
         Rect full = activeChars != null
                 ? activeChars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) : null;
-        if (full == null) return;
+        if (full != null) b.set(CaptureRequest.SCALER_CROP_REGION, zoomCrop(full));
+    }
+
+    private Rect zoomCrop(Rect full) {
+        float zoom = clampZoomForProfile(activeProfile, currentZoomRatio);
         int w = Math.round(full.width() / zoom);
         int h = Math.round(full.height() / zoom);
         int left = full.left + (full.width() - w) / 2;
         int top = full.top + (full.height() - h) / 2;
-        b.set(CaptureRequest.SCALER_CROP_REGION, new Rect(left, top, left + w, top + h));
+        return new Rect(left, top, left + w, top + h);
     }
 
     /** The advertised AE range closest to a locked {@code fps}, or null to leave the default. */
@@ -984,6 +1135,8 @@ public class Camera2Engine {
             if (isoVal != null && isoVal > 0) lastMeteredIso = isoVal;
             if (expVal != null && expVal > 0) lastMeteredExpNs = expVal;
             if (apVal != null && apVal > 0f) lastMeteredAperture = apVal;
+
+            processTapFocus(result);
 
             if (expectingFirstFrame) {
                 expectingFirstFrame = false;
@@ -1162,14 +1315,15 @@ public class Camera2Engine {
             float d = Math.max(0f, Math.min(activeProfile.minFocusDistance, manualFocusDiopters));
             b.set(CaptureRequest.LENS_FOCUS_DISTANCE, d);
         } else {
-            b.set(CaptureRequest.CONTROL_AF_MODE, photoMode
-                    ? CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+            boolean hold = tapActive && canScanFocus();
+            b.set(CaptureRequest.CONTROL_AF_MODE, hold ? CameraMetadata.CONTROL_AF_MODE_AUTO
+                    : photoMode ? CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
                     : CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
-            if (focusRegions != null) {
-                b.set(CaptureRequest.CONTROL_AF_REGIONS, focusRegions);
-                b.set(CaptureRequest.CONTROL_AE_REGIONS, focusRegions);
-            }
         }
+        // Set even without a tap, or the builder would keep the last point forever
+        MeteringRectangle[] regions = focusRegions != null ? focusRegions : WHOLE_PICTURE;
+        if (hasRegions(CameraCharacteristics.CONTROL_MAX_REGIONS_AF)) b.set(CaptureRequest.CONTROL_AF_REGIONS, regions);
+        if (hasRegions(CameraCharacteristics.CONTROL_MAX_REGIONS_AE)) b.set(CaptureRequest.CONTROL_AE_REGIONS, regions);
     }
 
     private void closeCurrentCameraInternal() {

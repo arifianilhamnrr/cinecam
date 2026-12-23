@@ -31,6 +31,7 @@ public final class LogicTests {
         tapsAreReplayedByTime();
         panoramaIsStitched();
         exposuresBlend();
+        tapFocusIsReleased();
 
         System.out.println(checks + " checks, " + failures.size() + " failed");
         for (String f : failures) System.out.println("  FAIL " + f);
@@ -297,6 +298,17 @@ public final class LogicTests {
         check("tall screen edge is inside the stream", near(p[0], 0.5f + 0.5f * 16f / 19.5f) && near(p[1], 0.5f));
         float[] q = CoordinateMapper.fullToCrop(p[0], p[1], 9f / 19.5f, 9f / 16f);
         check("crop round trip", near(q[0], 1f) && near(q[1], 0.5f));
+    }
+
+    private static void tapFocusIsReleased() {
+        float none = Float.NaN;
+        check("holds right after the tap", !TapFocusPolicy.shouldRelease(500, 1f, 3f, false));
+        check("holds while the phone is still", !TapFocusPolicy.shouldRelease(5000, 0.05f, 0.3f, false));
+        check("lets go when the phone turns", TapFocusPolicy.shouldRelease(2000, 0.4f, 0f, false));
+        check("lets go when the light changes", TapFocusPolicy.shouldRelease(2000, 0f, -2f, true));
+        check("keeps focus through a steady video", !TapFocusPolicy.shouldRelease(60_000, 0.05f, 0f, true));
+        check("without gyroscope it times out", TapFocusPolicy.shouldRelease(7000, none, 0f, false)
+                && !TapFocusPolicy.shouldRelease(7000, none, 0f, true));
     }
 
     private static void exposuresBlend() {

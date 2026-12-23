@@ -7,7 +7,9 @@ import android.util.Size;
 import android.view.View;
 import android.widget.Toast;
 
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import id.ginkgo.cinezoom.GalleryActivity;
 import id.ginkgo.cinezoom.camera.Camera2Engine;
@@ -43,6 +45,8 @@ public final class ScreenController implements ScreenActions, CameraSession.List
     private DoubleExposureController doubleExposure;
     private SettingsController settingsSheet;
     private boolean restoringMode = false;
+    /** Fixed focus lenses the user has been told about. */
+    private final Set<String> fixedFocusTold = new HashSet<>();
 
     public ScreenController(Activity activity, AppSettings settings) {
         this.activity = activity;
@@ -492,11 +496,14 @@ public final class ScreenController implements ScreenActions, CameraSession.List
         if (camera == null || viewfinder.getWidth() <= 0 || viewfinder.getHeight() <= 0) return;
         float nx = x / viewfinder.getWidth();
         float ny = y / viewfinder.getHeight();
-        camera.triggerTapFocus(nx, ny, lock);
+        camera.triggerTapFocus(nx, ny, session.gpuZoom(), lock);
         bokeh.selectByTap(session.gl(), nx, ny);
         recording.noteSubject();
 
         CameraProfile p = state.selectedProfile();
+        if (p != null && p.minFocusDistance <= 0f && fixedFocusTold.add(p.cameraId)) {
+            toast("Lensa ini fokusnya tetap, tap hanya mengatur exposure");
+        }
         float normEv = 0f;
         if (p != null && p.evRange.getUpper() > 0) {
             normEv = camera.getEvIndex() / (float) p.evRange.getUpper();

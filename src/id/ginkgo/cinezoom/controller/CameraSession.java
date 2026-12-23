@@ -96,6 +96,14 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
     public DeviceQuirks quirks() { return quirks; }
     public CameraHealthStore health() { return health; }
     public boolean isSurfaceReady() { return surfaceReady; }
+    /** How much the GL engine, rather than the camera, magnifies the picture right now. */
+    public float gpuZoom() {
+        if (state.isFront() || state.usesMacroLens()) return 1f;
+        float current = zoom.getCurrentGlobalZoom();
+        if (state.lens() != LensRole.MAIN) return Math.max(1f, current / state.zoomPlan().baseZoom(state.lens()));
+        return state.useGpuZoomOnMain() ? Math.max(1f, current) : 1f;
+    }
+
     /** Width / height of the viewfinder. */
     public float viewAspect() { return viewAspect; }
 
@@ -217,6 +225,7 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         engine.start();
         engine.setFrontPreviewMirrored(settings.isMirrorFrontPhotoEnabled());
         engine.setViewAspect(viewAspect);
+        if (gyro.hasGyroscope()) engine.setMotionSource(gyro::turned);
         if (cameraSurface != null) engine.setPreviewSurface(cameraSurface);
         return engine;
     }
