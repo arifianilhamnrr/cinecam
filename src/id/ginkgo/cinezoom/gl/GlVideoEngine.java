@@ -381,9 +381,9 @@ public class GlVideoEngine {
     private float frozenSourceScale = 1.0f;
     private volatile float liveGlobalZoom = 1.0f;
     private volatile float appliedIspGlobalZoom = 1.0f;
-    private volatile boolean activeLensIsUltrawide = false;
+    private volatile boolean auxLensActive = false;
     private volatile boolean gpuZoomForMain = false;
-    private volatile float ultrawideBaseZoom = 0.6f;
+    private volatile float auxLensBaseZoom = 0.6f;
 
     // Focus peaking, Leica real-time color grading, 3D Cinema LUT & iOS 27 Liquid Glass transparency slider
     private volatile boolean focusPeakingActive = false;
@@ -652,16 +652,20 @@ public class GlVideoEngine {
     }
 
     public void setLiveGlobalZoom(float globalZoom) {
-        this.liveGlobalZoom = Math.max(0.5f, globalZoom);
+        this.liveGlobalZoom = Math.max(0.4f, globalZoom);
     }
 
     public void setAppliedIspGlobalZoom(float appliedGlobalZoom) {
-        this.appliedIspGlobalZoom = Math.max(0.5f, appliedGlobalZoom);
+        this.appliedIspGlobalZoom = Math.max(0.4f, appliedGlobalZoom);
     }
 
-    public void setUltrawideZoomState(boolean isUltrawide, float uwBase) {
-        this.activeLensIsUltrawide = isUltrawide;
-        this.ultrawideBaseZoom = Math.max(0.4f, uwBase);
+    /**
+     * @param aux  an ultrawide or telephoto is streaming, so the GPU scales its frames
+     * @param base zoom value at which that lens shows its native field of view
+     */
+    public void setAuxLensZoomState(boolean aux, float base) {
+        this.auxLensActive = aux;
+        this.auxLensBaseZoom = Math.max(0.4f, base);
     }
 
     /** In 4K UHD video mode, run silky 60fps floating-point GPU zoom on Main while keeping 4K ISP steady at 1.0x! */
@@ -677,15 +681,17 @@ public class GlVideoEngine {
         this.glassShapes = (shapes != null) ? shapes : new GlassShape[0];
     }
 
-    public void beginLensTransition(float currentGlobalZoom, boolean fromUltrawide) {
+    /** Call before switching {@link #setAuxLensZoomState} to the new lens. */
+    public void beginLensTransition(float currentGlobalZoom, boolean fromAux) {
         if (glHandler == null) return;
+        final float fromBase = auxLensBaseZoom;
         glHandler.post(() -> {
             if (hasFrame) {
                 captureLiveFrameToFbo(fboFrozenId, FROZEN_W, FROZEN_H, identityMatrix);
             }
-            frozenBaseGlobalZoom = Math.max(0.5f, currentGlobalZoom);
-            frozenSourceScale = fromUltrawide
-                    ? Math.max(1.0f, Math.min(4.0f, frozenBaseGlobalZoom / Math.max(0.4f, ultrawideBaseZoom)))
+            frozenBaseGlobalZoom = Math.max(0.4f, currentGlobalZoom);
+            frozenSourceScale = fromAux
+                    ? Math.max(1.0f, Math.min(4.0f, frozenBaseGlobalZoom / Math.max(0.4f, fromBase)))
                     : (gpuZoomForMain ? Math.max(1.0f, Math.min(8.0f, frozenBaseGlobalZoom)) : 1.0f);
             liveGlobalZoom = frozenBaseGlobalZoom;
             waitingForNewLensFrame = true;
@@ -1117,8 +1123,8 @@ public class GlVideoEngine {
      * - On 1080p / Photo Main/Front: keep at 1.0x so native Camera2 CONTROL_ZOOM_RATIO handles ISP zoom cleanly.
      */
     private float computeLiveMicroZoomScale() {
-        if (activeLensIsUltrawide) {
-            return Math.max(1.0f, Math.min(6.0f, liveGlobalZoom / Math.max(0.4f, ultrawideBaseZoom)));
+        if (auxLensActive) {
+            return Math.max(1.0f, Math.min(6.0f, liveGlobalZoom / Math.max(0.4f, auxLensBaseZoom)));
         }
         if (gpuZoomForMain) {
             return Math.max(1.0f, Math.min(8.0f, liveGlobalZoom));

@@ -1,4 +1,4 @@
-package id.ginkgo.cinezoom.ui;
+package id.ginkgo.cinezoom.view;
 
 import android.graphics.Canvas;
 import android.graphics.Color;

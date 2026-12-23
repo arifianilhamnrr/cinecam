@@ -3,13 +3,22 @@ package id.ginkgo.cinezoom.model;
 import android.util.Range;
 import android.util.Size;
 
-public class CameraProfile {
+/** Capabilities of one camera, read once from its CameraCharacteristics. Immutable. */
+public final class CameraProfile {
     public final String cameraId;
     public final int lensFacing;
     public final float focalLength;
+    /** 35mm equivalent, 0 when unknown. */
+    public final float equivalentFocalMm;
     public final float maxDigitalZoom;
     public final float minZoomRatio;
     public final float maxZoomRatio;
+    /** False on HALs without CONTROL_ZOOM_RATIO, which zoom through the crop region. */
+    public final boolean supportsZoomRatio;
+    /** One ID backed by several physical lenses that the HAL switches between itself. */
+    public final boolean logicalMultiCamera;
+    /** Zoom of an optical telephoto inside a logical camera, 0 when none. */
+    public final float logicalTeleZoom;
     public final int hardwareLevel;
     public final int sensorOrientation;
 
@@ -24,6 +33,7 @@ public class CameraProfile {
     public final boolean highSpeed60Required;
     public final Size best60FpsSize;
     public final boolean supportsFlash;
+    public final Range<Integer>[] aeFpsRanges;
 
     // Hardware High-Speed Slow-Motion capabilities (e.g. 720p@120fps / 1080p@120fps / 720p@240fps)
     public final boolean supportsConstrainedHighSpeed;
@@ -43,73 +53,90 @@ public class CameraProfile {
     public final Size bestPhotoHighRes; // null if no >24MP size exposed
     public final Size bestRawSize;
 
-    public CameraProfile(
-            String cameraId,
-            int lensFacing,
-            float focalLength,
-            float maxDigitalZoom,
-            float minZoomRatio,
-            float maxZoomRatio,
-            int hardwareLevel,
-            int sensorOrientation,
-            boolean supportsHardwareEis,
-            boolean supportsRaw,
-            boolean supportsManualSensor,
-            boolean supports4KVideo,
-            boolean supports24Fps,
-            boolean supports30Fps,
-            boolean supports60Fps,
-            Range<Integer> best60FpsRange,
-            boolean highSpeed60Required,
-            Size best60FpsSize,
-            boolean supportsFlash,
-            boolean supportsConstrainedHighSpeed,
-            Size bestSlowMoSize,
-            Range<Integer> bestSlowMoFpsRange,
-            int slowMoCaptureFps,
-            Range<Integer> isoRange,
-            Range<Long> exposureTimeRangeNs,
-            Range<Integer> evRange,
-            float evStep,
-            float minFocusDistance,
-            Size bestVideo1080p,
-            Size bestVideo4K,
-            Size bestPhoto12Mp,
-            Size bestPhotoHighRes,
-            Size bestRawSize) {
-        this.cameraId = cameraId;
-        this.lensFacing = lensFacing;
-        this.focalLength = focalLength;
-        this.maxDigitalZoom = maxDigitalZoom;
-        this.minZoomRatio = minZoomRatio;
-        this.maxZoomRatio = maxZoomRatio;
-        this.hardwareLevel = hardwareLevel;
-        this.sensorOrientation = sensorOrientation;
-        this.supportsHardwareEis = supportsHardwareEis;
-        this.supportsRaw = supportsRaw;
-        this.supportsManualSensor = supportsManualSensor;
-        this.supports4KVideo = supports4KVideo;
-        this.supports24Fps = supports24Fps;
-        this.supports30Fps = supports30Fps;
-        this.supports60Fps = supports60Fps;
-        this.best60FpsRange = best60FpsRange;
-        this.highSpeed60Required = highSpeed60Required;
-        this.best60FpsSize = best60FpsSize;
-        this.supportsFlash = supportsFlash;
-        this.supportsConstrainedHighSpeed = supportsConstrainedHighSpeed;
-        this.bestSlowMoSize = bestSlowMoSize;
-        this.bestSlowMoFpsRange = bestSlowMoFpsRange;
-        this.slowMoCaptureFps = slowMoCaptureFps;
-        this.isoRange = isoRange;
-        this.exposureTimeRangeNs = exposureTimeRangeNs;
-        this.evRange = evRange;
-        this.evStep = evStep;
-        this.minFocusDistance = minFocusDistance;
-        this.bestVideo1080p = bestVideo1080p;
-        this.bestVideo4K = bestVideo4K;
-        this.bestPhoto12Mp = bestPhoto12Mp;
-        this.bestPhotoHighRes = bestPhotoHighRes;
-        this.bestRawSize = bestRawSize;
+    private CameraProfile(Builder b) {
+        cameraId = b.cameraId;
+        lensFacing = b.lensFacing;
+        focalLength = b.focalLength;
+        equivalentFocalMm = b.equivalentFocalMm;
+        maxDigitalZoom = b.maxDigitalZoom;
+        minZoomRatio = b.minZoomRatio;
+        maxZoomRatio = b.maxZoomRatio;
+        supportsZoomRatio = b.supportsZoomRatio;
+        logicalMultiCamera = b.logicalMultiCamera;
+        logicalTeleZoom = b.logicalTeleZoom;
+        hardwareLevel = b.hardwareLevel;
+        sensorOrientation = b.sensorOrientation;
+        supportsHardwareEis = b.supportsHardwareEis;
+        supportsRaw = b.supportsRaw;
+        supportsManualSensor = b.supportsManualSensor;
+        supports4KVideo = b.supports4KVideo;
+        supports24Fps = b.supports24Fps;
+        supports30Fps = b.supports30Fps;
+        supports60Fps = b.supports60Fps;
+        best60FpsRange = b.best60FpsRange;
+        highSpeed60Required = b.highSpeed60Required;
+        best60FpsSize = b.best60FpsSize;
+        supportsFlash = b.supportsFlash;
+        aeFpsRanges = b.aeFpsRanges;
+        supportsConstrainedHighSpeed = b.supportsConstrainedHighSpeed;
+        bestSlowMoSize = b.bestSlowMoSize;
+        bestSlowMoFpsRange = b.bestSlowMoFpsRange;
+        slowMoCaptureFps = b.slowMoCaptureFps;
+        isoRange = b.isoRange;
+        exposureTimeRangeNs = b.exposureTimeRangeNs;
+        evRange = b.evRange;
+        evStep = b.evStep;
+        minFocusDistance = b.minFocusDistance;
+        bestVideo1080p = b.bestVideo1080p;
+        bestVideo4K = b.bestVideo4K;
+        bestPhoto12Mp = b.bestPhoto12Mp;
+        bestPhotoHighRes = b.bestPhotoHighRes;
+        bestRawSize = b.bestRawSize;
+    }
+
+    public static final class Builder {
+        public String cameraId;
+        public int lensFacing;
+        public float focalLength;
+        public float equivalentFocalMm;
+        public float maxDigitalZoom = 4.0f;
+        public float minZoomRatio = 1.0f;
+        public float maxZoomRatio = 4.0f;
+        public boolean supportsZoomRatio;
+        public boolean logicalMultiCamera;
+        public float logicalTeleZoom;
+        public int hardwareLevel;
+        public int sensorOrientation = 90;
+        public boolean supportsHardwareEis;
+        public boolean supportsRaw;
+        public boolean supportsManualSensor;
+        public boolean supports4KVideo;
+        public boolean supports24Fps;
+        public boolean supports30Fps;
+        public boolean supports60Fps;
+        public Range<Integer> best60FpsRange;
+        public boolean highSpeed60Required;
+        public Size best60FpsSize;
+        public boolean supportsFlash;
+        public Range<Integer>[] aeFpsRanges;
+        public boolean supportsConstrainedHighSpeed;
+        public Size bestSlowMoSize;
+        public Range<Integer> bestSlowMoFpsRange;
+        public int slowMoCaptureFps = 30;
+        public Range<Integer> isoRange;
+        public Range<Long> exposureTimeRangeNs;
+        public Range<Integer> evRange;
+        public float evStep = 1.0f / 6.0f;
+        public float minFocusDistance;
+        public Size bestVideo1080p;
+        public Size bestVideo4K;
+        public Size bestPhoto12Mp;
+        public Size bestPhotoHighRes;
+        public Size bestRawSize;
+
+        public CameraProfile build() {
+            return new CameraProfile(this);
+        }
     }
 
     public boolean supportsHighResPhoto() {
@@ -119,5 +146,15 @@ public class CameraProfile {
     public boolean supportsRealHighFpsSlowMo() {
         return (supportsConstrainedHighSpeed && bestSlowMoSize != null && slowMoCaptureFps >= 60)
                 || supports60Fps;
+    }
+
+    /** Rounded megapixels of a capture size, e.g. 4000x3000 -> 12. */
+    public static int megapixels(Size size) {
+        if (size == null) return 0;
+        return Math.max(1, Math.round(size.getWidth() * (long) size.getHeight() / 1_000_000f));
+    }
+
+    public int photoMegapixels(boolean highRes) {
+        return megapixels(highRes && bestPhotoHighRes != null ? bestPhotoHighRes : bestPhoto12Mp);
     }
 }

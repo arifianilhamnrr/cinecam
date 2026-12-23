@@ -1,0 +1,511 @@
+package id.ginkgo.cinezoom.controller;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.util.Size;
+import android.view.View;
+import android.widget.Toast;
+
+import java.util.List;
+
+import id.ginkgo.cinezoom.GalleryActivity;
+import id.ginkgo.cinezoom.camera.Camera2Engine;
+import id.ginkgo.cinezoom.gl.GlVideoEngine;
+import id.ginkgo.cinezoom.lut.LutManager;
+import id.ginkgo.cinezoom.media.MediaStoreHelper;
+import id.ginkgo.cinezoom.model.AppSettings;
+import id.ginkgo.cinezoom.model.CameraProfile;
+import id.ginkgo.cinezoom.model.CameraState;
+import id.ginkgo.cinezoom.model.CaptureMode;
+import id.ginkgo.cinezoom.model.DeviceCameras;
+import id.ginkgo.cinezoom.model.MediaItem;
+import id.ginkgo.cinezoom.view.CameraScreenView;
+import id.ginkgo.cinezoom.view.ScreenActions;
+
+/**
+ * Turns user actions into model changes, engine commands and redraws. This is the hub of
+ * the camera screen; the specialised controllers do the work for their own feature.
+ */
+public final class ScreenController implements ScreenActions, CameraSession.Listener {
+    private final Activity activity;
+    private final AppSettings settings;
+    private final CameraState state;
+    private final CameraScreenView view;
+    private final CameraSession session;
+    private ScreenPresenter presenter;
+    private BokehController bokeh;
+    private LutController luts;
+    private LivePhotoController livePhoto;
+    private PhotoController photo;
+    private RecordingController recording;
+    private SettingsController settingsSheet;
+    private boolean restoringMode = false;
+
+    public ScreenController(Activity activity, AppSettings settings) {
+        this.activity = activity;
+        this.settings = settings;
+        this.state = new CameraState(settings);
+        this.view = new CameraScreenView(activity, settings, this);
+        this.session = new CameraSession(activity, settings, state, view);
+        presenter = new ScreenPresenter(settings, state, view, session);
+        bokeh = new BokehController(settings, state, view);
+        luts = new LutController(activity, settings, view, session);
+        livePhoto = new LivePhotoController(activity, settings, state, view, session);
+        photo = new PhotoController(activity, settings, state, view, session, livePhoto, luts);
+        recording = new RecordingController(activity, settings, state, view, session, livePhoto);
+        recording.setOnSaved(this::refreshThumbnail);
+        settingsSheet = new SettingsController(activity, state, view, session, livePhoto, presenter);
+        session.connect(bokeh, livePhoto, luts, this);
+    }
+
+    public CameraScreenView view() { return view; }
+    public CameraState state() { return state; }
+    public CameraSession session() { return session; }
+
+    /** First render, after the view was attached to the activity. */
+    public void start() {
+        view.renderGrid();
+        view.renderShutter(state);
+        presenter.topBarAndControls();
+        luts.renderDrawer();
+        luts.applyStack();
+    }
+
+    public void restoreLastMode() {
+        if (!settings.isRememberLastModeEnabled()) return;
+        int saved = settings.getLastCameraMode();
+        if (!CaptureMode.isValidIndex(saved) || saved == state.mode().ordinal()) return;
+        restoringMode = true;
+        try {
+            view.selectMode(CaptureMode.fromIndex(saved), false);
+            applyMode(CaptureMode.fromIndex(saved));
+        } finally {
+            restoringMode = false;
+        }
+    }
+
+    // ==================== Lifecycle ====================
+
+    public void onPause() {
+        photo.cancelTimer();
+        photo.endScreenFlash();
+        view.clearLiveCapturing();
+        recording.stopNow();
+        livePhoto.stop();
+        session.pause();
+    }
+
+    public void onDestroy() {
+        luts.shutdown();
+    }
+
+    public void onActivityResult(int requestCode, int resultCode, Intent data) {
+        luts.onActivityResult(requestCode, resultCode, data);
+    }
+
+    /** @return true when the back press closed something on this screen. */
+    public boolean onBack() {
+        if (view.isSettingsOpen()) {
+            view.dismissSettings();
+            return true;
+        }
+        if (photo.isCountingDown()) {
+            photo.cancelTimer();
+            return true;
+        }
+        if (view.hasOpenPanel()) {
+            view.closePanels();
+            return true;
+        }
+        return false;
+    }
+
+    public void refreshThumbnail() {
+        new Thread(() -> {
+            List<MediaItem> items = MediaStoreHelper.queryCineZoomMedia(activity);
+            Bitmap thumbnail = null;
+            if (!items.isEmpty()) {
+                try {
+                    thumbnail = activity.getContentResolver().loadThumbnail(items.get(0).uri, new Size(160, 160), null);
+                } catch (Exception ignored) {
+                }
+            }
+            final Bitmap result = thumbnail;
+            activity.runOnUiThread(() -> view.setThumbnail(result));
+        }).start();
+    }
+
+    // ==================== CameraSession.Listener ====================
+
+    @Override
+    public void onPipelineOpened() {
+        presenter.topBar();
+    }
+
+    @Override
+    public void onCameraReconfigured() {
+        presenter.all();
+    }
+
+    @Override
+    public void onShutterFired() {
+        photo.onShutterFired();
+    }
+
+    @Override
+    public void onPhotoSaved(boolean isRaw) {
+        refreshThumbnail();
+        if (isRaw) toast("Foto + RAW DNG tersimpan");
+    }
+
+    // ==================== Modes and shutter ====================
+
+    @Override
+    public void onShutter() {
+        view.pressShutterHaptic();
+        view.closePanels();
+        if (state.isStillMode()) {
+            photo.onShutter();
+        } else {
+            recording.toggle();
+        }
+    }
+
+    @Override
+    public void onModeSelected(int modeIndex) {
+        applyMode(CaptureMode.fromIndex(modeIndex));
+    }
+
+    /** Swipe on the viewfinder. */
+    public boolean stepMode(int direction) {
+        int next = state.mode().ordinal() + direction;
+        if (state.isRecording() || !CaptureMode.isValidIndex(next)) return false;
+        view.selectMode(CaptureMode.fromIndex(next), true);
+        applyMode(CaptureMode.fromIndex(next));
+        return true;
+    }
+
+    private void applyMode(CaptureMode mode) {
+        if (state.isRecording()) return;
+        if (!restoringMode) settings.setLastCameraMode(mode.ordinal());
+        photo.cancelTimer();
+        view.closePanels();
+        CaptureMode previous = state.mode();
+        state.setMode(mode);
+
+        view.setRackFocusBadge(false);
+        if (!mode.usesBokeh()) view.focus().updateCinematicFaceBracket(false, 0.5f, 0.45f, 0.2f, 0.2f);
+        bokeh.apply(session.gl());
+        if (session.camera() != null) session.camera().setCinematicMode(mode.usesBokeh());
+        view.renderFraming(state);
+        view.renderShutter(state);
+        presenter.topBarAndControls();
+
+        boolean needReopen = previous.isStill() != mode.isStill()
+                || (previous == CaptureMode.SLOMO) != (mode == CaptureMode.SLOMO)
+                || (previous == CaptureMode.MACRO) != (mode == CaptureMode.MACRO)
+                || ((previous == CaptureMode.TIMELAPSE) != (mode == CaptureMode.TIMELAPSE)
+                        && settings.getVideoResolution() == AppSettings.RES_4K);
+        if (restoringMode) return; // no pipeline yet; opening it will use this mode
+        if (needReopen) {
+            session.reopen();
+        } else {
+            livePhoto.sync();
+            view.scheduleGlassSync();
+        }
+    }
+
+    @Override
+    public void onFlipCamera() {
+        DeviceCameras cameras = state.cameras();
+        if (state.isRecording() || cameras == null || cameras.front == null) return;
+        view.animateFlipButton();
+        state.flipCamera();
+        session.reopen();
+    }
+
+    @Override
+    public void onOpenGallery() {
+        if (!state.isRecording()) activity.startActivity(new Intent(activity, GalleryActivity.class));
+    }
+
+    // ==================== Panels ====================
+
+    @Override
+    public void onFormatPill() {
+        if (state.isRecording()) return;
+        if (state.isStillMode() || state.mode() == CaptureMode.SLOMO || state.mode() == CaptureMode.TIMELAPSE) {
+            onControlsToggle();
+            return;
+        }
+        view.toggleQuickSettings();
+        presenter.quickSettings();
+    }
+
+    @Override
+    public void onApertureToggle() {
+        view.toggleApertureDrawer();
+    }
+
+    @Override
+    public void onControlsToggle() {
+        if (state.isRecording()) return;
+        view.toggleControls();
+        if (view.isControlsOpen()) peaking(false);
+        presenter.topBarAndControls();
+    }
+
+    @Override
+    public void onLutToggle() {
+        if (state.isRecording()) return;
+        luts.toggleDrawer();
+        peaking(false);
+    }
+
+    @Override
+    public void onSettings() {
+        photo.cancelTimer();
+        view.closePanels();
+        settingsSheet.show();
+    }
+
+    @Override
+    public void onProToggle() {
+        view.toggleProDrawer();
+        if (!view.isProOpen()) peaking(false);
+        presenter.controls();
+    }
+
+    @Override
+    public void onLayoutChanged() {
+        view.scheduleGlassSync();
+    }
+
+    // ==================== Toggles ====================
+
+    @Override
+    public void onFlashCycle() {
+        int next = (settings.getFlashMode() + 1) % (state.isStillMode() ? 3 : 2);
+        settings.setFlashMode(next);
+        if (session.camera() != null) session.camera().setFlashMode(next);
+        presenter.topBarAndControls();
+    }
+
+    @Override
+    public void onTimerCycle() {
+        int current = settings.getPhotoTimerSeconds();
+        settings.setPhotoTimerSeconds(current == 0 ? 3 : (current == 3 ? 5 : (current == 5 ? 10 : 0)));
+        presenter.topBarAndControls();
+    }
+
+    @Override
+    public void onAspectOrResolutionToggle() {
+        if (!state.isStillMode()) {
+            onResolutionSelected(state.isEffective4K() ? AppSettings.RES_1080P : AppSettings.RES_4K);
+            return;
+        }
+        settings.setPhotoAspectRatio((settings.getPhotoAspectRatio() + 1) % 3);
+        view.renderFraming(state);
+        livePhoto.sync();
+        presenter.topBarAndControls();
+    }
+
+    @Override
+    public void onGridToggle() {
+        settings.setGridEnabled(!settings.isGridEnabled());
+        view.renderGrid();
+        presenter.controls();
+    }
+
+    @Override
+    public void onLevelToggle() {
+        settings.setLevelerEnabled(!settings.isLevelerEnabled());
+        view.renderGrid();
+        presenter.controls();
+    }
+
+    @Override
+    public void onLivePhotoToggle() {
+        if (state.isRecording() || !state.isStillMode()) return;
+        boolean next = !settings.isLivePhotoEnabled();
+        settings.setLivePhotoEnabled(next);
+        presenter.topBar();
+        livePhoto.sync();
+        toast(next ? "Live Photo Aktif" : "Live Photo Nonaktif");
+    }
+
+    // ==================== Picture and video format ====================
+
+    @Override
+    public void onStyleSelected(int style) {
+        settings.setLeicaFilter(style);
+        if (session.gl() != null) session.gl().setLeicaFilter(style);
+        presenter.controls();
+    }
+
+    @Override
+    public void onApertureChanged(float fStop) {
+        bokeh.setFStop(session.gl(), fStop);
+        view.setFStop(fStop);
+    }
+
+    @Override
+    public void onSlowMoSelected(int factor) {
+        settings.setSlowMoFactor(factor);
+        presenter.topBarAndControls();
+    }
+
+    @Override
+    public void onTimeLapseSelected(int speed) {
+        settings.setTimeLapseSpeed(speed);
+        presenter.topBarAndControls();
+    }
+
+    @Override
+    public void onZoomSpeedSelected(int speed) {
+        settings.setZoomSpeed(speed);
+        session.zoom().setZoomSpeedMode(speed);
+        presenter.all();
+    }
+
+    @Override
+    public void onResolutionSelected(int resolution) {
+        if (resolution == AppSettings.RES_4K) {
+            if (!state.supports4K()) {
+                toast("Kamera ini hanya mendukung 1080p");
+                return;
+            }
+            settings.setVideoResolution(AppSettings.RES_4K);
+            if (settings.getVideoFps() == AppSettings.FPS_60) {
+                settings.setVideoFps(AppSettings.FPS_30);
+                toast("4K aktif di 30 fps");
+            }
+        } else {
+            settings.setVideoResolution(AppSettings.RES_1080P);
+        }
+        presenter.all();
+        session.reopen();
+    }
+
+    @Override
+    public void onFpsSelected(int fps) {
+        if (fps == AppSettings.FPS_60) {
+            if (!state.supports60Fps()) {
+                toast("60 fps tidak didukung pada kamera ini");
+                return;
+            }
+            if (settings.getVideoResolution() == AppSettings.RES_4K) {
+                settings.setVideoResolution(AppSettings.RES_1080P);
+                toast("60 fps aktif di 1080p");
+            }
+        }
+        settings.setVideoFps(fps);
+        presenter.all();
+        session.reopen();
+    }
+
+    @Override
+    public void onStabilizationSelected(int mode) {
+        if (mode == AppSettings.STAB_HW_EIS) {
+            CameraProfile p = state.selectedProfile();
+            if (p == null || !p.supportsHardwareEis) {
+                toast("HW EIS tidak tersedia di HP ini");
+                return;
+            }
+        }
+        settings.setStabilizationMode(mode);
+        session.gyro().setEisActive(!state.isStillMode() && mode == AppSettings.STAB_GYRO_EIS);
+        if (session.camera() != null) session.camera().setHardwareEis(mode == AppSettings.STAB_HW_EIS);
+        presenter.quickSettings();
+        presenter.topBar();
+    }
+
+    // ==================== Focus, zoom, LUTs ====================
+
+    @Override
+    public void onUnlockAeAf() {
+        if (session.camera() != null) session.camera().setAeAfLock(false);
+        view.setAeAfLockBadge(false);
+        view.focus().hide();
+    }
+
+    @Override
+    public void onReleaseTapFocus() {
+        bokeh.releaseTap(session.gl());
+    }
+
+    /** Tap (focus) or long press (focus and lock) on the viewfinder. */
+    public void focusAt(float x, float y, boolean lock) {
+        Camera2Engine camera = session.camera();
+        View viewfinder = view.viewfinder();
+        if (camera == null || viewfinder.getWidth() <= 0 || viewfinder.getHeight() <= 0) return;
+        float nx = x / viewfinder.getWidth();
+        float ny = y / viewfinder.getHeight();
+        camera.triggerTapFocus(nx, ny, lock);
+        bokeh.selectByTap(session.gl(), nx, ny);
+
+        CameraProfile p = state.selectedProfile();
+        float normEv = 0f;
+        if (p != null && p.evRange.getUpper() > 0) {
+            normEv = camera.getEvIndex() / (float) p.evRange.getUpper();
+        }
+        view.focus().showFocus(x, y, lock, normEv);
+        view.setAeAfLockBadge(lock);
+    }
+
+    @Override
+    public void onZoomPreset(float zoom) {
+        session.zoom().tapPresetZoom(zoom);
+    }
+
+    @Override
+    public void onZoomDragged(float zoom) {
+        session.zoom().dragToZoom(zoom);
+    }
+
+    @Override
+    public void onIsoChanged(Integer iso) {
+        if (session.camera() != null) session.camera().setManualIso(iso);
+    }
+
+    @Override
+    public void onShutterChanged(Long shutterNs) {
+        if (session.camera() != null) session.camera().setManualShutterNs(shutterNs);
+    }
+
+    @Override
+    public void onWbKelvinChanged(Integer kelvin) {
+        if (session.camera() != null) session.camera().setManualWbKelvin(kelvin);
+    }
+
+    @Override
+    public void onFocusChanged(Float diopters, boolean adjustingNow) {
+        if (session.camera() != null) session.camera().setManualFocusDiopters(diopters);
+        peaking(adjustingNow && diopters != null && settings.isFocusPeakingEnabled());
+    }
+
+    @Override
+    public void onLutStackChanged(String lut1Id, int intensity1, String lut2Id, int intensity2) {
+        luts.select(lut1Id, intensity1, lut2Id, intensity2);
+    }
+
+    @Override
+    public void onImportLut() {
+        luts.pickCubeFile();
+    }
+
+    @Override
+    public void onDeleteLut(LutManager.LutEntry entry) {
+        luts.delete(entry);
+    }
+
+    private void peaking(boolean active) {
+        GlVideoEngine gl = session.gl();
+        if (gl != null) gl.setFocusPeakingActive(active);
+    }
+
+    private void toast(String text) {
+        Toast.makeText(activity, text, Toast.LENGTH_SHORT).show();
+    }
+}

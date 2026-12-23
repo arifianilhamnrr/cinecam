@@ -34,6 +34,10 @@ import java.util.Locale;
 import id.ginkgo.cinezoom.gl.PersonSegmenter;
 import id.ginkgo.cinezoom.lut.LutManager;
 import id.ginkgo.cinezoom.model.AppSettings;
+import id.ginkgo.cinezoom.media.watermark.WatermarkInfo;
+import id.ginkgo.cinezoom.media.watermark.Watermarks;
+import id.ginkgo.cinezoom.model.WatermarkStyle;
+import id.ginkgo.cinezoom.util.DeviceName;
 
 /**
  * High-quality Photo Post-Processor for CineZoom (Ginkgo Optics):
@@ -50,9 +54,11 @@ public class PhotoPostProcessor {
         public long exposureNs = 10_000_000L; // 1/100s
         public float focalMm = 4.74f;
         public float apertureF = 1.79f;
-        public boolean isUltrawide = false;
+        /** 35mm equivalent of the lens that took the photo, 0 when unknown. */
+        public float equivalentFocalMm = 0f;
         public boolean isFront = false;
-        public boolean mirrorFront = false;
+        public boolean flipFront = false;
+        public WatermarkStyle watermarkStyle = WatermarkStyle.GINKGO;
         public float digitalCropZoom = 1.0f;
 
         // Processing options
@@ -77,9 +83,10 @@ public class PhotoPostProcessor {
             m.exposureNs = this.exposureNs;
             m.focalMm = this.focalMm;
             m.apertureF = this.apertureF;
-            m.isUltrawide = this.isUltrawide;
+            m.equivalentFocalMm = this.equivalentFocalMm;
             m.isFront = this.isFront;
-            m.mirrorFront = this.mirrorFront;
+            m.flipFront = this.flipFront;
+            m.watermarkStyle = this.watermarkStyle;
             m.digitalCropZoom = this.digitalCropZoom;
             m.portraitBokeh = this.portraitBokeh;
             m.portraitFStop = this.portraitFStop;
@@ -107,7 +114,7 @@ public class PhotoPostProcessor {
                 || meta.leicaFilter != AppSettings.LEICA_OFF
                 || hasLut
                 || meta.leicaWatermark
-                || meta.isFront
+                || (meta.isFront && meta.flipFront)
                 || needsCrop
                 || needsDigitalZoom;
 
@@ -179,9 +186,9 @@ public class PhotoPostProcessor {
                 LutManager.applyLutToBitmap(work, meta.composedLutRgba);
             }
 
-            // 2c. Selfie mirror: this device's front HAL already outputs the mirrored (preview-like) JPEG,
-            // so un-mirror it when the user wants a non-mirrored (rear-camera-like) result.
-            if (meta.isFront && !meta.mirrorFront) {
+            // 2c. Selfie mirror: some front HALs already mirror the JPEG and most do not; flip
+            // whenever the file does not yet match what the user chose.
+            if (meta.isFront && meta.flipFront) {
                 android.graphics.Matrix mm = new android.graphics.Matrix();
                 mm.postScale(-1f, 1f, work.getWidth() / 2f, work.getHeight() / 2f);
                 Bitmap mirrored = Bitmap.createBitmap(work, 0, 0, work.getWidth(), work.getHeight(), mm, true);
@@ -193,7 +200,7 @@ public class PhotoPostProcessor {
 
             // 3. Ginkgo Optics Watermark Frame
             if (meta.leicaWatermark) {
-                Bitmap framed = addGinkgoWatermark(work, meta);
+                Bitmap framed = Watermarks.of(meta.watermarkStyle).render(work, captionFor(meta));
                 if (framed != null && framed != work) {
                     work.recycle();
                     work = framed;
@@ -320,7 +327,7 @@ public class PhotoPostProcessor {
                 ExifInterface exif = new ExifInterface(tmp.getAbsolutePath());
                 exif.setAttribute(ExifInterface.TAG_ORIENTATION, String.valueOf(ExifInterface.ORIENTATION_NORMAL));
                 exif.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER != null ? Build.MANUFACTURER : "Xiaomi");
-                exif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL != null ? Build.MODEL : "Redmi Note 8");
+                exif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL != null ? Build.MODEL : "Android");
                 exif.setAttribute(ExifInterface.TAG_SOFTWARE, "CineZoom Ginkgo Optics");
                 int safeIso = Math.max(50, meta.iso);
                 long safeExpNs = Math.max(10_000L, meta.exposureNs);
@@ -434,8 +441,8 @@ public class PhotoPostProcessor {
 
         boolean hasFace = meta.isFaceTracked;
         boolean hasManual = meta.manualSubjectTapped;
-        // Front-camera Camera2 JPEGs are unmirrored while live preview was mirrored -> flip X!
-        float subjX = meta.isFront ? (1.0f - meta.subjectNormX) : meta.subjectNormX;
+        // The subject is in preview coordinates; flip X when the JPEG is still mirrored differently.
+        float subjX = (meta.isFront && meta.flipFront) ? (1.0f - meta.subjectNormX) : meta.subjectNormX;
         float subjY = meta.subjectNormY;
         float subjW = meta.subjectNormW;
         float subjH = meta.subjectNormH;
@@ -666,227 +673,12 @@ public class PhotoPostProcessor {
         }
     }
 
-    /**
-     * Original Ginkgo Optics Bottom Frame Watermark:
-     * - Crisp pure-white gallery mat with subtle top hairline separator
-     * - Responsive auto-fit typography so narrow portrait photos NEVER overlap or drop the logo
-     * - Bespoke vector Ginkgo Leaf + Aperture Ring optical emblem (no external bitmap needed!)
-     */
-    private static Bitmap addGinkgoWatermark(Bitmap photo, PhotoMeta meta) {
-        int w = photo.getWidth();
-        int h = photo.getHeight();
-        int shortSide = Math.min(w, h);
-        int barH = Math.max(96, Math.round(shortSide * 0.125f));
-
-        Bitmap out = Bitmap.createBitmap(w, h + barH, Bitmap.Config.ARGB_8888);
-        Canvas c = new Canvas(out);
-        c.drawColor(0xFFFAFAFC);
-        c.drawBitmap(photo, 0f, 0f, null);
-
-        // Subtle hairline between image and matte frame
-        Paint hairPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        hairPaint.setColor(0x16000000);
-        hairPaint.setStrokeWidth(Math.max(1f, shortSide * 0.0012f));
-        c.drawLine(0f, h, w, h, hairPaint);
-
-        float padX = Math.max(24f, w * 0.042f);
-        float barTop = h;
-        float barCenterY = barTop + barH * 0.5f;
-
-        String deviceName = Build.MODEL != null ? Build.MODEL.toUpperCase(Locale.US) : "REDMI NOTE 8";
-        if (deviceName.contains("NOTE 8") || "ginkgo".equalsIgnoreCase(Build.DEVICE)) {
-            deviceName = "REDMI NOTE 8";
-        }
-        String subLine = "GINKGO OPTICS";
-
-        int eqMm = meta.isUltrawide ? 13 : (meta.isFront ? 24 : 26);
-        float fVal = meta.portraitBokeh ? meta.portraitFStop : meta.apertureF;
-        if (fVal <= 0.5f || Float.isNaN(fVal)) fVal = 1.8f;
-        int safeIso = Math.max(50, meta.iso);
-        String shutterStr = formatShutterSpeed(meta.exposureNs);
-        String exifLine = String.format(Locale.US, "%dmm  f/%.1f  %s  ISO%d", eqMm, fVal, shutterStr, safeIso);
-        String dateLine = new SimpleDateFormat("yyyy.MM.dd  HH:mm", Locale.US).format(new Date());
-
-        Paint titlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        titlePaint.setColor(0xFF111114);
-        titlePaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
-        titlePaint.setLetterSpacing(0.03f);
-
-        Paint subPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        subPaint.setColor(0xFF72727A);
-        subPaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL));
-        subPaint.setLetterSpacing(0.07f);
-
-        Paint metaPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        metaPaint.setColor(0xFF151519);
-        metaPaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
-        metaPaint.setTextAlign(Paint.Align.RIGHT);
-
-        Paint datePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        datePaint.setColor(0xFF84848D);
-        datePaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL));
-        datePaint.setTextAlign(Paint.Align.RIGHT);
-
-        // Initial font sizes proportional to bar height
-        float titleSize = barH * 0.255f;
-        float subSize = barH * 0.145f;
-        float metaSize = barH * 0.195f;
-        float dateSize = barH * 0.145f;
-        float emblemR = barH * 0.23f;
-
-        titlePaint.setTextSize(titleSize);
-        subPaint.setTextSize(subSize);
-        metaPaint.setTextSize(metaSize);
-        datePaint.setTextSize(dateSize);
-
-        // Auto-fit scale so left block + Ginkgo emblem + divider + right EXIF block NEVER overlap!
-        float leftW = Math.max(titlePaint.measureText(deviceName), subPaint.measureText(subLine));
-        float rightW = Math.max(metaPaint.measureText(exifLine), datePaint.measureText(dateLine));
-        float gapGap = Math.max(18f, shortSide * 0.024f);
-        float centerReserve = emblemR * 2f + gapGap * 2.4f;
-        float availW = w - padX * 2f;
-        float neededW = leftW + centerReserve + rightW;
-        if (neededW > availW && neededW > 1f) {
-            float scale = Math.max(0.62f, availW / neededW);
-            titlePaint.setTextSize(titleSize * scale);
-            subPaint.setTextSize(subSize * scale);
-            metaPaint.setTextSize(metaSize * scale);
-            datePaint.setTextSize(dateSize * scale);
-            emblemR *= Math.max(0.76f, scale);
-            gapGap *= scale;
-            rightW = Math.max(metaPaint.measureText(exifLine), datePaint.measureText(dateLine));
-        }
-
-        // Draw left block
-        c.drawText(deviceName, padX, barCenterY - barH * 0.05f, titlePaint);
-        c.drawText(subLine, padX, barCenterY + barH * 0.20f, subPaint);
-
-        // Draw right EXIF + date block
-        float rightX = w - padX;
-        c.drawText(exifLine, rightX, barCenterY - barH * 0.05f, metaPaint);
-        c.drawText(dateLine, rightX, barCenterY + barH * 0.20f, datePaint);
-
-        // Draw thin vertical divider + Original Ginkgo Optics Vector Emblem left of EXIF block
-        float divX = rightX - rightW - gapGap;
-        Paint divPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        divPaint.setColor(0xFFD4D4DC);
-        divPaint.setStrokeWidth(Math.max(1.4f, shortSide * 0.0018f));
-        c.drawLine(divX, barCenterY - barH * 0.24f, divX, barCenterY + barH * 0.24f, divPaint);
-
-        float emblemCx = divX - gapGap * 0.85f - emblemR;
-        drawGinkgoOpticsLogo(c, emblemCx, barCenterY, emblemR);
-
-        return out;
-    }
-
-    /**
-     * Original Vector Emblem for Ginkgo Optics (Redmi Note 8 'ginkgo'):
-     * A precision crimson optical badge containing a symmetrical twin-lobed Ginkgo biloba leaf
-     * fused with a minimalist aperture lens ring at its center.
-     */
-    public static void drawGinkgoOpticsLogo(Canvas c, float cx, float cy, float r) {
-        // 1. Subtle drop shadow for optical depth on white matte frame
-        Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        shadowPaint.setColor(0x1F000000);
-        c.drawCircle(cx, cy + r * 0.05f, r * 1.02f, shadowPaint);
-
-        // 2. Signature crimson-obsidian radial optical disc
-        Paint discPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        discPaint.setShader(new LinearGradient(
-                cx - r * 0.6f, cy - r,
-                cx + r * 0.6f, cy + r,
-                new int[]{0xFFE81D27, 0xFFC80C17, 0xFF9F0812},
-                new float[]{0f, 0.58f, 1f},
-                Shader.TileMode.CLAMP));
-        c.drawCircle(cx, cy, r, discPaint);
-
-        // 3. Delicate inner metallic optical ring
-        Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        ringPaint.setStyle(Paint.Style.STROKE);
-        ringPaint.setColor(0x52FFFFFF);
-        ringPaint.setStrokeWidth(Math.max(1f, r * 0.055f));
-        c.drawCircle(cx, cy, r * 0.88f, ringPaint);
-
-        // 4. Stylized symmetrical Ginkgo biloba fan leaf (two lobes + top cleft + slender stem)
-        Path leaf = new Path();
-        float stemTopY = cy + r * 0.24f;
-        float stemBotY = cy + r * 0.60f;
-        float topNotchY = cy - r * 0.25f;
-        float lobeTopY = cy - r * 0.58f;
-        float wingX = r * 0.58f;
-        float wingY = cy - r * 0.14f;
-
-        // Start at base of leaf fan
-        leaf.moveTo(cx, stemTopY);
-        // Left outer sweep up to left lobe crest
-        leaf.cubicTo(
-                cx - r * 0.30f, cy + r * 0.14f,
-                cx - wingX, cy + r * 0.04f,
-                cx - wingX * 0.90f, wingY);
-        leaf.cubicTo(
-                cx - r * 0.50f, cy - r * 0.44f,
-                cx - r * 0.26f, lobeTopY,
-                cx - r * 0.08f, lobeTopY + r * 0.06f);
-        // Signature Ginkgo central V-cleft
-        leaf.quadTo(cx - r * 0.02f, cy - r * 0.42f, cx, topNotchY);
-        leaf.quadTo(cx + r * 0.02f, cy - r * 0.42f, cx + r * 0.08f, lobeTopY + r * 0.06f);
-        // Right lobe crest down to right outer sweep
-        leaf.cubicTo(
-                cx + r * 0.26f, lobeTopY,
-                cx + r * 0.50f, cy - r * 0.44f,
-                cx + wingX * 0.90f, wingY);
-        leaf.cubicTo(
-                cx + wingX, cy + r * 0.04f,
-                cx + r * 0.30f, cy + r * 0.14f,
-                cx, stemTopY);
-        leaf.close();
-
-        Paint leafPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        leafPaint.setColor(Color.WHITE);
-        leafPaint.setStyle(Paint.Style.FILL);
-        c.drawPath(leaf, leafPaint);
-
-        // Slender tapering petiole stem curving delicately downward
-        Paint stemPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        stemPaint.setColor(Color.WHITE);
-        stemPaint.setStyle(Paint.Style.STROKE);
-        stemPaint.setStrokeWidth(Math.max(1.2f, r * 0.095f));
-        stemPaint.setStrokeCap(Paint.Cap.ROUND);
-        Path stem = new Path();
-        stem.moveTo(cx, stemTopY - r * 0.04f);
-        stem.quadTo(cx + r * 0.02f, cy + r * 0.44f, cx - r * 0.07f, stemBotY);
-        c.drawPath(stem, stemPaint);
-
-        // 5. Cut-out aperture lens iris ring in the heart of the Ginkgo leaf (crimson core + gold glint)
-        float irisCy = cy - r * 0.06f;
-        Paint irisCutPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        irisCutPaint.setColor(0xFFC80C17);
-        c.drawCircle(cx, irisCy, r * 0.155f, irisCutPaint);
-
-        Paint irisCorePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        irisCorePaint.setColor(Color.WHITE);
-        c.drawCircle(cx, irisCy, r * 0.072f, irisCorePaint);
-
-        // Subtle leaf-vein / shutter-blade accent lines radiating from iris
-        Paint veinPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        veinPaint.setColor(0x45C80C17);
-        veinPaint.setStrokeWidth(Math.max(0.8f, r * 0.032f));
-        veinPaint.setStrokeCap(Paint.Cap.ROUND);
-        c.drawLine(cx - r * 0.14f, irisCy - r * 0.10f, cx - r * 0.34f, cy - r * 0.34f, veinPaint);
-        c.drawLine(cx + r * 0.14f, irisCy - r * 0.10f, cx + r * 0.34f, cy - r * 0.34f, veinPaint);
-    }
-
-    private static String formatShutterSpeed(long exposureNs) {
-        if (exposureNs <= 0L) return "1/100s";
-        if (exposureNs >= 950_000_000L) {
-            double sec = exposureNs / 1_000_000_000.0;
-            if (Math.abs(sec - Math.round(sec)) < 0.08) {
-                return Math.round(sec) + "s";
-            }
-            return String.format(Locale.US, "%.1fs", sec);
-        }
-        int denom = (int) Math.max(1, Math.round(1_000_000_000.0 / exposureNs));
-        return "1/" + denom + "s";
+    private static WatermarkInfo captionFor(PhotoMeta meta) {
+        int focal = meta.equivalentFocalMm > 0f
+                ? Math.round(meta.equivalentFocalMm) : (meta.isFront ? 24 : 26);
+        float aperture = meta.portraitBokeh ? meta.portraitFStop : meta.apertureF;
+        return new WatermarkInfo(DeviceName.marketing(), focal, aperture, meta.iso,
+                meta.exposureNs, new Date());
     }
 
     /** Fast O(W*H) separable box blur (2 passes = smooth Gaussian bokeh!) */

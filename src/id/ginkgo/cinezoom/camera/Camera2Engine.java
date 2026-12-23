@@ -38,6 +38,9 @@ import id.ginkgo.cinezoom.media.MediaStoreHelper;
 import id.ginkgo.cinezoom.media.PhotoPostProcessor;
 import id.ginkgo.cinezoom.model.AppSettings;
 import id.ginkgo.cinezoom.model.CameraProfile;
+import id.ginkgo.cinezoom.model.CoordinateMapper;
+import id.ginkgo.cinezoom.model.DeviceQuirks;
+import id.ginkgo.cinezoom.model.OrientationMath;
 
 /**
  * Full Camera2 controller supporting:
@@ -47,8 +50,8 @@ import id.ginkgo.cinezoom.model.CameraProfile;
  * - Semi-Pro manual controls: ISO, Shutter Speed, WB Kelvin, Manual Focus, EV, AE/AF Lock
  * - Full Photo pipeline: JPEG (12MP / 48MP) + RAW DNG via DngCreator
  */
-public class CameraController {
-    private static final String TAG = "CineZoom.CamCtrl";
+public class Camera2Engine {
+    private static final String TAG = "CineZoom.Camera2";
 
     public interface Callback {
         void onCameraOpened(CameraProfile profile, Size previewSize);
@@ -58,6 +61,8 @@ public class CameraController {
         void onPhotoShutterFired();
         void onPhotoSaved(Uri uri, boolean isRaw);
         void onCameraError(String message);
+        /** The camera with this ID could not be opened or configured. */
+        void onCameraUnusable(String cameraId);
     }
 
     private static final int CAPTURE_STATE_IDLE = 0;
@@ -67,6 +72,11 @@ public class CameraController {
     private final Context context;
     private final CameraManager cameraManager;
     private final Callback callback;
+    private final DeviceQuirks quirks;
+    private volatile boolean frontPreviewMirrored = true;
+    /** Set after a configuration was rejected, to retry with a lighter one. */
+    private boolean rawUnsupportedInSession = false;
+    private boolean fourKUnsupportedInSession = false;
 
     private HandlerThread camThread;
     private Handler camHandler;
@@ -140,7 +150,8 @@ public class CameraController {
         }
     };
 
-    public CameraController(Context context, Callback callback) {
+    public Camera2Engine(Context context, Callback callback, DeviceQuirks quirks) {
+        this.quirks = quirks;
         this.context = context;
         this.cameraManager = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
         this.callback = callback;
@@ -172,6 +183,11 @@ public class CameraController {
         camHandler = null;
     }
 
+    /** Keeps touch and face coordinates in step with how the front preview is drawn. */
+    public void setFrontPreviewMirrored(boolean mirrored) {
+        frontPreviewMirrored = mirrored;
+    }
+
     public void setPreviewSurface(Surface surface) {
         if (camHandler == null) return;
         camHandler.post(() -> this.previewSurface = surface);
@@ -190,6 +206,8 @@ public class CameraController {
             this.photoMode = isPhotoMode;
             this.slowMoHighSpeedRequested = slowMoHighSpeed && !isPhotoMode;
             this.highSpeedFallbackAttempted = false;
+            this.rawUnsupportedInSession = false;
+            this.fourKUnsupportedInSession = false;
             this.use4KPreview = use4K && !isPhotoMode && !this.slowMoHighSpeedRequested && profile.supports4KVideo;
             this.currentZoomRatio = clampZoomForProfile(profile, initialZoom);
             this.targetFps = fps;
@@ -353,16 +371,12 @@ public class CameraController {
             Rect activeRect = activeChars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
             if (activeRect == null) return;
 
-            // Map normalized portrait screen (normX, normY) to landscape sensor coordinates
-            float sensorX = normY;
-            float sensorY = 1.0f - normX;
-            if (activeProfile != null && activeProfile.lensFacing == CameraCharacteristics.LENS_FACING_FRONT) {
-                sensorX = 1.0f - normY;
-                sensorY = 1.0f - normX;
-            }
+            if (activeProfile == null) return;
+            float[] sensor = CoordinateMapper.previewToSensor(normX, normY,
+                    activeProfile.sensorOrientation, isMirrored(activeProfile));
 
-            int cx = activeRect.left + (int) (sensorX * activeRect.width());
-            int cy = activeRect.top + (int) (sensorY * activeRect.height());
+            int cx = activeRect.left + (int) (sensor[0] * activeRect.width());
+            int cy = activeRect.top + (int) (sensor[1] * activeRect.height());
             int halfW = activeRect.width() / 12;
             int halfH = activeRect.height() / 12;
 
@@ -405,7 +419,8 @@ public class CameraController {
                 return; // Precapture already in flight
             }
             try {
-                pendingPhotoOrientation = computeJpegOrientation(activeProfile, deviceRotationDeg);
+                pendingPhotoOrientation = OrientationMath.jpegOrientation(
+                        activeProfile.sensorOrientation, deviceRotationDeg, isFront(activeProfile), quirks);
                 pendingPhotoMeta = (postMeta != null) ? postMeta : new PhotoPostProcessor.PhotoMeta();
                 pendingPhotoMeta.iso = manualIso != null ? manualIso : lastMeteredIso;
                 pendingPhotoMeta.exposureNs = manualShutterNs != null ? manualShutterNs : lastMeteredExpNs;
@@ -520,11 +535,16 @@ public class CameraController {
                     CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE);
 
             // Maximum ISP Photo Quality (HQ Edge, HQ Noise Reduction, HQ Aberration, HQ Tonemap, HQ Shading!)
-            still.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY);
-            still.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY);
-            still.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY);
-            still.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
-            still.set(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY);
+            setIfSupported(still, CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY,
+                    CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES);
+            setIfSupported(still, CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY,
+                    CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES);
+            setIfSupported(still, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY,
+                    CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES);
+            setIfSupported(still, CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY,
+                    CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES);
+            setIfSupported(still, CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY,
+                    CameraCharacteristics.SHADING_AVAILABLE_MODES);
             still.set(CaptureRequest.JPEG_ORIENTATION, pendingPhotoOrientation);
             still.set(CaptureRequest.JPEG_QUALITY, (byte) 98);
 
@@ -599,13 +619,19 @@ public class CameraController {
                     try { camera.close(); } catch (Exception ignored) {}
                     if (cameraDevice == camera) cameraDevice = null;
                     swapping = false;
-                    if (callback != null) callback.onCameraError("Camera error code " + error);
+                    if (callback != null) {
+                        callback.onCameraError("Camera error code " + error);
+                        if (error == ERROR_CAMERA_DEVICE) callback.onCameraUnusable(camera.getId());
+                    }
                 }
             }, camHandler);
         } catch (Exception e) {
             swapping = false;
             Log.e(TAG, "openCameraInternal failed", e);
-            if (callback != null) callback.onCameraError("Gagal membuka kamera " + profile.cameraId);
+            if (callback != null) {
+                callback.onCameraError("Gagal membuka kamera " + profile.cameraId);
+                if (e instanceof IllegalArgumentException) callback.onCameraUnusable(profile.cameraId);
+            }
         }
     }
 
@@ -624,7 +650,7 @@ public class CameraController {
                     && activeProfile.bestSlowMoFpsRange != null;
             boolean wantHighSpeed60 = !photoMode
                     && !slowMoHighSpeedRequested
-                    && !use4KPreview
+                    && !want4K()
                     && targetFps == 60
                     && activeProfile.supports60Fps
                     && activeProfile.highSpeed60Required
@@ -643,10 +669,10 @@ public class CameraController {
             } else if (!photoMode && slowMoHighSpeedRequested && activeProfile.supports60Fps) {
                 previewSize = activeProfile.bestVideo1080p;
                 activeCaptureFps = 60;
-            } else if (!photoMode && targetFps == 60 && activeProfile.supports60Fps && !use4KPreview) {
+            } else if (!photoMode && targetFps == 60 && activeProfile.supports60Fps && !want4K()) {
                 previewSize = activeProfile.bestVideo1080p;
                 activeCaptureFps = 60;
-            } else if (!photoMode && use4KPreview && activeProfile.bestVideo4K != null) {
+            } else if (!photoMode && want4K() && activeProfile.bestVideo4K != null) {
                 previewSize = activeProfile.bestVideo4K;
                 activeCaptureFps = (targetFps == 24 && activeProfile.supports24Fps) ? 24 : 30;
             } else if (!photoMode) {
@@ -697,7 +723,8 @@ public class CameraController {
                 }, camHandler);
                 targets.add(jpegReader.getSurface());
 
-                if (rawEnabled && activeProfile.supportsRaw && activeProfile.bestRawSize != null) {
+                if (rawEnabled && !rawUnsupportedInSession
+                        && activeProfile.supportsRaw && activeProfile.bestRawSize != null) {
                     rawReader = ImageReader.newInstance(
                             activeProfile.bestRawSize.getWidth(),
                             activeProfile.bestRawSize.getHeight(),
@@ -764,8 +791,12 @@ public class CameraController {
                                 createSessionInternal();
                                 return;
                             }
+                            if (retryWithLighterSession()) return;
                             swapping = false;
-                            if (callback != null) callback.onCameraError("Gagal konfigurasi sesi kamera");
+                            if (callback != null) {
+                                callback.onCameraError("Gagal konfigurasi sesi kamera");
+                                callback.onCameraUnusable(activeProfile.cameraId);
+                            }
                         }
                     });
             openingDevice.createCaptureSession(sessionConfig);
@@ -780,6 +811,76 @@ public class CameraController {
             swapping = false;
             Log.e(TAG, "createSessionInternal failed", e);
         }
+    }
+
+    private boolean want4K() {
+        return use4KPreview && !fourKUnsupportedInSession;
+    }
+
+    /** Drops the most demanding stream (RAW, then 4K) after the HAL refused a combination. */
+    private boolean retryWithLighterSession() {
+        if (rawReader != null) {
+            rawUnsupportedInSession = true;
+            rawReader.close();
+            rawReader = null;
+        } else if (!photoMode && want4K()) {
+            fourKUnsupportedInSession = true;
+        } else {
+            return false;
+        }
+        if (jpegReader != null) {
+            jpegReader.close();
+            jpegReader = null;
+        }
+        createSessionInternal();
+        return true;
+    }
+
+    private static boolean isFront(CameraProfile p) {
+        return p.lensFacing == CameraCharacteristics.LENS_FACING_FRONT;
+    }
+
+    private boolean isMirrored(CameraProfile p) {
+        return isFront(p) && frontPreviewMirrored;
+    }
+
+    private void setIfSupported(CaptureRequest.Builder builder, CaptureRequest.Key<Integer> key, int value,
+                                CameraCharacteristics.Key<int[]> supported) {
+        int[] modes = activeChars != null ? activeChars.get(supported) : null;
+        if (modes == null) return;
+        for (int m : modes) {
+            if (m == value) {
+                builder.set(key, value);
+                return;
+            }
+        }
+    }
+
+    private void applyZoom(CaptureRequest.Builder b) {
+        float zoom = clampZoomForProfile(activeProfile, currentZoomRatio);
+        if (activeProfile.supportsZoomRatio) {
+            b.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom);
+            return;
+        }
+        Rect full = activeChars != null
+                ? activeChars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) : null;
+        if (full == null) return;
+        int w = Math.round(full.width() / zoom);
+        int h = Math.round(full.height() / zoom);
+        int left = full.left + (full.width() - w) / 2;
+        int top = full.top + (full.height() - h) / 2;
+        b.set(CaptureRequest.SCALER_CROP_REGION, new Rect(left, top, left + w, top + h));
+    }
+
+    /** The advertised AE range closest to a locked {@code fps}, or null to leave the default. */
+    private Range<Integer> supportedFpsRange(int fps) {
+        Range<Integer>[] ranges = activeProfile.aeFpsRanges;
+        if (ranges == null) return new Range<>(fps, fps);
+        Range<Integer> best = null;
+        for (Range<Integer> r : ranges) {
+            if (r.getUpper() == fps && (best == null || r.getLower() > best.getLower())) best = r;
+        }
+        return best;
     }
 
     private void tryWritePendingRaw() {
@@ -902,21 +1003,13 @@ public class CameraController {
         float sw = fb.width() / (float) ref.width();
         float sh = fb.height() / (float) ref.height();
 
-        // Map landscape sensor -> portrait preview screen normalized [0..1] (top-left origin)
-        float screenX, screenY;
-        if (activeProfile.lensFacing == CameraCharacteristics.LENS_FACING_FRONT) {
-            // Front camera (270 deg sensor + horizontal preview mirror -> flip X!)
-            screenX = 1.0f - sy;
-            screenY = 1.0f - sx;
-        } else {
-            // Back camera (90 deg sensor)
-            screenX = 1.0f - sy;
-            screenY = sx;
-        }
-        screenX = Math.max(0.08f, Math.min(0.92f, screenX));
-        screenY = Math.max(0.08f, Math.min(0.92f, screenY));
-        float screenW = Math.max(0.14f, Math.min(0.65f, sh));
-        float screenH = Math.max(0.14f, Math.min(0.55f, sw));
+        float[] screen = CoordinateMapper.sensorToPreview(sx, sy,
+                activeProfile.sensorOrientation, isMirrored(activeProfile));
+        boolean swap = CoordinateMapper.swapsAxes(activeProfile.sensorOrientation);
+        float screenX = Math.max(0.08f, Math.min(0.92f, screen[0]));
+        float screenY = Math.max(0.08f, Math.min(0.92f, screen[1]));
+        float screenW = Math.max(0.14f, Math.min(0.65f, swap ? sh : sw));
+        float screenH = Math.max(0.14f, Math.min(0.55f, swap ? sw : sh));
         callback.onCinematicFaceDetected(true, screenX, screenY, screenW, screenH);
     }
 
@@ -924,7 +1017,7 @@ public class CameraController {
         if (activeProfile == null) return;
 
         b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO);
-        b.set(CaptureRequest.CONTROL_ZOOM_RATIO, clampZoomForProfile(activeProfile, currentZoomRatio));
+        applyZoom(b);
 
         // Hardware zero-CPU Face Detection for Cinematic/Portrait bokeh tracking (disabled on constrained high-speed)
         if (cinematicMode && !activeHighSpeedSession && activeChars != null) {
@@ -956,16 +1049,16 @@ public class CameraController {
                 } else {
                     fpsRange = new Range<>(60, 60);
                 }
-            } else if ((slowMoHighSpeedRequested || (targetFps == 60 && !use4KPreview)) && activeProfile.supports60Fps) {
+            } else if ((slowMoHighSpeedRequested || (targetFps == 60 && !want4K())) && activeProfile.supports60Fps) {
                 fpsRange = (activeProfile.best60FpsRange != null)
                         ? activeProfile.best60FpsRange
                         : new Range<>(60, 60);
             } else if (targetFps == 24 && activeProfile.supports24Fps) {
-                fpsRange = new Range<>(24, 24);
+                fpsRange = supportedFpsRange(24);
             } else {
-                fpsRange = new Range<>(30, 30);
+                fpsRange = supportedFpsRange(30);
             }
-            b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange);
+            if (fpsRange != null) b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange);
         }
 
         // Hardware EIS (if ROM exposes it — disabled on constrained high-speed sessions per Camera2 spec)
@@ -1110,12 +1203,6 @@ public class CameraController {
         float rGain = Math.max(0.8f, Math.min(3.5f, green / red * 1.45f));
         float bGain = Math.max(0.8f, Math.min(3.5f, green / blue * 1.45f));
         return new RggbChannelVector(rGain, 1.0f, 1.0f, bGain);
-    }
-
-    private static int computeJpegOrientation(CameraProfile p, int deviceRotDeg) {
-        int sensor = p.sensorOrientation;
-        // Verified on ginkgo: front & rear both need sensor + deviceRotation (HAL handles front mirror).
-        return (sensor + deviceRotDeg) % 360;
     }
 
     private static int toExifOrientation(int deg) {

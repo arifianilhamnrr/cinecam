@@ -3,7 +3,9 @@ package id.ginkgo.cinezoom.model;
 import android.content.Context;
 import android.content.SharedPreferences;
 
-public class AppSettings {
+import id.ginkgo.cinezoom.lut.LutManager;
+
+public class AppSettings implements VideoPreferences {
     private static final String PREF_NAME = "cinezoom_prefs";
 
     public static final int RES_1080P = 0;
@@ -162,6 +164,25 @@ public class AppSettings {
 
     public void setLeicaWatermarkEnabled(boolean enabled) {
         prefs.edit().putBoolean("leica_watermark", enabled).apply();
+    }
+
+    public WatermarkStyle getWatermarkStyle() {
+        return WatermarkStyle.fromIndex(prefs.getInt("watermark_style", 0));
+    }
+
+    public void setWatermarkStyle(WatermarkStyle style) {
+        prefs.edit().putInt("watermark_style", style.ordinal()).apply();
+    }
+
+    /** True when LUT slot 1 or 2 changes the picture. */
+    public boolean isLutSlotActive(int slot) {
+        String id = slot == 1 ? getLut1Id() : getLut2Id();
+        int intensity = slot == 1 ? getLut1Intensity() : getLut2Intensity();
+        return !LutManager.ID_OFF.equals(id) && intensity > 0;
+    }
+
+    public boolean isAnyLutActive() {
+        return isLutSlotActive(1) || isLutSlotActive(2);
     }
 
     /** iOS 27 Liquid Glass transparency slider: 0.0f = Ultraclear, 0.5f = Default, 1.0f = Tinted */

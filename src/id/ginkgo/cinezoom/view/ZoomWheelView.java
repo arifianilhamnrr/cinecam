@@ -1,4 +1,4 @@
-package id.ginkgo.cinezoom.ui;
+package id.ginkgo.cinezoom.view;
 
 import android.content.Context;
 import android.graphics.Canvas;
@@ -13,6 +13,8 @@ import android.view.MotionEvent;
 import android.view.View;
 
 import java.util.Locale;
+
+import id.ginkgo.cinezoom.model.ZoomPlan;
 
 /**
  * iOS 27 Liquid Glass Zoom Control:
@@ -131,14 +133,10 @@ public class ZoomWheelView extends View {
         this.listener = listener;
     }
 
-    public void configure(boolean hasUltrawide, float uwBase, float maxZ) {
-        this.minZoom = hasUltrawide ? uwBase : 1.0f;
-        this.maxZoom = Math.max(2.0f, maxZ);
-        if (hasUltrawide) {
-            this.presets = new float[]{uwBase, 1.0f, 2.0f};
-        } else {
-            this.presets = new float[]{1.0f, 2.0f};
-        }
+    public void configure(ZoomPlan plan) {
+        this.minZoom = plan.min;
+        this.maxZoom = plan.max;
+        this.presets = plan.presets();
         invalidate();
     }
 

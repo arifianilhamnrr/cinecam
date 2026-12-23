@@ -1,8 +1,11 @@
-package id.ginkgo.cinezoom.zoom;
+package id.ginkgo.cinezoom.controller;
 
 import android.view.Choreographer;
 
 import id.ginkgo.cinezoom.model.AppSettings;
+import id.ginkgo.cinezoom.model.LensRole;
+import id.ginkgo.cinezoom.model.ZoomLensSelector;
+import id.ginkgo.cinezoom.model.ZoomPlan;
 
 /**
  * Exponential zoom curve + critically damped spring animation at display refresh rate (60fps),
@@ -13,22 +16,19 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
     public interface Listener {
         /**
          * Called on every interpolated frame.
-         * @param globalZoom Unified zoom in [minGlobalZoom, maxGlobalZoom] (e.g. 0.6f..8.0f)
-         * @param wantUltrawide Whether globalZoom maps to ultrawide lens
-         * @param lensZoomRatio Local zoom ratio to apply on active physical lens (>= 1.0f)
+         * @param globalZoom    unified zoom, e.g. 0.6x..8x
+         * @param lens          physical camera that should be showing this zoom
+         * @param lensZoomRatio zoom to apply on that camera
          */
-        void onZoomUpdated(float globalZoom, boolean wantUltrawide, float lensZoomRatio);
+        void onZoomUpdated(float globalZoom, LensRole lens, float lensZoomRatio);
     }
 
     private final Listener listener;
-    private boolean hasUltrawide = false;
-    private float ultrawideBase = 0.6f;
-    private float minGlobalZoom = 1.0f;
-    private float maxGlobalZoom = 8.0f;
+    private ZoomPlan plan = ZoomPlan.singleLens(8.0f);
     private boolean lockedToSingleLens = false;
-    private boolean lockedLensIsUltrawide = false;
+    private LensRole lockedLens = LensRole.MAIN;
 
-    private boolean activeLensIsUltrawide = false;
+    private LensRole activeLens = LensRole.MAIN;
     private double currentLogZoom = 0.0; // ln(1.0) = 0.0
     private double targetLogZoom = 0.0;
     private double velocityLog = 0.0;
@@ -48,11 +48,8 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
         awaitingUwSwap = false;
     }
 
-    public void configure(boolean hasUltrawide, float ultrawideBase, float maxMainZoom) {
-        this.hasUltrawide = hasUltrawide;
-        this.ultrawideBase = ultrawideBase;
-        this.minGlobalZoom = hasUltrawide ? ultrawideBase : 1.0f;
-        this.maxGlobalZoom = Math.max(2.0f, maxMainZoom);
+    public void configure(ZoomPlan plan) {
+        this.plan = plan;
         clampTargets();
     }
 
@@ -68,28 +65,30 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
         this.userDragging = dragging;
     }
 
-    public void setSingleLensLock(boolean locked, boolean isUltrawide) {
+    public void setSingleLensLock(boolean locked, LensRole lens) {
         this.lockedToSingleLens = locked;
-        this.lockedLensIsUltrawide = isUltrawide;
+        this.lockedLens = lens;
         clampTargets();
     }
 
-    public void setActiveLensIsUltrawide(boolean isUltrawide) {
-        this.activeLensIsUltrawide = isUltrawide;
+    public void setActiveLens(LensRole lens) {
+        this.activeLens = lens;
     }
 
     public float getMinAllowedZoom() {
         if (lockedToSingleLens) {
-            return lockedLensIsUltrawide ? ultrawideBase : 1.0f;
+            // A locked main camera can still go below 1x when it zooms to its own ultrawide.
+            if (lockedLens == LensRole.MAIN) return plan.ultrawideZoom > 0f ? 1.0f : plan.min;
+            return plan.baseZoom(lockedLens);
         }
-        return minGlobalZoom;
+        return plan.min;
     }
 
     public float getMaxAllowedZoom() {
-        if (lockedToSingleLens && lockedLensIsUltrawide) {
-            return ultrawideBase * 6.0f;
+        if (lockedToSingleLens && lockedLens == LensRole.ULTRAWIDE) {
+            return plan.ultrawideZoom * 6.0f;
         }
-        return maxGlobalZoom;
+        return plan.max;
     }
 
     public float getCurrentGlobalZoom() {
@@ -100,30 +99,13 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
         return (float) Math.exp(targetLogZoom);
     }
 
-    /** Normalized [0..1] position in exponential space for the curved wheel UI */
-    public float zoomToProgress(float zoom) {
-        float minZ = minGlobalZoom;
-        float maxZ = maxGlobalZoom;
-        float clamped = Math.max(minZ, Math.min(maxZ, zoom));
-        double denom = Math.log(maxZ / minZ);
-        if (denom <= 1e-6) return 0f;
-        return (float) (Math.log(clamped / minZ) / denom);
-    }
-
-    public float progressToZoom(float progress) {
-        float p = Math.max(0f, Math.min(1f, progress));
-        float minZ = minGlobalZoom;
-        float maxZ = maxGlobalZoom;
-        return (float) (minZ * Math.pow(maxZ / minZ, p));
-    }
-
     public void snapToZoom(float zoom) {
         float clamped = clampZoom(zoom);
         currentLogZoom = Math.log(clamped);
         targetLogZoom = currentLogZoom;
         velocityLog = 0.0;
         awaitingUwSwap = false;
-        activeLensIsUltrawide = decideWantUltrawide(clamped);
+        activeLens = selectLens(clamped);
         dispatchCurrent();
     }
 
@@ -172,19 +154,9 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
         return Math.max(getMinAllowedZoom(), Math.min(getMaxAllowedZoom(), z));
     }
 
-    private boolean decideWantUltrawide(float globalZoom) {
-        if (!hasUltrawide) return false;
-        if (lockedToSingleLens) return lockedLensIsUltrawide;
-        float target = getTargetGlobalZoom();
-        if (activeLensIsUltrawide) {
-            // Stay on ultrawide smoothly through 0.7x -> 0.8x -> 0.9x and hand off cleanly to Main at ~0.975x
-            if (target >= 1.0f && globalZoom >= 0.975f) return false;
-            return globalZoom < 0.99f;
-        } else {
-            // Switch into Ultrawide right at ~0.95x (0.9x) BEFORE dropping to 0.6x so 1x frame never shrinks tiny!
-            if (target < 0.95f && globalZoom <= 0.985f) return true;
-            return globalZoom < 0.94f;
-        }
+    private LensRole selectLens(float globalZoom) {
+        if (lockedToSingleLens) return lockedLens;
+        return ZoomLensSelector.select(plan, activeLens, globalZoom, getTargetGlobalZoom());
     }
 
     private void ensureRunning() {
@@ -244,21 +216,21 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
 
     private void dispatchCurrent() {
         float gZoom = clampZoom((float) Math.exp(currentLogZoom));
-        boolean prevUw = activeLensIsUltrawide;
-        boolean wantUw = decideWantUltrawide(gZoom);
-        if (!prevUw && wantUw && !lockedToSingleLens && getTargetGlobalZoom() < 0.94f) {
+        LensRole previous = activeLens;
+        LensRole lens = selectLens(gZoom);
+        if (previous != LensRole.ULTRAWIDE && lens == LensRole.ULTRAWIDE && !lockedToSingleLens
+                && getTargetGlobalZoom() < 0.94f) {
             // Crossing 1.0x -> Ultrawide: snap handoff point to 0.95x and wait for live UW frame
             // so the 1x frame never shrinks down; once UW arrives, it glides 0.95 -> 0.9 -> 0.8 -> 0.7 -> 0.6!
-            gZoom = Math.max(ultrawideBase, 0.95f);
+            gZoom = Math.max(plan.ultrawideZoom, 0.95f);
             currentLogZoom = Math.log(gZoom);
             velocityLog = 0.0;
             awaitingUwSwap = true;
             uwSwapHoldStartMs = android.os.SystemClock.uptimeMillis();
         }
-        activeLensIsUltrawide = wantUw;
-        float localRatio = wantUw ? Math.max(1.0f, gZoom / ultrawideBase) : Math.max(1.0f, gZoom);
+        activeLens = lens;
         if (listener != null) {
-            listener.onZoomUpdated(gZoom, wantUw, localRatio);
+            listener.onZoomUpdated(gZoom, lens, plan.localZoom(lens, gZoom));
         }
     }
 }

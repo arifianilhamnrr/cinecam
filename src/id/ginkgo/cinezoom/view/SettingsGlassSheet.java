@@ -1,4 +1,4 @@
-package id.ginkgo.cinezoom.ui;
+package id.ginkgo.cinezoom.view;
 
 import android.content.Context;
 import android.content.res.ColorStateList;
@@ -20,8 +20,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
 
-import id.ginkgo.cinezoom.media.PhotoPostProcessor;
+import id.ginkgo.cinezoom.media.watermark.GinkgoEmblem;
 import id.ginkgo.cinezoom.model.AppSettings;
+import id.ginkgo.cinezoom.model.WatermarkStyle;
 
 /**
  * Authentic iOS 27 Liquid Glass Settings Overlay Sheet:
@@ -43,6 +44,7 @@ public class SettingsGlassSheet extends FrameLayout {
         void onRawPhotoToggled(boolean enabled);
         void onHighRes48Toggled(boolean enabled);
         void onCrashLogRequested();
+        void onCameraReportRequested();
         void onDismissed();
     }
 
@@ -53,10 +55,11 @@ public class SettingsGlassSheet extends FrameLayout {
     private final TextView glassModeLabel;
     private final TextView[] timerBtns = new TextView[4];
     private final TextView[] aspectBtns = new TextView[3];
+    private final TextView[] styleBtns = new TextView[WatermarkStyle.values().length];
     private TextView crashBtn;
 
     public SettingsGlassSheet(Context context, AppSettings settings, String versionName,
-                              String lensSummary, boolean supports48Mp, boolean hasCrashLog,
+                              String lensSummary, int highResMegapixels, boolean hasCrashLog,
                               Callbacks callbacks) {
         super(context);
         this.settings = settings;
@@ -100,7 +103,7 @@ public class SettingsGlassSheet extends FrameLayout {
             @Override
             protected void onDraw(Canvas canvas) {
                 float r = Math.min(getWidth(), getHeight()) * 0.46f;
-                PhotoPostProcessor.drawGinkgoOpticsLogo(canvas, getWidth() * 0.5f, getHeight() * 0.5f, r);
+                GinkgoEmblem.draw(canvas, getWidth() * 0.5f, getHeight() * 0.5f, r);
             }
         };
         LinearLayout.LayoutParams embLp = new LinearLayout.LayoutParams(dp(36), dp(36));
@@ -320,15 +323,31 @@ public class SettingsGlassSheet extends FrameLayout {
                     settings.setLeicaWatermarkEnabled(checked);
                     if (callbacks != null) callbacks.onWatermarkToggled(checked);
                 }, true);
+
+        addInlineLabel(photoGroup, "Style Watermark");
+        LinearLayout styleRow = new LinearLayout(context);
+        styleRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (WatermarkStyle style : WatermarkStyle.values()) {
+            TextView b = makeUniformSegBtn(style.label());
+            b.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                settings.setWatermarkStyle(style);
+                updateStyleHighlights();
+            });
+            styleBtns[style.ordinal()] = b;
+            styleRow.addView(b);
+        }
+        photoGroup.addView(styleRow);
+        addDivider(photoGroup);
         addSwitchRow(photoGroup, "Simpan RAW DNG",
                 "Simpan file .dng mentah bersamaan dengan JPEG",
                 settings.isRawPhotoEnabled(),
                 checked -> {
                     settings.setRawPhotoEnabled(checked);
                     if (callbacks != null) callbacks.onRawPhotoToggled(checked);
-                }, supports48Mp);
-        if (supports48Mp) {
-            addSwitchRow(photoGroup, "Foto Resolusi Tinggi 48MP",
+                }, highResMegapixels > 0);
+        if (highResMegapixels > 0) {
+            addSwitchRow(photoGroup, "Foto Resolusi Tinggi " + highResMegapixels + "MP",
                     "Gunakan resolusi sensor maksimal yang dibuka HAL",
                     settings.isHighRes48MpEnabled(),
                     checked -> {
@@ -344,11 +363,28 @@ public class SettingsGlassSheet extends FrameLayout {
         TextView hwInfo = new TextView(context);
         hwInfo.setText(lensSummary != null && !lensSummary.isEmpty()
                 ? lensSummary
-                : "Redmi Note 8 (ginkgo) · Camera2 + OpenGL ES 2.0");
+                : "Camera2 + OpenGL ES 2.0");
         hwInfo.setTextColor(0xCCFFFFFF);
         hwInfo.setTextSize(11.5f);
         hwInfo.setLineSpacing(dp(3), 1f);
         infoGroup.addView(hwInfo);
+
+        TextView reportBtn = new TextView(context);
+        reportBtn.setText("Cek Kamera HP Ini");
+        reportBtn.setTextColor(0xFFFFD60A);
+        reportBtn.setTextSize(12f);
+        reportBtn.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        reportBtn.setGravity(Gravity.CENTER);
+        reportBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+        reportBtn.setBackground(LiquidGlassDrawable.pill(d, false, false, tint));
+        LinearLayout.LayoutParams rbLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        rbLp.topMargin = dp(10);
+        reportBtn.setLayoutParams(rbLp);
+        reportBtn.setOnClickListener(v -> {
+            if (callbacks != null) callbacks.onCameraReportRequested();
+        });
+        infoGroup.addView(reportBtn);
 
         if (hasCrashLog) {
             crashBtn = new TextView(context);
@@ -383,6 +419,7 @@ public class SettingsGlassSheet extends FrameLayout {
 
         updateTimerHighlights();
         updateAspectHighlights();
+        updateStyleHighlights();
     }
 
     public View getGlassCardView() {
@@ -439,6 +476,17 @@ public class SettingsGlassSheet extends FrameLayout {
         }
     }
 
+    private void updateStyleHighlights() {
+        float d = getResources().getDisplayMetrics().density;
+        float tint = settings.getLiquidGlassTint();
+        int cur = settings.getWatermarkStyle().ordinal();
+        for (int i = 0; i < styleBtns.length; i++) {
+            boolean active = (i == cur);
+            styleBtns[i].setTextColor(active ? 0xFFFFD60A : 0xDDFFFFFF);
+            styleBtns[i].setBackground(LiquidGlassDrawable.pill(d, active, active, tint));
+        }
+    }
+
     private TextView makeUniformSegBtn(String label) {
         TextView tv = new TextView(getContext());
         tv.setText(label);
@@ -459,6 +507,7 @@ public class SettingsGlassSheet extends FrameLayout {
         }
         updateTimerHighlights();
         updateAspectHighlights();
+        updateStyleHighlights();
     }
 
     private LinearLayout createGroupCard(float density, float tint) {

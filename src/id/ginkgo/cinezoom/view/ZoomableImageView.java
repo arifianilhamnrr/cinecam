@@ -1,4 +1,4 @@
-package id.ginkgo.cinezoom.ui;
+package id.ginkgo.cinezoom.view;
 
 import android.animation.ValueAnimator;
 import android.content.Context;

@@ -6,175 +6,154 @@ import android.graphics.SurfaceTexture;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.params.StreamConfigurationMap;
+import android.os.Build;
 import android.util.Log;
 import android.util.Range;
 import android.util.Rational;
 import android.util.Size;
+import android.util.SizeF;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import id.ginkgo.cinezoom.model.CameraProfile;
+import id.ginkgo.cinezoom.model.DeviceCameras;
+import id.ginkgo.cinezoom.model.DeviceQuirks;
+import id.ginkgo.cinezoom.model.LensClassifier;
+import id.ginkgo.cinezoom.model.LensRole;
+import id.ginkgo.cinezoom.model.LensSpec;
 
-public class LensDiscovery {
-    private static final String TAG = "CineZoom.LensDiscovery";
+/**
+ * Reads every camera of the phone, including auxiliary IDs the system does not list, and
+ * lets {@link LensClassifier} decide what each one is for.
+ */
+public final class CameraDiscovery {
+    private static final String TAG = "CineZoom.Discovery";
+    /** Vendors hide auxiliary cameras on small numeric IDs. */
+    private static final int HIDDEN_ID_LIMIT = 64;
 
-    public static class DeviceCameraSet {
-        public final CameraProfile mainBack;
-        public final CameraProfile ultrawideBack; // nullable
-        public final CameraProfile macroBack;     // nullable (e.g. Redmi Note 8 2MP Macro ID 22)
-        public final CameraProfile front;         // nullable
-        public final float ultrawideZoomLabel;    // e.g. 0.6f
-        public final float ultrawideToMainRatio;  // e.g. 1.0 / 0.6 = 1.667f
-        public final boolean supportsConcurrentUwMain;
+    private final CameraManager manager;
+    private final CameraHealthStore health;
+    private final DeviceQuirks quirks;
 
-        public DeviceCameraSet(
-                CameraProfile mainBack,
-                CameraProfile ultrawideBack,
-                CameraProfile macroBack,
-                CameraProfile front,
-                float ultrawideZoomLabel,
-                float ultrawideToMainRatio,
-                boolean supportsConcurrentUwMain) {
-            this.mainBack = mainBack;
-            this.ultrawideBack = ultrawideBack;
-            this.macroBack = macroBack;
-            this.front = front;
-            this.ultrawideZoomLabel = ultrawideZoomLabel;
-            this.ultrawideToMainRatio = ultrawideToMainRatio;
-            this.supportsConcurrentUwMain = supportsConcurrentUwMain;
-        }
-
-        public boolean hasUltrawide() {
-            return ultrawideBack != null;
-        }
-
-        public boolean hasMacroLens() {
-            return macroBack != null;
-        }
+    public CameraDiscovery(Context context, CameraHealthStore health, DeviceQuirks quirks) {
+        this.manager = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
+        this.health = health;
+        this.quirks = quirks;
     }
 
-    public static DeviceCameraSet discover(Context context) {
-        CameraManager cm = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
-        List<CameraProfile> backProfiles = new ArrayList<>();
-        CameraProfile frontProfile = null;
+    public static DeviceQuirks currentQuirks() {
+        return DeviceQuirks.forDevice(Build.MANUFACTURER, Build.DEVICE);
+    }
 
+    /** Listed IDs first, then hidden numeric IDs that answer. */
+    Set<String> probeIds(Set<String> listedOut) {
+        Set<String> ids = new LinkedHashSet<>();
         try {
-            String[] ids = cm.getCameraIdList();
-            // Probe well-known Qualcomm/Xiaomi aux IDs: 21 (Ultrawide) and 22 (Macro) on ginkgo!
-            List<String> probeIds = new ArrayList<>();
-            for (String id : ids) probeIds.add(id);
-            if (!probeIds.contains("21")) probeIds.add("21");
-            if (!probeIds.contains("22")) probeIds.add("22");
-
-            for (String id : probeIds) {
-                try {
-                    CameraCharacteristics cc = cm.getCameraCharacteristics(id);
-                    CameraProfile profile = buildProfile(id, cc);
-                    if (profile == null) continue;
-                    if (profile.lensFacing == CameraCharacteristics.LENS_FACING_BACK) {
-                        backProfiles.add(profile);
-                    } else if (profile.lensFacing == CameraCharacteristics.LENS_FACING_FRONT && frontProfile == null) {
-                        frontProfile = profile;
-                    }
-                } catch (Exception ignored) {
-                    // Aux ID not accessible on this ROM
-                }
-            }
-
-            CameraProfile mainBack = null;
-            for (CameraProfile p : backProfiles) {
-                if ("0".equals(p.cameraId)) {
-                    mainBack = p;
-                    break;
-                }
-            }
-            if (mainBack == null && !backProfiles.isEmpty()) {
-                mainBack = backProfiles.get(0);
-            }
-
-            // Find Ultrawide: different from mainBack, shorter focal length, >= 1920px video & >= 2500px photo
-            CameraProfile ultrawide = null;
-            if (mainBack != null) {
-                for (CameraProfile p : backProfiles) {
-                    if (p.cameraId.equals(mainBack.cameraId)) continue;
-                    boolean isWideEnough = p.focalLength > 0.5f && p.focalLength < mainBack.focalLength * 0.72f;
-                    boolean hasEnoughRes = p.bestPhoto12Mp != null && p.bestPhoto12Mp.getWidth() >= 2500
-                            && p.bestVideo1080p != null && p.bestVideo1080p.getWidth() >= 1920;
-                    if (isWideEnough && hasEnoughRes) {
-                        if (ultrawide == null || p.focalLength < ultrawide.focalLength) {
-                            ultrawide = p;
-                        }
-                    }
-                }
-            }
-
-            // Find dedicated Macro camera (exact ID "22" on Redmi Note 8 ginkgo, or auxiliary 1.5MP-5MP non-depth lens)
-            CameraProfile macro = null;
-            for (CameraProfile p : backProfiles) {
-                if ("22".equals(p.cameraId)) {
-                    macro = p;
-                    break;
-                }
-            }
-            if (macro == null && mainBack != null) {
-                for (CameraProfile p : backProfiles) {
-                    if (p.cameraId.equals(mainBack.cameraId)) continue;
-                    if (ultrawide != null && p.cameraId.equals(ultrawide.cameraId)) continue;
-                    if ("20".equals(p.cameraId)) continue; // skip 2MP depth sensor
-                    if (p.bestPhoto12Mp != null) {
-                        long px = (long) p.bestPhoto12Mp.getWidth() * p.bestPhoto12Mp.getHeight();
-                        if (px >= 1_200_000L && px <= 6_000_000L) {
-                            macro = p;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            float uwLabel = 0.6f;
-            float uwToMain = 1.6667f;
-            if (mainBack != null && ultrawide != null && mainBack.focalLength > 0f && ultrawide.focalLength > 0f) {
-                uwLabel = 0.6f;
-                uwToMain = 1.0f / uwLabel;
-            }
-
-            boolean concurrent = false;
-            if (mainBack != null && ultrawide != null) {
-                try {
-                    Set<Set<String>> concurrentSets = cm.getConcurrentCameraIds();
-                    for (Set<String> set : concurrentSets) {
-                        if (set.contains(mainBack.cameraId) && set.contains(ultrawide.cameraId)) {
-                            concurrent = true;
-                            break;
-                        }
-                    }
-                } catch (Exception ignored) {
-                }
-            }
-
-            Log.i(TAG, "Discovered cameras: main=" + (mainBack != null ? mainBack.cameraId : "null")
-                    + " uw=" + (ultrawide != null ? ultrawide.cameraId : "null")
-                    + " macro=" + (macro != null ? macro.cameraId : "null")
-                    + " front=" + (frontProfile != null ? frontProfile.cameraId : "null")
-                    + " concurrentUwMain=" + concurrent
-                    + " hwEis=" + (mainBack != null && mainBack.supportsHardwareEis));
-
-            return new DeviceCameraSet(mainBack, ultrawide, macro, frontProfile, uwLabel, uwToMain, concurrent);
+            Collections.addAll(ids, manager.getCameraIdList());
         } catch (Exception e) {
-            Log.e(TAG, "Discovery failed", e);
-            return new DeviceCameraSet(null, null, null, null, 0.6f, 1.6667f, false);
+            Log.e(TAG, "getCameraIdList failed", e);
         }
+        listedOut.addAll(ids);
+        for (int i = 0; i < HIDDEN_ID_LIMIT; i++) ids.add(String.valueOf(i));
+        return ids;
     }
 
-    private static CameraProfile buildProfile(String id, CameraCharacteristics cc) {
-        Integer facingObj = cc.get(CameraCharacteristics.LENS_FACING);
-        if (facingObj == null) return null;
-        int facing = facingObj;
+    private static final class Candidate {
+        CameraCharacteristics chars;
+        CameraProfile.Builder profile;
+        LensSpec spec;
+        List<String> physicalIds = new ArrayList<>();
+        boolean listed;
+        boolean usable;
+    }
 
+    public DeviceCameras discover() {
+        Set<String> listed = new LinkedHashSet<>();
+        Map<String, Candidate> found = new LinkedHashMap<>();
+        for (String id : probeIds(listed)) {
+            try {
+                Candidate c = read(id, manager.getCameraCharacteristics(id));
+                if (c == null) continue;
+                c.listed = listed.contains(id);
+                c.usable = (c.listed || quirks.trustedHiddenIds.contains(id) || health.hasPassed(id))
+                        && !health.hasFailed(id);
+                found.put(id, c);
+            } catch (Exception ignored) {
+                // No such camera, or not accessible on this ROM
+            }
+        }
+
+        List<LensSpec> usable = new ArrayList<>();
+        for (Candidate c : found.values()) {
+            if (c.usable) usable.add(c.spec);
+        }
+        LensClassifier.Result roles = LensClassifier.classify(usable, quirks);
+        if (roles.main == null && roles.front != null) {
+            // Phones and tablets with only a front camera still get a working viewfinder.
+            roles.main = roles.front;
+        }
+
+        Candidate main = roles.main != null ? found.get(roles.main.id) : null;
+        if (main != null) main.profile.logicalTeleZoom = logicalTeleZoom(main);
+
+        List<DeviceCameras.Entry> entries = new ArrayList<>();
+        Map<String, CameraProfile> built = new LinkedHashMap<>();
+        for (Map.Entry<String, Candidate> e : found.entrySet()) {
+            Candidate c = e.getValue();
+            CameraProfile profile = c.profile.build();
+            built.put(e.getKey(), profile);
+            LensRole role = roles.roleOf(e.getKey());
+            entries.add(new DeviceCameras.Entry(profile, role, c.listed, c.usable, c.physicalIds));
+        }
+
+        DeviceCameras result = new DeviceCameras(
+                get(built, roles.main), get(built, roles.ultrawide), get(built, roles.tele),
+                get(built, roles.macro), get(built, roles.front),
+                roles.ultrawideZoom, roles.teleZoom, entries);
+        Log.i(TAG, "Discovered " + entries.size() + " cameras: "
+                + id(result.main) + "/uw=" + id(result.ultrawide) + "/tele=" + id(result.tele)
+                + "/macro=" + id(result.macro) + "/front=" + id(result.front));
+        return result;
+    }
+
+    private static CameraProfile get(Map<String, CameraProfile> map, LensSpec spec) {
+        return spec == null ? null : map.get(spec.id);
+    }
+
+    private static String id(CameraProfile p) {
+        return p == null ? "-" : p.cameraId;
+    }
+
+    /** Finds an optical telephoto among the physical lenses behind a logical camera. */
+    private float logicalTeleZoom(Candidate logical) {
+        float base = logical.profile.equivalentFocalMm;
+        float best = 0f;
+        if (base <= 0f) return 0f;
+        for (String physicalId : logical.physicalIds) {
+            try {
+                Candidate c = read(physicalId, manager.getCameraCharacteristics(physicalId));
+                if (c == null || !c.spec.backwardCompatible) continue;
+                float ratio = Math.round(c.profile.equivalentFocalMm / base * 10f) / 10f;
+                if (ratio > 1.6f && ratio <= logical.profile.maxZoomRatio && (best == 0f || ratio < best)) {
+                    best = ratio;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return best;
+    }
+
+    private Candidate read(String id, CameraCharacteristics cc) {
+        Integer facingObj = cc.get(CameraCharacteristics.LENS_FACING);
         StreamConfigurationMap map = cc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
-        if (map == null) return null;
+        if (facingObj == null || map == null) return null;
+        int facing = facingObj;
 
         float[] focals = cc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
         float focal = (focals != null && focals.length > 0) ? focals[0] : 4.0f;
@@ -326,7 +305,7 @@ public class LensDiscovery {
         boolean supports4K = best4K != null;
 
         // Check 3: SurfaceTexture 1080p minFrameDuration <= 17.5ms (hardware sensor supports 60fps stream!)
-        if (!supports60 && best1080 != null) {
+        if (quirks.unlistedMain60Fps && !supports60 && best1080 != null) {
             try {
                 long minDurNs = map.getOutputMinFrameDuration(SurfaceTexture.class, best1080);
                 if (minDurNs > 0L && minDurNs <= 17_500_000L) {
@@ -339,7 +318,7 @@ public class LensDiscovery {
             }
         }
         // Check 4: Rear main camera with 4K + High-Speed capability (e.g. Redmi Note 8 ginkgo AOSP/MIUI HAL)
-        if (!supports60 && facing == CameraCharacteristics.LENS_FACING_BACK
+        if (quirks.unlistedMain60Fps && !supports60 && facing == CameraCharacteristics.LENS_FACING_BACK
                 && "0".equals(id) && supports4K && hasConstrainedHs && best1080 != null) {
             supports60 = true;
             highSpeed60Required = false;
@@ -373,13 +352,65 @@ public class LensDiscovery {
                 + " HS=" + hasConstrainedHs
                 + (bestSlowMoSize != null ? (" " + bestSlowMoSize + "@" + bestSlowMoFps + "fps") : ""));
 
-        return new CameraProfile(
-                id, facing, focal, maxDig, minZoom, maxZoom, hwLevel, orient,
-                hwEis, supportsRaw, supportsManual, supports4K, supports24, supports30,
-                supports60, best60Range, highSpeed60Required, best60Size, supportsFlash,
-                hasConstrainedHs, bestSlowMoSize, bestSlowMoRange, bestSlowMoFps,
-                isoRange, expRange, evRange, evStep, minFocus,
-                best1080, best4K, best12Mp, bestHighRes, bestRaw);
+        CameraProfile.Builder b = new CameraProfile.Builder();
+        b.cameraId = id;
+        b.lensFacing = facing;
+        b.focalLength = focal;
+        b.maxDigitalZoom = maxDig;
+        b.minZoomRatio = minZoom;
+        b.maxZoomRatio = maxZoom;
+        b.supportsZoomRatio = zoomRange != null;
+        b.hardwareLevel = hwLevel;
+        b.sensorOrientation = orient;
+        b.supportsHardwareEis = hwEis;
+        b.supportsRaw = supportsRaw;
+        b.supportsManualSensor = supportsManual;
+        b.supports4KVideo = supports4K;
+        b.supports24Fps = supports24;
+        b.supports30Fps = supports30;
+        b.supports60Fps = supports60;
+        b.best60FpsRange = best60Range;
+        b.highSpeed60Required = highSpeed60Required;
+        b.best60FpsSize = best60Size;
+        b.supportsFlash = supportsFlash;
+        b.aeFpsRanges = fpsRanges;
+        b.supportsConstrainedHighSpeed = hasConstrainedHs;
+        b.bestSlowMoSize = bestSlowMoSize;
+        b.bestSlowMoFpsRange = bestSlowMoRange;
+        b.slowMoCaptureFps = bestSlowMoFps;
+        b.isoRange = isoRange;
+        b.exposureTimeRangeNs = expRange;
+        b.evRange = evRange;
+        b.evStep = evStep;
+        b.minFocusDistance = minFocus;
+        b.bestVideo1080p = best1080;
+        b.bestVideo4K = best4K;
+        b.bestPhoto12Mp = best12Mp;
+        b.bestPhotoHighRes = bestHighRes;
+        b.bestRawSize = bestRaw;
+
+        SizeF sensor = cc.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+        Size largest = bestHighRes != null ? bestHighRes : best12Mp;
+        boolean compatible = false;
+        boolean logical = false;
+        if (caps != null) {
+            for (int c : caps) {
+                if (c == CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE) compatible = true;
+                if (c == CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA) logical = true;
+            }
+        }
+        b.logicalMultiCamera = logical;
+
+        Candidate out = new Candidate();
+        out.chars = cc;
+        out.profile = b;
+        out.spec = new LensSpec(id, facing == CameraCharacteristics.LENS_FACING_FRONT, focal,
+                sensor != null ? sensor.getWidth() : 0f, sensor != null ? sensor.getHeight() : 0f,
+                largest.getWidth() * (long) largest.getHeight() / 1_000_000f, minFocus, compatible);
+        b.equivalentFocalMm = out.spec.equivalentFocalMm();
+        if (logical) out.physicalIds.addAll(cc.getPhysicalCameraIds());
+        Collections.sort(out.physicalIds);
+        return out;
     }
 
     private static Size pickClosestSize(Size[] sizes, int targetW, int targetH) {
@@ -411,14 +442,22 @@ public class LensDiscovery {
     private static Size pickBestPhotoSize(Size[] sizes, long maxPixels) {
         if (sizes == null || sizes.length == 0) return new Size(4000, 3000);
         Size best = null;
+        Size best43 = null;
         long bestArea = 0;
+        long bestArea43 = 0;
         for (Size s : sizes) {
             long area = (long) s.getWidth() * s.getHeight();
-            if (area <= maxPixels && area > bestArea) {
+            if (area > maxPixels) continue;
+            if (area > bestArea) {
                 bestArea = area;
                 best = s;
             }
+            if (area > bestArea43 && Math.abs(s.getWidth() * 3 - s.getHeight() * 4) <= s.getHeight() / 16) {
+                bestArea43 = area;
+                best43 = s;
+            }
         }
+        if (best43 != null && bestArea43 * 10 >= bestArea * 7) return best43;
         return best != null ? best : pickLargestSize(sizes);
     }
 
