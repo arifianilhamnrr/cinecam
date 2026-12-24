@@ -50,11 +50,6 @@ public class GyroStabilizer implements SensorEventListener {
     private volatile float equivalentFocalMm = 26f;
     private volatile float cameraZoom = 1f;
 
-    /** Focus of the latest frames, to be matched with the pictures by time. */
-    private final long[] focusTimes = new long[8];
-    private final float[] focusSizes = new float[8];
-    private int focusCount = 0;
-
     private long lastTurnTs = 0L;
     private volatile float turnX = 0f;
     private volatile float turnY = 0f;
@@ -135,38 +130,6 @@ public class GyroStabilizer implements SensorEventListener {
         this.cameraZoom = zoom;
     }
 
-    /**
-     * Where the lens stood for a frame.
-     *
-     * @param diopters   focus distance as the camera reports it
-     * @param calibrated false when that is only a rough number
-     */
-    public void setFocus(long timestampNs, float focalMm, float diopters, boolean calibrated) {
-        float size = VideoStabilizer.Optics.breathing(focalMm, diopters);
-        if (!calibrated) size = 1f + (size - 1f) * 0.7f;
-        synchronized (focusTimes) {
-            int at = focusCount++ % focusTimes.length;
-            focusTimes[at] = timestampNs;
-            focusSizes[at] = size;
-        }
-    }
-
-    /** Magnification of a frame; one frame ahead is guessed when its report is not here yet. */
-    private float breathAt(long timestampNs) {
-        synchronized (focusTimes) {
-            if (focusCount == 0) return 1f;
-            int length = focusTimes.length;
-            for (int i = 1; i <= Math.min(focusCount, length); i++) {
-                int at = (focusCount - i) % length;
-                if (Math.abs(focusTimes[at] - timestampNs) < 2_000_000L) return focusSizes[at];
-            }
-            float last = focusSizes[(focusCount - 1) % length];
-            if (focusCount < 2) return last;
-            float step = last - focusSizes[(focusCount - 2) % length];
-            return last + Math.max(-0.01f, Math.min(0.01f, step));
-        }
-    }
-
     /** Works out the correction for the camera frame that is about to be drawn; GL thread. */
     void onFrame(long timestampNs, float[] textureMatrix, boolean front, int streamW, int streamH, float gpuZoom) {
         if (!eisActive) return;
@@ -183,7 +146,6 @@ public class GyroStabilizer implements SensorEventListener {
         optics.setLens((equivalentFocalMm > 5f ? equivalentFocalMm : 26f) * cameraZoom, tall);
         optics.setTextureMatrix(textureMatrix, front);
         optics.gpuZoom = gpuZoom;
-        optics.breath = breathAt(timestampNs);
         // A wide stream leaves out rows above and below, which are still read
         optics.readoutSec = readoutNs * 1e-9f * Math.min(1f, (4f / 3f) / tall);
         middleNs = sinceBoot(timestampNs) + (exposureNs + readoutNs) / 2;

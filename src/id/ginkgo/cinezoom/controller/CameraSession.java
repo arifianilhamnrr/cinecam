@@ -238,17 +238,7 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         engine.setFrontPreviewMirrored(settings.isMirrorFrontPhotoEnabled());
         engine.setViewAspect(viewAspect);
         if (gyro.hasGyroscope()) engine.setMotionSource(gyro::turned);
-        engine.setFrameTimingListener(new Camera2Engine.FrameTimingListener() {
-            @Override
-            public void onFrameTiming(long exposureNs, long readoutNs, float equivalentFocalMm, float zoom) {
-                gyro.setCameraTiming(exposureNs, readoutNs, equivalentFocalMm, zoom);
-            }
-
-            @Override
-            public void onFrameFocus(long timestampNs, float focalMm, float diopters, boolean calibrated) {
-                gyro.setFocus(timestampNs, focalMm, diopters, calibrated);
-            }
-        });
+        engine.setFrameTimingListener(gyro::setCameraTiming);
         if (cameraSurface != null) engine.setPreviewSurface(cameraSurface);
         return engine;
     }

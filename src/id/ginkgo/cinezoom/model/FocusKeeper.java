@@ -2,15 +2,16 @@ package id.ginkgo.cinezoom.model;
 
 /**
  * Runs autofocus so that it neither twitches nor sleeps. The lens is held while the scene stays
- * the same. When the scene changes there is one search, and the lens is held again as soon as
- * that search arrives, without the back and forth of a camera left to itself.
+ * the same. When something changes there is one search as soon as things have come to rest, and
+ * the lens is held again when it arrives, without the back and forth of a camera left to itself.
+ * Only while the scene keeps moving does the camera follow by its own means.
  */
 public final class FocusKeeper {
     public enum Action {
         NONE,
         /** End the running search at its goal and hold the lens there. */
         FINISH,
-        /** Start one complete search; the camera did not begin by itself. */
+        /** Start one complete search now, from wherever the lens is. */
         FORCE,
         /** Let the lens follow the scene again. */
         RELEASE
@@ -22,12 +23,17 @@ public final class FocusKeeper {
     public static final int INACTIVE = 0;
     public static final int SEARCHING = 1;
     public static final int FOCUSED = 2;
+    public static final int RUNNING = 3;
     public static final int LOCKED_SHARP = 4;
     public static final int LOCKED_SOFT = 5;
     public static final int UNFOCUSED = 6;
 
-    /** A camera that has noticed the change itself starts within this time. */
+    /** A camera left to itself that has noticed a change starts within this time. */
     private static final long OWN_START_MS = 250L;
+    /** Movement lasting longer than this is followed instead of waited for. */
+    private static final long KEEPS_MOVING_MS = 600L;
+    /** Reports of a finished search before this are left over from the last one. */
+    private static final long SHORTEST_SEARCH_MS = 500L;
     private static final long LONGEST_WAIT_MS = 2500L;
     private static final long CALM_MS = 150L;
     private static final long CALM_WHILE_MOVING_MS = 700L;
@@ -44,6 +50,8 @@ public final class FocusKeeper {
     private boolean searched = false;
     private boolean mustSearch = false;
     private boolean forced = false;
+    private boolean started = false;
+    private long changedAt = -1L;
 
     /** Autofocus is free again, for example with a new lens or after tapping. */
     public void reset(long nowMs) {
@@ -89,6 +97,8 @@ public final class FocusKeeper {
                 }
                 return Action.NONE;
             case FORCED:
+                if (state == RUNNING) started = true;
+                if (!started && time < SHORTEST_SEARCH_MS) return Action.NONE;
                 if (state == LOCKED_SHARP || state == LOCKED_SOFT || time > FORCED_TIMEOUT_MS) {
                     hold(state == LOCKED_SHARP, scene, nowMs);
                 }
@@ -101,7 +111,13 @@ public final class FocusKeeper {
     private Action held(boolean locked, float turned, float light, SceneWatch scene, long time, long nowMs) {
         if (locked) return Action.NONE;
         boolean other = scene.hasChanged() || turned > TURNED_RADIANS || Math.abs(light) > LIGHT_STOPS;
-        if (!other && (sharp || time < TRY_AGAIN_MS)) return Action.NONE;
+        if (!other && (sharp || time < TRY_AGAIN_MS)) {
+            changedAt = -1L;
+            return Action.NONE;
+        }
+        if (changedAt < 0L) changedAt = nowMs;
+        if (scene.isResting()) return force(nowMs);
+        if (nowMs - changedAt < KEEPS_MOVING_MS) return Action.NONE;
         reset(nowMs);
         mustSearch = true;
         return Action.RELEASE;
@@ -140,12 +156,14 @@ public final class FocusKeeper {
     private Action force(long nowMs) {
         enter(Phase.FORCED, nowMs);
         forced = true;
+        started = false;
         return Action.FORCE;
     }
 
     private void hold(boolean isSharp, SceneWatch scene, long nowMs) {
         enter(Phase.HELD, nowMs);
         sharp = isSharp;
+        changedAt = -1L;
         scene.begin();
     }
 }

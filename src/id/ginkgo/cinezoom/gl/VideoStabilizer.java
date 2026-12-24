@@ -38,8 +38,6 @@ public final class VideoStabilizer {
         /** Corrections found by {@link GyroCalibrator}; negative when a direction is reversed. */
         float scaleX = 1f;
         float scaleY = 1f;
-        /** Magnification by focusing near, compared with {@link #breathing(float, float) usual focus}. */
-        float breath = 1f;
         /** Extra magnification by the GL engine, which leaves more room. */
         float gpuZoom = 1f;
 
@@ -51,17 +49,6 @@ public final class VideoStabilizer {
             float height = Math.min(34.6f, 25.96f * streamTall);
             perRadianY = f / height;
             perRadianX = f / (height / streamTall);
-        }
-
-        /**
-         * How much larger the picture gets when a lens focuses nearer: it moves away from the
-         * sensor. 1 at two diopters (half a meter), so that corrections stay small either way.
-         */
-        public static float breathing(float focalMm, float diopters) {
-            float f = Math.max(0f, Math.min(12f, focalMm)) / 1000f;
-            float usual = 1f - 2f * f;
-            float now = 1f - Math.max(0f, Math.min(12f, diopters)) * f;
-            return usual / now;
         }
 
         /** The same without the corrections, to look for them afresh. */
@@ -224,9 +211,8 @@ public final class VideoStabilizer {
         float rowA = optics.rowX * a + optics.rowY * d;
         float rowB = optics.rowX * b + optics.rowY * e;
         float rowC = optics.rowX * c + optics.rowY * f;
-        float size = optics.breath; // a larger picture is sampled more widely
-        return new float[]{(a + kx * rowA) * size, (b + kx * rowB) * size, (c + kx * rowC) * size,
-                (d + ky * rowA) * size, (e + ky * rowB) * size, (f + ky * rowC) * size};
+        return new float[]{a + kx * rowA, b + kx * rowB, c + kx * rowC,
+                d + ky * rowA, e + ky * rowB, f + ky * rowC};
     }
 
     public static float[] identity() {
@@ -263,11 +249,11 @@ public final class VideoStabilizer {
 
     /** 1 when a correction reaches the edge of the camera picture. */
     private static double roomUsed(float[] shift, Optics optics) {
-        double half = 0.5 * optics.breath / (CROP * Math.max(1f, optics.gpuZoom));
+        double half = 0.5 / (CROP * Math.max(1f, optics.gpuZoom));
         double room = 0.5 - half - 0.01;
         double roll = Math.abs(shift[2]);
-        double x = (Math.abs(shift[0]) * optics.breath + roll * half * optics.tall) / room;
-        double y = (Math.abs(shift[1]) * optics.breath + roll * half / optics.tall) / room;
+        double x = (Math.abs(shift[0]) + roll * half * optics.tall) / room;
+        double y = (Math.abs(shift[1]) + roll * half / optics.tall) / room;
         return Math.max(x, y);
     }
 

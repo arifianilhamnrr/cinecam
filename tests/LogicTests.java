@@ -381,9 +381,6 @@ public final class LogicTests {
             }
         }
         check("the picture edge never shows", inside);
-        // Measured on a phone: a 4.7 mm lens going from far away to a hand magnifies by almost two percent
-        double grows = VideoStabilizer.Optics.breathing(4.74f, 3.5f) / VideoStabilizer.Optics.breathing(4.74f, 0f);
-        check("focusing near magnifies: " + grows, grows > 1.014 && grows < 1.02);
         check("no readings, no change", java.util.Arrays.equals(new VideoStabilizer().frame(1L, optics),
                 VideoStabilizer.identity()));
     }
@@ -415,7 +412,7 @@ public final class LogicTests {
                 single = true;
                 locked = false;
                 searching = true;
-                state = 3;
+                state = FocusKeeper.RUNNING;
             } else if (action == FocusKeeper.Action.FINISH) {
                 single = true;
                 if (!searching) {
@@ -478,7 +475,7 @@ public final class LogicTests {
                     hand[0] = true;
                 }
                 double wobble = t >= 10_000 && t < 10_300 ? (10_300 - t) / 30.0 : 0;
-                if (t / 33 % 3 == 0) scene.add(smallPicture(hand[0], wobble), patch, true);
+                if (t / 33 % 2 == 0) scene.add(smallPicture(hand[0], wobble), t / 33 % 4 == 0 ? patch : null, true);
                 lens.frame(t);
                 lens.obey(keeper.step(lens.state, false, 0.02f, 0.1f, scene, t), t);
                 if (hand[0] && arrived < 0 && keeper.isHolding() && Math.abs(lens.at - 3.5) < 0.2) {
@@ -488,7 +485,7 @@ public final class LogicTests {
             }
             String who = notices ? "attentive camera" : "sleepy camera";
             check(who + " fidgets only at the start: " + idleTravel, idleTravel < 2);
-            check(who + " focuses on what comes in after " + (arrived - 10_000) + " ms", arrived > 0 && arrived < 11_300);
+            check(who + " focuses on what comes in after " + (arrived - 10_000) + " ms", arrived > 0 && arrived < 10_950);
             check(who + " then stands still", arrived > 0 && lens.travelled - still[0] < 0.01);
         }
 
@@ -510,8 +507,9 @@ public final class LogicTests {
         keeper.step(FocusKeeper.LOCKED_SHARP, true, 0f, 0f, new SceneWatch(), 233);
         check("a lock ignores movement", keeper.isHolding() && keeper.step(4, true, 2f, 3f, scene, 9_000)
                 == FocusKeeper.Action.NONE);
-        check("turning the phone searches again", keeper.step(4, false, 0.4f, 0f, new SceneWatch(), 9_100)
-                == FocusKeeper.Action.RELEASE);
+        check("waits a moment for movement to end", keeper.step(4, false, 0.4f, 0f, new SceneWatch(), 9_100)
+                == FocusKeeper.Action.NONE);
+        check("then follows it", keeper.step(4, false, 0.4f, 0f, new SceneWatch(), 9_800) == FocusKeeper.Action.RELEASE);
     }
 
     /** Soft random blobs, detailed enough to recognise movement in. */

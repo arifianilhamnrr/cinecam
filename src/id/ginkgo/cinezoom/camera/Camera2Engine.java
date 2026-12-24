@@ -257,9 +257,6 @@ public class Camera2Engine {
     /** Hears how every video frame was exposed; needed to match it with the gyroscope. */
     public interface FrameTimingListener {
         void onFrameTiming(long exposureNs, long readoutNs, float equivalentFocalMm, float zoom);
-
-        /** Where the lens stood for a frame; see GyroStabilizer. */
-        void onFrameFocus(long timestampNs, float focalMm, float diopters, boolean calibrated);
     }
 
     public void setFrameTimingListener(FrameTimingListener listener) {
@@ -646,8 +643,9 @@ public class Camera2Engine {
                     sendAfTrigger(CameraMetadata.CONTROL_AF_TRIGGER_START, focusOrdered);
                     break;
                 case FORCE:
-                    sendAfTrigger(CameraMetadata.CONTROL_AF_TRIGGER_CANCEL, null);
-                    applyRepeatingNow(); // AUTO mode
+                    // No cancelling before: that makes the lens jump
+                    changeRegions = sceneWatch.hasPlaceOfChange() ? regionAround(sceneWatch.placeOfChange()) : null;
+                    applyRepeatingNow(); // AUTO mode, at the place of the change
                     sendAfTrigger(CameraMetadata.CONTROL_AF_TRIGGER_START, focusOrdered);
                     break;
                 default: // RELEASE
@@ -661,21 +659,6 @@ public class Camera2Engine {
         } catch (Exception e) {
             Log.w(TAG, "Steady focus failed", e);
         }
-    }
-
-    private long lastFocusReport = 0L;
-
-    private void reportFocus(CaptureResult result) {
-        FrameTimingListener timing = frameTiming;
-        if (timing == null || photoMode || activeProfile == null || activeProfile.minFocusDistance <= 0f) return;
-        Long time = result.get(CaptureResult.SENSOR_TIMESTAMP);
-        Float diopters = result.get(CaptureResult.LENS_FOCUS_DISTANCE);
-        if (time == null || diopters == null || time <= lastFocusReport) return;
-        lastFocusReport = time;
-        Integer quality = activeChars != null
-                ? activeChars.get(CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION) : null;
-        timing.onFrameFocus(time, activeProfile.focalLength, diopters, quality != null
-                && quality != CameraMetadata.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_UNCALIBRATED);
     }
 
     private final CameraCaptureSession.CaptureCallback focusOrdered = new CameraCaptureSession.CaptureCallback() {
@@ -1396,7 +1379,6 @@ public class Camera2Engine {
     private final CameraCaptureSession.CaptureCallback repeatingCallback = new CameraCaptureSession.CaptureCallback() {
         @Override
         public void onCaptureProgressed(CameraCaptureSession session, CaptureRequest request, CaptureResult partialResult) {
-            reportFocus(partialResult); // the sooner the better, the picture is on its way
             processPrecaptureResult(partialResult);
         }
 
@@ -1416,7 +1398,6 @@ public class Camera2Engine {
             processTapFocus(result);
             keepFocusSteady(result);
 
-            reportFocus(result);
             FrameTimingListener timing = frameTiming;
             if (timing != null && !photoMode && activeProfile != null) {
                 Long readout = result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW);

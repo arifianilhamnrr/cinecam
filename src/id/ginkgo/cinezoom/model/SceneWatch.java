@@ -21,11 +21,11 @@ public final class SceneWatch {
     /** Below this a scene has too little detail to judge focus by it. */
     private static final float PLAIN = 0.06f;
     private static final int SOFT_SAMPLES = 6;
-    private static final int LEARNING_SAMPLES = 3;
+    private static final int LEARNING_SAMPLES = 4;
 
     /** Change from one sample to the next while something is still moving. */
-    private static final float MOVING_SCENE = 0.035f;
-    private static final float MOVING_AREA = 0.16f;
+    private static final float MOVING_SCENE = 0.028f;
+    private static final float MOVING_AREA = 0.13f;
 
     private float[] areas;
     private float[] previous;
@@ -51,12 +51,12 @@ public final class SceneWatch {
 
     /**
      * @param small RGBA, {@link #SMALL_W} x {@link #SMALL_H}
-     * @param patch RGBA, {@link #PATCH} squared, in the resolution of the camera
+     * @param patch RGBA, {@link #PATCH} squared, in the resolution of the camera; null when left out
      * @param still false while the phone moves so fast that everything is blurred
      */
     public synchronized void add(byte[] small, byte[] patch, boolean still) {
         float[] now = areasOf(small);
-        float sharp = sharpnessOf(patch);
+        float sharp = patch != null ? sharpnessOf(patch) : -1f;
         if (previous != null) {
             boolean moving = average(now, previous) > MOVING_SCENE || most(now, previous) > MOVING_AREA;
             settledInRow = moving ? 0 : settledInRow + 1;
@@ -65,14 +65,14 @@ public final class SceneWatch {
         if (samples < LEARNING_SAMPLES) {
             if (areas == null) areas = now;
             for (int i = 0; i < now.length; i++) areas[i] += (now[i] - areas[i]) / (samples + 1);
-            sharpness = samples == 0 ? sharp : Math.max(sharpness, sharp);
+            sharpness = samples == 0 ? sharp : Math.max(sharpness, sharp); // of what is known so far
             samples++;
             return;
         }
         boolean different = average(now, areas) > OTHER_SCENE || most(now, areas) > OTHER_AREA;
         differentInRow = different ? differentInRow + 1 : 0;
         if (different) locateChange(now);
-        if (still) softInRow = sharpness > PLAIN && sharp < sharpness * SOFT ? softInRow + 1 : 0;
+        if (still && patch != null) softInRow = sharpness > PLAIN && sharp < sharpness * SOFT ? softInRow + 1 : 0;
         if (differentInRow >= 2) changed = true;
         if (softInRow >= SOFT_SAMPLES) soft = true;
     }
@@ -105,6 +105,11 @@ public final class SceneWatch {
     /** True once nothing moves any more, so that a search can arrive somewhere. */
     public synchronized boolean isSettled() {
         return settledInRow >= 2;
+    }
+
+    /** True as soon as nothing moved between the last two pictures. */
+    public synchronized boolean isResting() {
+        return settledInRow >= 1;
     }
 
     /** Where the change happened, 0..1 of the upright camera picture from the top left. */
