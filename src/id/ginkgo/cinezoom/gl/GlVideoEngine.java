@@ -469,6 +469,10 @@ public class GlVideoEngine {
     private int ghostMode = 0;
     private int ghostFbo = 0, ghostTex = 0;
     private volatile FrameTap frameTap;
+    private int gyroFbo = 0, gyroTex = 0;
+    private ByteBuffer gyroBuf;
+    private final byte[] gyroPixels = new byte[GyroCalibrator.WIDTH * GyroCalibrator.HEIGHT * 4];
+    private long usualDelayNs = -1L; // between exposure and arrival of a frame
     private int frameTapW = 0, frameTapH = 0;
     private boolean frameTapZoomed = false;
     private int frameTapFbo = 0, frameTapTex = 0;
@@ -912,6 +916,9 @@ public class GlVideoEngine {
             Log.w(TAG, "updateTexImage failed", e);
             return;
         }
+        long timestampNs = cameraSurfaceTexture.getTimestamp();
+        gyroStabilizer.onFrame(timestampNs, stMatrix, frontMirrored, cameraBufW, cameraBufH,
+                computeLiveMicroZoomScale());
         if (waitingForNewLensFrame && newLensSignaled) {
             settleFramesRemaining--;
             if (settleFramesRemaining <= 0) {
@@ -922,8 +929,50 @@ public class GlVideoEngine {
                 crossfadeStartMs = SystemClock.uptimeMillis();
             }
         }
-        renderAllOutputs(System.nanoTime());
+        renderAllOutputs(evenTime(timestampNs));
+        if (gyroStabilizer.wantsSample()) sampleForGyro();
         copyFrameForTap();
+    }
+
+    /** Reads a small copy of the whole camera stream, as it came. */
+    private void sampleForGyro() {
+        int w = GyroCalibrator.WIDTH;
+        int h = GyroCalibrator.HEIGHT;
+        eglCore.makeDummyCurrent();
+        if (gyroFbo == 0) {
+            int[] ids = new int[1];
+            GLES20.glGenTextures(1, ids, 0);
+            gyroTex = ids[0];
+            GLES20.glGenFramebuffers(1, ids, 0);
+            gyroFbo = ids[0];
+            setupFboTexture(gyroFbo, gyroTex, w, h);
+            gyroBuf = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder());
+        }
+        captureLiveFrameToFbo(gyroFbo, w, h, identityMatrix);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, gyroFbo);
+        gyroBuf.position(0);
+        GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, gyroBuf);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+        gyroBuf.position(0);
+        gyroBuf.get(gyroPixels);
+        gyroStabilizer.onSample(gyroPixels);
+    }
+
+    /**
+     * When this frame would have arrived without the hiccups of delivery. Recording by arrival
+     * time makes steady movement stutter, and drops frames that come right after a late one.
+     */
+    private long evenTime(long timestampNs) {
+        long now = System.nanoTime();
+        long taken = GyroStabilizer.sinceBoot(timestampNs) - (SystemClock.elapsedRealtimeNanos() - now);
+        long delay = now - taken;
+        if (delay < 0L || delay > 1_000_000_000L) return now; // not a usable clock
+        if (usualDelayNs < 0L || Math.abs(delay - usualDelayNs) > 80_000_000L) {
+            usualDelayNs = delay;
+        } else {
+            usualDelayNs += (delay - usualDelayNs) / 20L;
+        }
+        return taken + usualDelayNs;
     }
 
     /** Keeps what the viewfinder shows now and blends it over the live picture from here on. */
@@ -1425,11 +1474,13 @@ public class GlVideoEngine {
         float sx = scaleX * invZoom * (mirrorX ? -1f : 1f);
         float sy = scaleY * invZoom;
 
-        Matrix.translateM(outMat, 0, gyroStabilizer.getShiftX(), gyroStabilizer.getShiftY(), 0f);
-        float rollDeg = (float) Math.toDegrees(gyroStabilizer.getRollRad());
-        if (Math.abs(rollDeg) > 0.01f) {
-            Matrix.rotateM(outMat, 0, rollDeg, 0f, 0f, 1f);
-        }
+        float[] steady = gyroStabilizer.affine();
+        outMat[0] = steady[0];
+        outMat[4] = steady[1];
+        outMat[12] = steady[2];
+        outMat[1] = steady[3];
+        outMat[5] = steady[4];
+        outMat[13] = steady[5];
         Matrix.scaleM(outMat, 0, sx, sy, 1f);
         if (rotateLandscape90) {
             // Maps landscape 3840x2160 buffer coords -> upright portrait coords before scaling

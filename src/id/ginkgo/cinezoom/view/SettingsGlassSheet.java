@@ -273,6 +273,10 @@ public class SettingsGlassSheet extends FrameLayout {
                     callbacks.onMirrorFrontToggled(checked);
                 }, true);
 
+        addSwitchRow(capGroup, "Detail+ (multi-frame)",
+                "Gabungkan beberapa jepretan jadi satu foto: lebih detail, noise turun. Butuh beberapa detik",
+                settings.isMultiFrameEnabled(),
+                checked -> settings.setMultiFrameEnabled(checked), true);
         addSwitchRow(capGroup, "Scan QR & Barcode",
                 "Di mode Photo, kode yang terlihat langsung dikenali. Diproses di HP, tanpa internet",
                 settings.isCodeScanEnabled(),

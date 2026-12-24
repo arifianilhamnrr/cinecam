@@ -2,6 +2,10 @@ import com.google.zxing.BarcodeFormat;
 import com.google.zxing.MultiFormatWriter;
 import com.google.zxing.common.BitMatrix;
 
+import id.ginkgo.cinezoom.gl.VideoStabilizer;
+import id.ginkgo.cinezoom.gl.GyroCalibrator;
+import id.ginkgo.cinezoom.media.burst.BurstMerger;
+import id.ginkgo.cinezoom.media.burst.Picture;
 import id.ginkgo.cinezoom.scan.CodeReader;
 import id.ginkgo.cinezoom.scan.ScannedCode;
 import android.util.Size;
@@ -38,6 +42,9 @@ public final class LogicTests {
         panoramaIsStitched();
         exposuresBlend();
         tapFocusIsReleased();
+        videoIsSteadied();
+        gyroIsCalibrated();
+        burstIsMerged();
         codesAreRead();
         codesAreUnderstood();
 
@@ -306,6 +313,189 @@ public final class LogicTests {
         check("tall screen edge is inside the stream", near(p[0], 0.5f + 0.5f * 16f / 19.5f) && near(p[1], 0.5f));
         float[] q = CoordinateMapper.fullToCrop(p[0], p[1], 9f / 19.5f, 9f / 16f);
         check("crop round trip", near(q[0], 1f) && near(q[1], 0.5f));
+    }
+
+    /**
+     * Films a far point with a shaking phone and checks where the corrected picture shows it.
+     *
+     * @return movement on screen without and with the stabilizer
+     */
+    private static double[] film(boolean front, boolean mirrored, float focal) {
+        VideoStabilizer stabilizer = new VideoStabilizer();
+        VideoStabilizer.Optics optics = new VideoStabilizer.Optics();
+        optics.setLens(focal, 16f / 9f);
+        // As SurfaceTexture reports it: one flip normally, two when the stream is mirrored
+        optics.setTextureMatrix(new float[]{0, -1, 0, 0, mirrored ? 1 : -1, 0, 0, 0}, front);
+        double yaw = 0, before = 0, after = 0, lastPlain = 0, lastSteady = 0;
+        double pitch = 0, lastPlainY = 0, lastSteadyY = 0;
+        for (int i = 0; i < 2000; i++) {
+            double t = i * 0.005;
+            double yawRate = 0.10 * Math.cos(t * 11), pitchRate = 0.08 * Math.sin(t * 14);
+            yaw += yawRate * 0.005;
+            pitch += pitchRate * 0.005;
+            stabilizer.addGyro((long) (t * 1e9) + 1, (float) pitchRate, (float) yawRate, 0f);
+            if (i % 7 != 0 || i < 7) continue;
+            // Turning left (yaw up) moves a scene right; a front camera looks the other way when tilted
+            double x = Math.tan(yaw) * focal / 19.47 * (mirrored ? -1 : 1);
+            double y = -Math.tan(pitch) * focal / 34.6 * (front ? -1 : 1);
+            float[] m = stabilizer.frame((long) (t * 1e9) + 1, optics);
+            double steadyX = x - m[2], steadyY = y - m[5];
+            if (i > 400) {
+                before += Math.hypot(x - lastPlain, y - lastPlainY);
+                after += Math.hypot(steadyX - lastSteady, steadyY - lastSteadyY);
+            }
+            lastPlain = x;
+            lastPlainY = y;
+            lastSteady = steadyX;
+            lastSteadyY = steadyY;
+        }
+        return new double[]{before, after};
+    }
+
+    private static void videoIsSteadied() {
+        for (float focal : new float[]{13f, 26f}) {
+            double[] rear = film(false, false, focal);
+            check("rear camera is steadied, " + focal + " mm: " + rear[1] / rear[0], rear[1] < rear[0] * 0.15);
+            double[] front = film(true, false, focal);
+            check("front camera is steadied: " + front[1] / front[0], front[1] < front[0] * 0.15);
+            double[] mirrored = film(true, true, focal);
+            check("mirrored front camera is steadied: " + mirrored[1] / mirrored[0], mirrored[1] < mirrored[0] * 0.15);
+        }
+        VideoStabilizer turning = new VideoStabilizer();
+        VideoStabilizer.Optics optics = new VideoStabilizer.Optics();
+        boolean inside = true;
+        java.util.Random random = new java.util.Random(4);
+        float[] rate = new float[3];
+        for (int i = 0; i < 4000; i++) { // wild movement must never show the edge of the picture
+            for (int k = 0; k < 3; k++) rate[k] = rate[k] * 0.98f + (float) random.nextGaussian() * 0.5f;
+            turning.addGyro(i * 5_000_000L + 1, rate[0], rate[1], rate[2]);
+            if (i < 10 || i % 7 != 0) continue;
+            float[] m = turning.frame(i * 5_000_000L + 1, optics);
+            float half = 0.5f / VideoStabilizer.CROP;
+            for (int corner = 0; corner < 4; corner++) {
+                float x = (corner & 1) == 0 ? half : -half, y = (corner & 2) == 0 ? half : -half;
+                inside &= Math.abs(m[0] * x + m[1] * y + m[2]) <= 0.5f && Math.abs(m[3] * x + m[4] * y + m[5]) <= 0.5f;
+            }
+        }
+        check("the picture edge never shows", inside);
+        check("no readings, no change", java.util.Arrays.equals(new VideoStabilizer().frame(1L, optics),
+                VideoStabilizer.identity()));
+    }
+
+    /** Soft random blobs, detailed enough to recognise movement in. */
+    private static double texture(double x, double y) {
+        return 118 + 32 * Math.sin(x * 0.11 + 2 * Math.sin(y * 0.031)) + 28 * Math.sin(y * 0.093 + 1.7 * Math.sin(x * 0.043))
+                + 18 * Math.sin(x * 0.37 + y * 0.29) + 12 * Math.sin(x * 0.021 - y * 0.017);
+    }
+
+    /** Random patches blended into each other, like the light and dark things in a room. */
+    private static double scenery(double[] cells, double x, double y) {
+        int i = (int) x, j = (int) y;
+        double u = x - i, v = y - j;
+        int at = j * 64 + i;
+        return (cells[at] * (1 - u) + cells[at + 1] * u) * (1 - v) + (cells[at + 64] * (1 - u) + cells[at + 65] * u) * v;
+    }
+
+    private static void gyroIsCalibrated() {
+        double[] cells = new double[64 * 64];
+        java.util.Random random = new java.util.Random(9);
+        for (int i = 0; i < cells.length; i++) cells[i] = 30 + random.nextInt(200);
+        for (double[] truth : new double[][]{{0.012, 1, 1}, {-0.015, 1.15, 1}, {0.006, 1, -1}}) {
+            VideoStabilizer stabilizer = new VideoStabilizer();
+            VideoStabilizer.Optics optics = new VideoStabilizer.Optics();
+            optics.setLens(26f, 16f / 9f);
+            GyroCalibrator calibrator = new GyroCalibrator();
+            int w = GyroCalibrator.WIDTH, h = GyroCalibrator.HEIGHT;
+            byte[] rgba = new byte[w * h * 4];
+            int gyro = 0;
+            for (int f = 0; f < 120 && !calibrator.isReady(); f++) {
+                double t = 0.3 + f / 30.0;
+                for (; gyro * 0.005 < t + 0.06; gyro++) {
+                    double s = gyro * 0.005 - 0.0025;
+                    stabilizer.addGyro((long) (gyro * 0.005e9) + 1, (float) (0.10 * Math.cos(s * 13 + 1)),
+                            (float) (0.09 * Math.cos(s * 9)), 0f);
+                }
+                double real = t + truth[0];
+                double x = Math.tan(0.09 / 9 * Math.sin(real * 9)) * 26 / 19.47 * truth[1] * truth[2] * w;
+                double y = -Math.tan(0.10 / 13 * Math.sin(real * 13 + 1)) * 26 / 34.6 * truth[1] * h;
+                for (int j = 0, i = 0; j < h; j++) {
+                    for (int k = 0; k < w; k++, i += 4) {
+                        byte v = (byte) Math.max(0, Math.min(255, scenery(cells, (k - x) / 7 + 5, (j - y) / 7 + 5)));
+                        rgba[i] = rgba[i + 1] = rgba[i + 2] = v;
+                    }
+                }
+                calibrator.add(rgba, (long) (t * 1e9));
+            }
+            GyroCalibrator.Result found = calibrator.solve(stabilizer.copyHistory(), optics);
+            check("clock difference is found", found != null && Math.abs(found.offsetNs / 1e9 - truth[0]) < 0.002);
+            check("scale and direction are found", found != null && Math.abs(found.scaleX - truth[1] * truth[2]) < 0.08
+                    && Math.abs(found.scaleY - truth[1]) < 0.08);
+        }
+    }
+
+    private static final class Pixels implements Picture {
+        static final int W = 1024, H = 768;
+        final int[] argb = new int[W * H];
+
+        public int width() { return W; }
+        public int height() { return H; }
+        public void read(int[] into, int row, int rows) { System.arraycopy(argb, row * W, into, 0, rows * W); }
+        public void write(int[] from, int row, int rows) { System.arraycopy(from, 0, argb, row * W, rows * W); }
+
+        /** A scene seen from a slightly different place, with noise and a disc that moves on. */
+        static Pixels shot(double dx, double dy, double angle, double noise, int disc, long seed) {
+            Pixels p = new Pixels();
+            java.util.Random random = new java.util.Random(seed);
+            double c = Math.cos(angle), s = Math.sin(angle);
+            for (int y = 0; y < H; y++) {
+                for (int x = 0; x < W; x++) {
+                    double u = (x - 512) * c - (y - 384) * s + 512 + dx, v = (x - 512) * s + (y - 384) * c + 384 + dy;
+                    double t = texture(u, v);
+                    boolean inDisc = Math.hypot(u - disc, v - 400) < 60;
+                    int r = channel(inDisc ? 200 : t, noise, random), g = channel(inDisc ? 90 : t, noise, random);
+                    int b = channel(inDisc ? 40 : t, noise, random);
+                    p.argb[y * W + x] = 0xFF000000 | r << 16 | g << 8 | b;
+                }
+            }
+            return p;
+        }
+
+        static int channel(double value, double noise, java.util.Random random) {
+            return (int) Math.max(0, Math.min(255, value + (noise > 0 ? random.nextGaussian() * noise : 0) + 0.5));
+        }
+
+        /** Usual difference of the green channel in a rectangle, after matching brightness. */
+        double differs(Pixels other, int left, int top, int right, int bottom) {
+            double sum = 0, square = 0;
+            int n = 0;
+            for (int y = top; y < bottom; y++) {
+                for (int x = left; x < right; x++, n++) {
+                    double d = (argb[y * W + x] >> 8 & 0xFF) - (other.argb[y * W + x] >> 8 & 0xFF);
+                    sum += d;
+                    square += d * d;
+                }
+            }
+            return Math.sqrt(square / n - sum / n * sum / n);
+        }
+    }
+
+    private static void burstIsMerged() {
+        Pixels clean = Pixels.shot(0, 0, 0, 0, 300, 1);
+        Pixels first = Pixels.shot(0, 0, 0, 10, 300, 1);
+        Pixels merged = new Pixels();
+        try (BurstMerger merger = new BurstMerger(first, 4)) {
+            merger.add(Pixels.shot(9.4, -6.7, 0.002, 10, 360, 2));
+            merger.add(Pixels.shot(-14.2, 11.3, -0.003, 10, 420, 3));
+            merger.add(Pixels.shot(21.5, 3.1, 0.001, 10, 480, 4));
+            merger.add(Pixels.shot(2.5, -18.9, 0.0, 10, 540, 5));
+            merger.finish(merged);
+            check("all frames are used", merger.frames() == 5);
+        }
+        double before = first.differs(clean, 640, 100, 980, 700), after = merged.differs(clean, 640, 100, 980, 700);
+        check("noise is reduced: " + before + " -> " + after, after < before * 0.7);
+        // Where the disc went in later frames there must be no trace of it
+        double trace = merged.differs(clean, 380, 340, 600, 460), quiet = first.differs(clean, 380, 340, 600, 460);
+        check("no ghosts: " + trace + " / " + quiet, trace < quiet * 1.1);
     }
 
     /** A frame like the scanner gets: a code on a grey scene, turned and scaled. */

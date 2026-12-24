@@ -11,6 +11,7 @@ import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession;
 import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CameraMetadata;
+import android.hardware.camera2.CaptureFailure;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.DngCreator;
@@ -32,7 +33,11 @@ import android.view.Surface;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import id.ginkgo.cinezoom.media.MediaStoreHelper;
@@ -62,6 +67,8 @@ public class Camera2Engine {
         void onCinematicFaceDetected(boolean hasFace, float normX, float normY, float normW, float normH);
         void onPhotoShutterFired();
         void onPhotoSaved(Uri uri, boolean isRaw);
+        /** The shutter was pressed while the camera could not take a photo. */
+        void onPhotoSkipped();
         void onCameraError(String message);
         /** The camera with this ID could not be opened or configured. */
         void onCameraUnusable(String cameraId);
@@ -93,6 +100,32 @@ public class Camera2Engine {
     private CameraCaptureSession captureSession;
     private CaptureRequest.Builder previewBuilder;
 
+    /** Photos are finished one after the other; two at once could run out of memory. */
+    private static final ExecutorService photoWork = Executors.newSingleThreadExecutor(
+            work -> new Thread(work, "CineZoomPhotoProc"));
+    private static final AtomicInteger burstsInWork = new AtomicInteger();
+    private static final int MOST_BURSTS_IN_WORK = 2;
+
+    /** Frames of the burst that is being taken; camera thread only. */
+    private static final class Burst {
+        final List<byte[]> frames = new ArrayList<>();
+        final PhotoPostProcessor.PhotoMeta meta;
+        int expected;
+
+        Burst(PhotoPostProcessor.PhotoMeta meta, int expected) {
+            this.meta = meta;
+            this.expected = expected;
+        }
+    }
+
+    private Burst burst;
+    /** Frames of a burst that was given up; they may still arrive for a while. */
+    private int lateFrames = 0;
+    private long lateUntilMs = 0L;
+    private int framesToTake = 1;
+    private int lastAeState = CaptureResult.CONTROL_AE_STATE_INACTIVE;
+    private final Runnable burstTimeout = this::finishBurst;
+
     private ImageReader jpegReader;
     private ImageReader rawReader;
     private TotalCaptureResult lastStillResult;
@@ -121,6 +154,8 @@ public class Camera2Engine {
     private boolean rawEnabled = false;
     private boolean highRes48Mp = false;
     private boolean hwEisRequested = false;
+    private boolean gyroEis = false;
+    private volatile FrameTimingListener frameTiming;
     private int targetFps = 30;
     private int flashMode = AppSettings.FLASH_OFF;
     private boolean torchOn = false;
@@ -205,6 +240,25 @@ public class Camera2Engine {
     /** Keeps touch and face coordinates in step with how the front preview is drawn. */
     public void setFrontPreviewMirrored(boolean mirrored) {
         frontPreviewMirrored = mirrored;
+    }
+
+    /** Hears how every video frame was exposed; needed to match it with the gyroscope. */
+    public interface FrameTimingListener {
+        void onFrameTiming(long exposureNs, long readoutNs, float equivalentFocalMm, float zoom);
+    }
+
+    public void setFrameTimingListener(FrameTimingListener listener) {
+        frameTiming = listener;
+    }
+
+    /** Tells the camera that the app steadies the video with the gyroscope. */
+    public void setGyroEis(boolean enabled) {
+        if (camHandler == null) return;
+        camHandler.post(() -> {
+            if (gyroEis == enabled) return;
+            gyroEis = enabled;
+            scheduleRepeatingUpdate();
+        });
     }
 
     /** Supplies how far the phone has turned about its x and y axes, or null without gyroscope. */
@@ -563,13 +617,22 @@ public class Camera2Engine {
     }
 
     public void capturePhoto(int deviceRotationDeg, PhotoPostProcessor.PhotoMeta postMeta) {
-        if (camHandler == null) return;
+        if (camHandler == null) {
+            if (callback != null) callback.onPhotoSkipped();
+            return;
+        }
         camHandler.post(() -> {
             if (!photoMode || cameraDevice == null || captureSession == null || jpegReader == null || activeProfile == null) {
+                if (callback != null) callback.onPhotoSkipped();
                 return;
             }
             if (captureState != CAPTURE_STATE_IDLE) {
+                if (callback != null) callback.onPhotoSkipped();
                 return; // Precapture already in flight
+            }
+            if (burst != null) { // the next photo starts when this one has all its frames
+                camHandler.postDelayed(() -> capturePhoto(deviceRotationDeg, postMeta), 40L);
+                return;
             }
             if (tapScanning && canScanFocus()
                     && android.os.SystemClock.uptimeMillis() - tapScanStartMs < TAP_SCAN_TIMEOUT_MS) {
@@ -601,7 +664,8 @@ public class Camera2Engine {
                         && (flashMode == AppSettings.FLASH_ON || flashMode == AppSettings.FLASH_AUTO)
                         && previewBuilder != null;
 
-                if (wantFlashPrecapture) {
+                framesToTake = burstLength();
+                if (wantFlashPrecapture && framesToTake == 1) {
                     runAePrecaptureSequence();
                 } else {
                     fireStillCaptureNow();
@@ -610,6 +674,52 @@ public class Camera2Engine {
                 captureState = CAPTURE_STATE_IDLE;
                 Log.e(TAG, "capturePhoto failed", e);
                 if (callback != null) callback.onCameraError("Gagal memotret: " + e.getMessage());
+            }
+        });
+    }
+
+    /** How many frames to merge into the photo; the darker, the more they help. */
+    private int burstLength() {
+        if (!pendingPhotoMeta.multiFrame || highRes48Mp || burstsInWork.get() >= MOST_BURSTS_IN_WORK) return 1;
+        boolean flashWillFire = activeProfile.supportsFlash && (flashMode == AppSettings.FLASH_ON
+                || flashMode == AppSettings.FLASH_AUTO
+                && lastAeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED);
+        if (flashWillFire || pendingPhotoMeta.exposureNs > 250_000_000L) return 1;
+        if (pendingPhotoMeta.exposureNs > 100_000_000L) return 3;
+        return pendingPhotoMeta.iso >= 1600 ? 6 : pendingPhotoMeta.iso >= 400 ? 5 : 4;
+    }
+
+    private void addBurstFrame(byte[] jpeg) {
+        burst.frames.add(jpeg);
+        if (burst.frames.size() >= burst.expected) finishBurst();
+    }
+
+    /** Hands over what has arrived; after an error that may be fewer frames than wanted. */
+    private void finishBurst() {
+        if (camHandler != null) camHandler.removeCallbacks(burstTimeout);
+        Burst done = burst;
+        burst = null;
+        if (done == null) return;
+        lateFrames = done.expected - done.frames.size();
+        lateUntilMs = android.os.SystemClock.uptimeMillis() + 3000L;
+        if (done.frames.isEmpty()) {
+            if (callback != null) callback.onCameraError("Gagal memotret");
+            return;
+        }
+        burstsInWork.incrementAndGet();
+        develop(done.frames, done.meta.copy(), burstsInWork::decrementAndGet);
+    }
+
+    private void develop(List<byte[]> frames, PhotoPostProcessor.PhotoMeta meta, Runnable done) {
+        photoWork.execute(() -> {
+            try {
+                Uri uri = PhotoPostProcessor.processAndSave(context, frames, meta);
+                if (callback != null) callback.onPhotoSaved(uri, false);
+            } catch (Throwable ex) {
+                Log.e(TAG, "Post-process JPEG failed", ex);
+                if (callback != null) callback.onCameraError("Gagal memproses foto: " + ex.getMessage());
+            } finally {
+                if (done != null) done.run();
             }
         });
     }
@@ -679,9 +789,12 @@ public class Camera2Engine {
         }
         captureState = CAPTURE_STATE_IDLE;
         if (!photoMode || cameraDevice == null || captureSession == null || jpegReader == null || activeProfile == null) {
+            if (callback != null) callback.onPhotoSkipped();
             return;
         }
-        final boolean didFlashPrecapture = activeProfile.supportsFlash
+        final int frames = framesToTake;
+        framesToTake = 1;
+        final boolean didFlashPrecapture = frames == 1 && activeProfile.supportsFlash
                 && (flashMode == AppSettings.FLASH_ON || flashMode == AppSettings.FLASH_AUTO);
         try {
             CaptureRequest.Builder still = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
@@ -707,14 +820,46 @@ public class Camera2Engine {
             still.set(CaptureRequest.JPEG_ORIENTATION, pendingPhotoOrientation);
             still.set(CaptureRequest.JPEG_QUALITY, (byte) 98);
 
-            captureSession.capture(still.build(), new CameraCaptureSession.CaptureCallback() {
+            List<CaptureRequest> requests = new ArrayList<>();
+            requests.add(still.build());
+            if (frames > 1) {
+                // Merging removes the noise, and strong smoothing by the camera would take detail with it
+                setIfSupported(still, CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST,
+                        CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES);
+                setIfSupported(still, CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST,
+                        CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES);
+                Integer aeMode = still.get(CaptureRequest.CONTROL_AE_MODE);
+                if (aeMode != null && aeMode != CameraMetadata.CONTROL_AE_MODE_OFF) {
+                    still.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON);
+                    still.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF);
+                    // All frames alike
+                    still.set(CaptureRequest.CONTROL_AE_LOCK, true);
+                }
+                if (manualWbKelvin == null) still.set(CaptureRequest.CONTROL_AWB_LOCK, true);
+                requests.clear();
+                requests.add(still.build());
+                if (rawEnabled && rawReader != null) still.removeTarget(rawReader.getSurface());
+                while (requests.size() < frames) requests.add(still.build());
+                burst = new Burst(pendingPhotoMeta, frames);
+                camHandler.postDelayed(burstTimeout, 4000L + frames * pendingPhotoMeta.exposureNs / 1_000_000L);
+            }
+            final CaptureRequest firstRequest = requests.get(0);
+            captureSession.captureBurst(requests, new CameraCaptureSession.CaptureCallback() {
                 @Override
                 public void onCaptureStarted(CameraCaptureSession session, CaptureRequest request, long timestamp, long frameNumber) {
-                    if (callback != null) callback.onPhotoShutterFired();
+                    if (request == firstRequest && callback != null) callback.onPhotoShutterFired();
+                }
+
+                @Override
+                public void onCaptureFailed(CameraCaptureSession session, CaptureRequest request, CaptureFailure failure) {
+                    if (burst == null) return;
+                    burst.expected--;
+                    if (burst.frames.size() >= burst.expected) finishBurst();
                 }
 
                 @Override
                 public void onCaptureCompleted(CameraCaptureSession session, CaptureRequest request, TotalCaptureResult result) {
+                    if (request != firstRequest) return;
                     lastStillResult = result;
                     Integer isoVal = result.get(CaptureResult.SENSOR_SENSITIVITY);
                     Long expVal = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
@@ -858,25 +1003,23 @@ public class Camera2Engine {
                 jpegReader.setOnImageAvailableListener(reader -> {
                     Image img = null;
                     try {
-                        img = reader.acquireLatestImage();
+                        img = reader.acquireNextImage(); // every frame of a burst counts
                         if (img == null) return;
                         ByteBuffer buf = img.getPlanes()[0].getBuffer();
                         byte[] bytes = new byte[buf.remaining()];
                         buf.get(bytes);
+                        if (burst != null) {
+                            addBurstFrame(bytes);
+                            return;
+                        }
+                        if (lateFrames > 0 && android.os.SystemClock.uptimeMillis() < lateUntilMs) {
+                            lateFrames--;
+                            return;
+                        }
                         final PhotoPostProcessor.PhotoMeta metaCopy = pendingPhotoMeta != null
                                 ? pendingPhotoMeta.copy()
                                 : new PhotoPostProcessor.PhotoMeta();
-                        new Thread(() -> {
-                            try {
-                                Uri uri = PhotoPostProcessor.processAndSave(context, bytes, metaCopy);
-                                if (callback != null) callback.onPhotoSaved(uri, false);
-                            } catch (Throwable ex) {
-                                Log.e(TAG, "Post-process JPEG failed", ex);
-                                if (callback != null) {
-                                    callback.onCameraError("Gagal memproses foto: " + ex.getMessage());
-                                }
-                            }
-                        }, "CineZoomPhotoProc").start();
+                        develop(Collections.singletonList(bytes), metaCopy, null);
                     } catch (Exception e) {
                         Log.e(TAG, "Failed reading JPEG", e);
                     } finally {
@@ -1129,6 +1272,8 @@ public class Camera2Engine {
         public void onCaptureCompleted(CameraCaptureSession session, CaptureRequest request, TotalCaptureResult result) {
             processPrecaptureResult(result);
 
+            Integer aeState = result.get(CaptureResult.CONTROL_AE_STATE);
+            if (aeState != null) lastAeState = aeState;
             Integer isoVal = result.get(CaptureResult.SENSOR_SENSITIVITY);
             Long expVal = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
             Float apVal = result.get(CaptureResult.LENS_APERTURE);
@@ -1137,6 +1282,14 @@ public class Camera2Engine {
             if (apVal != null && apVal > 0f) lastMeteredAperture = apVal;
 
             processTapFocus(result);
+
+            FrameTimingListener timing = frameTiming;
+            if (timing != null && !photoMode && activeProfile != null) {
+                Long readout = result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW);
+                timing.onFrameTiming(expVal != null && expVal > 0 ? expVal : 10_000_000L,
+                        readout != null ? readout : 0L, activeProfile.equivalentFocalMm,
+                        Math.max(1f, clampZoomForProfile(activeProfile, currentZoomRatio)));
+            }
 
             if (expectingFirstFrame) {
                 expectingFirstFrame = false;
@@ -1254,6 +1407,13 @@ public class Camera2Engine {
             b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
         }
 
+        // A moving lens would undo what the gyroscope correction expects
+        boolean lensShift = photoMode || !gyroEis;
+        setIfSupported(b, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, lensShift
+                        ? CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
+                        : CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF,
+                CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION);
+
         // Semi-Pro Exposure (Manual ISO/Shutter OR Auto AE with EV compensation & Photo Flash)
         boolean useManualExposure = !activeHighSpeedSession
                 && (manualIso != null || manualShutterNs != null)
@@ -1327,6 +1487,8 @@ public class Camera2Engine {
     }
 
     private void closeCurrentCameraInternal() {
+        finishBurst(); // no more frames will come
+        lateFrames = 0;
         if (camHandler != null) {
             camHandler.removeCallbacks(precaptureTimeoutRunnable);
         }

@@ -29,6 +29,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 
 import id.ginkgo.cinezoom.segmentation.SceneSegmenter;
@@ -62,6 +63,8 @@ public class PhotoPostProcessor {
         public boolean flipFront = false;
         /** Spend more time on a better portrait blur. */
         public boolean finishing = false;
+        /** Take several frames and merge them for more detail and less noise. */
+        public boolean multiFrame = false;
         public WatermarkStyle watermarkStyle = WatermarkStyle.GINKGO;
         public float digitalCropZoom = 1.0f;
 
@@ -97,6 +100,7 @@ public class PhotoPostProcessor {
             m.isFront = this.isFront;
             m.flipFront = this.flipFront;
             m.finishing = this.finishing;
+            m.multiFrame = this.multiFrame;
             m.watermarkStyle = this.watermarkStyle;
             m.digitalCropZoom = this.digitalCropZoom;
             m.portraitBokeh = this.portraitBokeh;
@@ -121,11 +125,20 @@ public class PhotoPostProcessor {
 
     /** @return the saved photo, or null when it was kept as the first half of a double exposure. */
     public static Uri processAndSave(Context ctx, byte[] jpegBytes, PhotoMeta meta) throws Exception {
+        return processAndSave(ctx, java.util.Collections.singletonList(jpegBytes), meta);
+    }
+
+    /** @param frames one JPEG, or a burst of the same scene to merge */
+    public static Uri processAndSave(Context ctx, List<byte[]> frames, PhotoMeta meta) throws Exception {
         if (meta == null) meta = new PhotoMeta();
+        boolean burst = frames.size() > 1;
+        int reference = burst ? BurstProcessor.sharpest(frames) : 0;
+        final byte[] jpegBytes = frames.get(reference);
         boolean needsCrop = meta.photoAspectRatio != AppSettings.ASPECT_4_3;
         boolean needsDigitalZoom = meta.digitalCropZoom > 1.02f;
         boolean hasLut = meta.composedLutRgba != null && meta.composedLutRgba.length >= LutManager.ATLAS_BYTES;
-        boolean needsProcessing = meta.portraitBokeh
+        boolean needsProcessing = burst
+                || meta.portraitBokeh
                 || meta.doubleExposure != null
                 || meta.leicaFilter != AppSettings.LEICA_OFF
                 || hasLut
@@ -156,15 +169,19 @@ public class PhotoPostProcessor {
             return finalizeAndSave(ctx, jpegBytes, meta);
         }
 
-        // Cap >4096px so 48MP photos never OOM on 3GB/4GB RAM devices
+        // Up to 20 MP fits into memory; 48MP photos would not on 3GB/4GB RAM devices
         int sample = 1;
-        while ((bounds.outWidth / sample) > 4096 || (bounds.outHeight / sample) > 4096) {
+        while ((bounds.outWidth / sample) * (long) (bounds.outHeight / sample) > 20_500_000L) {
             sample *= 2;
         }
 
         Bitmap work = null;
         try {
-            work = decodeAndOrientSafely(jpegBytes, sample, exifOrientation);
+            if (burst) {
+                work = BurstProcessor.merge(frames, reference, sample);
+                if (work != null) work = orient(work, exifOrientation);
+            }
+            if (work == null) work = decodeAndOrientSafely(jpegBytes, sample, exifOrientation);
             if (work == null) {
                 return finalizeAndSave(ctx, jpegBytes, meta);
             }
@@ -290,6 +307,18 @@ public class PhotoPostProcessor {
         String name = MediaStoreHelper.timestampName(meta == null ? "IMG"
                 : meta.doubleExposure != null ? "DBL" : meta.portraitBokeh ? "PRT" : "IMG", "jpg");
         return MediaStoreHelper.savePhotoBytes(ctx, finalJpeg, name, "image/jpeg");
+    }
+
+    /** Turns a picture upright; the given one is recycled when a new one is made. */
+    private static Bitmap orient(Bitmap picture, int exifOrientation) {
+        Matrix m = buildExifMatrix(exifOrientation);
+        if (m.isIdentity()) return picture;
+        Bitmap turned = Bitmap.createBitmap(picture, 0, 0, picture.getWidth(), picture.getHeight(), m, true);
+        if (turned != picture) picture.recycle();
+        if (turned.isMutable()) return turned;
+        Bitmap editable = turned.copy(Bitmap.Config.ARGB_8888, true);
+        turned.recycle();
+        return editable;
     }
 
     private static Bitmap decodeAndOrientSafely(byte[] jpegBytes, int initialSample, int exifOrientation) {

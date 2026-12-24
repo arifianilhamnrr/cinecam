@@ -43,6 +43,7 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         void onShutterFired();
         void onFailure(String message);
         void onPhotoSaved(boolean isRaw);
+        void onPhotoSkipped();
     }
 
     private final Activity activity;
@@ -96,6 +97,14 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
     public DeviceQuirks quirks() { return quirks; }
     public CameraHealthStore health() { return health; }
     public boolean isSurfaceReady() { return surfaceReady; }
+    /** Switches the gyroscope stabilizer to what the mode and the settings ask for. */
+    public void applyGyroEis() {
+        boolean active = !state.isStillMode() && !state.isPanorama() && state.mode() != CaptureMode.SLOMO
+                && settings.getStabilizationMode() == AppSettings.STAB_GYRO_EIS;
+        gyro.setEisActive(active);
+        if (camera != null) camera.setGyroEis(gyro.isEisActive());
+    }
+
     /** How much the GL engine, rather than the camera, magnifies the picture right now. */
     public float gpuZoom() {
         if (state.isFront() || state.usesMacroLens()) return 1f;
@@ -226,6 +235,7 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         engine.setFrontPreviewMirrored(settings.isMirrorFrontPhotoEnabled());
         engine.setViewAspect(viewAspect);
         if (gyro.hasGyroscope()) engine.setMotionSource(gyro::turned);
+        engine.setFrameTimingListener(gyro::setCameraTiming);
         if (cameraSurface != null) engine.setPreviewSurface(cameraSurface);
         return engine;
     }
@@ -290,7 +300,7 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         boolean slowMo = state.mode() == CaptureMode.SLOMO;
         int stabMode = settings.getStabilizationMode();
         boolean hwEis = !still && !slowMo && !pano && stabMode == AppSettings.STAB_HW_EIS && p.supportsHardwareEis;
-        gyro.setEisActive(!still && !slowMo && !pano && stabMode == AppSettings.STAB_GYRO_EIS);
+        applyGyroEis();
         boolean bokehActive = state.isBokehMode();
         gl.setAuxLensZoomState(auxLens, plan.baseZoom(lens));
         gl.setGpuZoomForMain(gpuMain);
@@ -412,6 +422,11 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
     @Override
     public void onPhotoSaved(Uri uri, boolean isRaw) {
         mainHandler.post(() -> listener.onPhotoSaved(isRaw));
+    }
+
+    @Override
+    public void onPhotoSkipped() {
+        mainHandler.post(listener::onPhotoSkipped);
     }
 
     @Override

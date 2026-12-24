@@ -199,6 +199,14 @@ public class AppSettings implements VideoPreferences {
         prefs.edit().putBoolean("code_scan", enabled).apply();
     }
 
+    public boolean isMultiFrameEnabled() {
+        return prefs.getBoolean("multi_frame", true);
+    }
+
+    public void setMultiFrameEnabled(boolean enabled) {
+        prefs.edit().putBoolean("multi_frame", enabled).apply();
+    }
+
     public boolean isFinishingEnabled() {
         return prefs.getBoolean("finishing", false);
     }

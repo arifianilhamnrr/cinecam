@@ -100,8 +100,13 @@ public final class PhotoController {
 
     /** Capture or processing failed: nothing more will arrive. */
     public void onCameraError() {
+        stopWaiting();
+    }
+
+    /** Photos in work are still finished, just without showing it. */
+    public void stopWaiting() {
+        if (pendingFinishing > 0) view.hideProgress();
         pendingFinishing = 0;
-        view.hideProgress();
     }
 
     private void startScreenFlash() {
@@ -149,6 +154,10 @@ public final class PhotoController {
         meta.leicaWatermark = settings.isLeicaWatermarkEnabled();
         meta.watermarkStyle = settings.getWatermarkStyle();
         meta.finishing = settings.isFinishingEnabled() && meta.portraitBokeh;
+        // The light of a flash, or of the bright screen, does not last for a whole burst
+        meta.multiFrame = settings.isMultiFrameEnabled()
+                && state.mode() != id.ginkgo.cinezoom.model.CaptureMode.DOUBLE_EXPOSURE
+                && settings.getFlashMode() != AppSettings.FLASH_ON;
         meta.flipFront = OrientationMath.needsMirrorFlip(settings.isMirrorFrontPhotoEnabled(), session.quirks());
         meta.photoAspectRatio = settings.getPhotoAspectRatio();
         return meta;
@@ -161,7 +170,7 @@ public final class PhotoController {
         doubleExposure.prepare(meta);
         final int rotation = state.deviceRotation();
         meta.livePhotoTicket = livePhoto.trigger(rotation);
-        if (meta.finishing) {
+        if (meta.finishing || meta.multiFrame) {
             pendingFinishing++;
             view.showProgress("Memproses foto…");
         }

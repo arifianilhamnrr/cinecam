@@ -2,12 +2,14 @@
 
 Native Android Camera2 + OpenGL ES 2.0 camera app, built without Gradle (also directly in Termux on ARM64). It started on the **Xiaomi Redmi Note 8 (`ginkgo`)** and now adapts to the cameras of any phone with Android 11 or newer.
 
-## Features (v0.13.2)
+## Features (v0.14.0)
 - **Works with each phone's cameras:** main, ultrawide, telephoto, macro and front are recognised from their characteristics, including logical multi-cameras that reach ultrawide and tele through the zoom ratio. *Settings → Cek Kamera HP Ini* lists what every camera supports, tests them one by one and shares the report.
 - **AI portrait bokeh, offline:** people are found through their faces (also small or low in the frame), any tapped object is cut out and followed, and without people the object in the middle is chosen. Uses MediaPipe BlazeFace, Selfie Segmentation and Magic Touch on LiteRT.
 - **Finishing AI (optional):** after a Portrait photo or Cinematic video the blur is redone at higher quality from the untouched picture.
 - **Five watermark styles:** Ginkgo, Master, Cine, Galeri, Minimal. A Live Photo's clip carries the same frame as its still.
 - **Video watermarks:** Shot On, Aksi or Cine, burnt into recordings.
+- **Detail+ photos:** a burst of 3 to 6 frames is aligned and merged for less noise and more detail, without doubling what moves, then shadows are opened up. Can be turned off in the settings.
+- **Video stabilizer:** steers the picture with the gyroscope, matched to the time each frame was exposed, including rolling shutter. It calibrates itself to every phone and lens.
 - **QR code and barcode scanner:** in Photo mode a visible code gets a yellow frame and a button that opens the link, joins the WiFi, saves the contact, searches the product and so on. Links show the real site first, and codes are read on the phone. Can be turned off in the settings.
 - **Double exposure:** two shots in one photo, with the first as a ghost in the viewfinder. Average, Additive, Bright or Dark.
 - **Panorama:** sweep left or right; stitched on the phone with no extra library.

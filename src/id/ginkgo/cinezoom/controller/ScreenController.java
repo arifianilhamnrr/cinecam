@@ -103,6 +103,7 @@ public final class ScreenController implements ScreenActions, CameraSession.List
 
     public void onPause() {
         photo.cancelTimer();
+        photo.stopWaiting();
         doubleExposure.reset(); // the ghost lives in the GL engine, which goes away
         photo.endScreenFlash();
         view.clearLiveCapturing();
@@ -194,6 +195,12 @@ public final class ScreenController implements ScreenActions, CameraSession.List
             photo.onPhotoSaved();
             doubleExposure.onPhotoSaved();
         }
+    }
+
+    @Override
+    public void onPhotoSkipped() {
+        photo.onPhotoSaved(); // nothing more to wait for
+        doubleExposure.onFailure();
     }
 
     // ==================== Modes and shutter ====================
@@ -489,7 +496,7 @@ public final class ScreenController implements ScreenActions, CameraSession.List
             }
         }
         settings.setStabilizationMode(mode);
-        session.gyro().setEisActive(!state.isStillMode() && mode == AppSettings.STAB_GYRO_EIS);
+        session.applyGyroEis();
         if (session.camera() != null) session.camera().setHardwareEis(mode == AppSettings.STAB_HW_EIS);
         presenter.quickSettings();
         presenter.topBar();
