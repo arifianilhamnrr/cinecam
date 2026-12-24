@@ -34,6 +34,9 @@ public interface ScreenActions extends ProDrawerView.Listener {
     void onFpsSelected(int fps);
     void onStabilizationSelected(int mode);
 
+    void onOpenCode();
+    void onCodeDetails();
+
     void onUnlockAeAf();
     void onReleaseTapFocus();
 

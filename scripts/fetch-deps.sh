@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Downloads LiteRT (TensorFlow Lite) into libs/: Java classes plus the ARM native libraries.
+# Downloads the libraries into libs/: LiteRT (TensorFlow Lite; Java classes plus the ARM native
+# libraries) and ZXing, which reads QR codes and barcodes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -8,7 +9,11 @@ BASE=https://dl.google.com/dl/android/maven2/com/google/ai/edge/litert
 LITERT_SHA256=54b567572cb2d1295571c785198f87597809cbf22d6cb8acfeac23869041887d
 API_SHA256=6308d3789d7905d36f7aa98111295dde3e57f094f16b76794d5c41f1e1919865
 
-STAMP="libs/.litert-$VERSION"
+ZXING_VERSION=3.5.3
+ZXING_URL=https://repo1.maven.org/maven2/com/google/zxing/core/$ZXING_VERSION/core-$ZXING_VERSION.jar
+ZXING_SHA256=8d8064c1636fdaef7189dd9055c7d59950a8940a12f2293956446ec3c109fd82
+
+STAMP="libs/.litert-$VERSION-zxing-$ZXING_VERSION"
 [ -f "$STAMP" ] && exit 0
 
 rm -rf libs
@@ -23,6 +28,10 @@ fetch() {
 
 fetch litert "$LITERT_SHA256"
 fetch litert-api "$API_SHA256"
+ZXING="build-cache/zxing-core-$ZXING_VERSION.jar"
+[ -f "$ZXING" ] || curl -sSfLo "$ZXING" "$ZXING_URL"
+echo "$ZXING_SHA256  $ZXING" | sha256sum -c - >/dev/null || { rm -f "$ZXING"; echo "Checksum mismatch: zxing" >&2; exit 1; }
+cp "$ZXING" libs/zxing.jar
 # 32 and 64 bit ARM only: x86 libraries would add size that no phone needs
 unzip -q "build-cache/litert-$VERSION.aar" 'jni/arm64-v8a/*' 'jni/armeabi-v7a/*' -d libs
 touch "$STAMP"

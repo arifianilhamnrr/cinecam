@@ -11,6 +11,9 @@ if [ ! -f "$JAR" ]; then
         https://repo1.maven.org/maven2/org/robolectric/android-all/14-robolectric-10818077/android-all-14-robolectric-10818077.jar
 fi
 
+scripts/fetch-deps.sh
+JAR="$JAR:libs/zxing.jar"
+
 OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
 SRC=src/id/ginkgo/cinezoom
@@ -19,6 +22,6 @@ javac -encoding UTF-8 -nowarn -cp "$JAR" -d "$OUT" \
     $SRC/model/*.java $SRC/lut/LutManager.java \
     $SEG/MaskOps.java $SEG/ColorSegmenter.java $SEG/Region.java $SEG/FaceBox.java $SEG/BlazeFace.java \
     $SEG/ProbabilityModel.java $SEG/FaceModel.java $SEG/ObjectModel.java $SEG/SceneSegmenter.java \
-    $SRC/media/pano/PanoramaStitcher.java \
+    $SRC/media/pano/PanoramaStitcher.java $SRC/scan/*.java \
     tests/LogicTests.java
 java -cp "$OUT:$JAR" LogicTests

@@ -28,21 +28,24 @@ public final class SettingsController implements SettingsGlassSheet.Callbacks {
     private final CameraSession session;
     private final LivePhotoController livePhoto;
     private final ScreenPresenter presenter;
+    private final ScanController scanner;
     private boolean testing = false;
 
     public SettingsController(Activity activity, CameraState state, CameraScreenView view,
                               CameraSession session, LivePhotoController livePhoto,
-                              ScreenPresenter presenter) {
+                              ScreenPresenter presenter, ScanController scanner) {
         this.activity = activity;
         this.state = state;
         this.view = view;
         this.session = session;
         this.livePhoto = livePhoto;
         this.presenter = presenter;
+        this.scanner = scanner;
     }
 
     public void show() {
         livePhoto.stop();
+        scanner.stop();
         DeviceCameras cameras = state.cameras();
         String summary = cameras != null ? CapabilityReport.summary(cameras) : DeviceName.marketing();
         File crash = CrashLogger.logFile(activity);
@@ -171,6 +174,7 @@ public final class SettingsController implements SettingsGlassSheet.Callbacks {
     public void onDismissed() {
         view.removeSettings();
         livePhoto.sync();
+        scanner.sync();
         view.scheduleGlassSync();
     }
 }

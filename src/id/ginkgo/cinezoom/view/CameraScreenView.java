@@ -5,6 +5,7 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.WindowInsets;
@@ -30,6 +31,8 @@ public final class CameraScreenView extends FrameLayout {
     final SurfaceView surfaceView;
     final GridOverlayView gridOverlay;
     private final PanoramaGuideView panoramaGuide;
+    private final CodeFrameView codeFrame;
+    private final TextView codeButton;
     final FocusOverlayView focusOverlay;
     private final View shutterFlashOverlay;
     private final TextView timerCountdownView;
@@ -70,6 +73,11 @@ public final class CameraScreenView extends FrameLayout {
         addView(focusOverlay, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
+        codeFrame = new CodeFrameView(context);
+        codeFrame.setVisibility(View.GONE);
+        addView(codeFrame, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
         // 4. Shutter flash effect overlay
         shutterFlashOverlay = new View(context);
         shutterFlashOverlay.setBackgroundColor(Color.WHITE);
@@ -101,6 +109,27 @@ public final class CameraScreenView extends FrameLayout {
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
         glassSync = new GlassSync(this, settings);
 
+        // What a scanned code offers to do; sits just above the bottom deck
+        codeButton = new TextView(context);
+        codeButton.setTextSize(13f);
+        codeButton.setTextColor(Color.BLACK);
+        codeButton.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        codeButton.setSingleLine(true);
+        codeButton.setGravity(Gravity.CENTER);
+        codeButton.setPadding(Ui.dp(context, 18), Ui.dp(context, 11), Ui.dp(context, 18), Ui.dp(context, 11));
+        GradientDrawable codeBg = new GradientDrawable();
+        codeBg.setColor(0xF2FFD60A);
+        codeBg.setCornerRadius(Ui.dp(context, 22));
+        codeButton.setBackground(codeBg);
+        codeButton.setVisibility(View.GONE);
+        codeButton.setOnClickListener(v -> actions.onOpenCode());
+        codeButton.setOnLongClickListener(v -> {
+            actions.onCodeDetails();
+            return true;
+        });
+        addView(codeButton, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+
         hideLiveBadgeRunnable = () -> top.badgeLiveCapturing.animate().alpha(0f).setDuration(180)
                 .withEndAction(() -> {
                     top.badgeLiveCapturing.setVisibility(View.GONE);
@@ -120,6 +149,7 @@ public final class CameraScreenView extends FrameLayout {
         View.OnLayoutChangeListener layoutSync = (v, l, t, r, b, ol, ot, or, ob) -> syncGlass();
         top.addOnLayoutChangeListener(layoutSync);
         bottom.addOnLayoutChangeListener(layoutSync);
+        bottom.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> placeCodeButton());
         getViewTreeObserver().addOnGlobalLayoutListener(this::syncGlass);
     }
 
@@ -355,6 +385,32 @@ public final class CameraScreenView extends FrameLayout {
         bg.setCornerRadius(Ui.dp(getContext(), 14));
         badge.setBackground(bg);
         badge.setClickable(hasFirst);
+    }
+
+    /** @param corners four x, y pairs, each 0..1 of the viewfinder, or null for no code */
+    public void renderCodeFrame(float[] corners) {
+        codeFrame.setVisibility(corners != null ? View.VISIBLE : View.GONE);
+        codeFrame.setCorners(corners);
+    }
+
+    public void showCodeButton(String label) {
+        codeButton.setText(label);
+        codeButton.setMaxWidth(getWidth() - Ui.dp(getContext(), 32));
+        placeCodeButton();
+        codeButton.setVisibility(View.VISIBLE);
+        codeButton.setAlpha(0f);
+        codeButton.animate().alpha(1f).setDuration(160).start();
+        codeButton.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+    }
+
+    public void hideCodeButton() {
+        codeButton.animate().cancel();
+        codeButton.setVisibility(View.GONE);
+    }
+
+    /** Moves up with the deck when a drawer opens. */
+    private void placeCodeButton() {
+        codeButton.setTranslationY(-bottom.getHeight() - Ui.dp(getContext(), 8));
     }
 
     public void showProgress(String text) {

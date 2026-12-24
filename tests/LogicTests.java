@@ -1,3 +1,9 @@
+import com.google.zxing.BarcodeFormat;
+import com.google.zxing.MultiFormatWriter;
+import com.google.zxing.common.BitMatrix;
+
+import id.ginkgo.cinezoom.scan.CodeReader;
+import id.ginkgo.cinezoom.scan.ScannedCode;
 import android.util.Size;
 
 import java.util.ArrayList;
@@ -14,7 +20,7 @@ public final class LogicTests {
     private static int checks = 0;
     private static final List<String> failures = new ArrayList<>();
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         ginkgoKeepsItsLenses();
         flagshipWithSeparateLenses();
         logicalMultiCameraZoomsWithoutSwapping();
@@ -32,6 +38,8 @@ public final class LogicTests {
         panoramaIsStitched();
         exposuresBlend();
         tapFocusIsReleased();
+        codesAreRead();
+        codesAreUnderstood();
 
         System.out.println(checks + " checks, " + failures.size() + " failed");
         for (String f : failures) System.out.println("  FAIL " + f);
@@ -298,6 +306,119 @@ public final class LogicTests {
         check("tall screen edge is inside the stream", near(p[0], 0.5f + 0.5f * 16f / 19.5f) && near(p[1], 0.5f));
         float[] q = CoordinateMapper.fullToCrop(p[0], p[1], 9f / 19.5f, 9f / 16f);
         check("crop round trip", near(q[0], 1f) && near(q[1], 0.5f));
+    }
+
+    /** A frame like the scanner gets: a code on a grey scene, turned and scaled. */
+    private static byte[] codeFrame(String text, BarcodeFormat format, float size, float degrees, boolean inverted)
+            throws Exception {
+        boolean square = format == BarcodeFormat.QR_CODE || format == BarcodeFormat.DATA_MATRIX;
+        BitMatrix m = new MultiFormatWriter().encode(text, format, square ? 0 : 1, square ? 0 : 1);
+        int w = 720, h = 1560;
+        byte[] luma = new byte[w * h];
+        double cell = size / m.getWidth();
+        double tall = square ? size : size * 0.45;
+        double cos = Math.cos(Math.toRadians(degrees)), sin = Math.sin(Math.toRadians(degrees));
+        java.util.Random noise = new java.util.Random(1);
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                double dx = x - 330, dy = y - 700;
+                double u = dx * cos + dy * sin + size / 2, v = -dx * sin + dy * cos + tall / 2;
+                int value = 90 + (x + y) / 40;
+                double margin = size * 0.12;
+                if (u > -margin && v > -margin && u < size + margin && v < tall + margin) {
+                    boolean black = u >= 0 && v >= 0 && u < size && v < tall
+                            && m.get((int) (u / cell), square ? (int) (v / cell) : 0);
+                    value = black != inverted ? 45 : 205;
+                }
+                luma[y * w + x] = (byte) (value + noise.nextInt(17) - 8);
+            }
+        }
+        return luma;
+    }
+
+    private static CodeReader.Detection scan(byte[] frame) {
+        CodeReader reader = new CodeReader();
+        CodeReader.Detection found = null;
+        for (int i = 0; i < 8 && found == null; i++) found = reader.read(frame, 720, 1560);
+        return found;
+    }
+
+    private static boolean reads(String text, BarcodeFormat format, float size, float degrees, boolean inverted)
+            throws Exception {
+        CodeReader.Detection d = scan(codeFrame(text, format, size, degrees, inverted));
+        if (d == null || !d.text.equals(text)) return false;
+        float cx = 0f, cy = 0f;
+        for (int i = 0; i < 8; i += 2) {
+            cx += d.corners[i] * 720 / 4;
+            cy += d.corners[i + 1] * 1560 / 4;
+        }
+        return Math.hypot(cx - 330, cy - 700) < size * 0.3; // the frame sits on the code
+    }
+
+    private static void codesAreRead() throws Exception {
+        String link = "https://www.tokopedia.com/ginkgo?ref=qr";
+        for (int turn : new int[]{0, 17, 45, 90, 180, 270}) {
+            check("QR turned " + turn, reads(link, BarcodeFormat.QR_CODE, 300, turn, false));
+        }
+        check("small QR", reads(link, BarcodeFormat.QR_CODE, 110, 5, false));
+        check("large QR", reads(link, BarcodeFormat.QR_CODE, 560, 5, false));
+        check("white on black QR", reads(link, BarcodeFormat.QR_CODE, 300, 8, true));
+        check("data matrix", reads("SN-20931-A", BarcodeFormat.DATA_MATRIX, 260, 3, false));
+        for (int turn : new int[]{0, 6, 90, 180}) {
+            check("EAN turned " + turn, reads("8991002101234", BarcodeFormat.EAN_13, 420, turn, false));
+            check("Code 128 turned " + turn, reads("JNE0123456789", BarcodeFormat.CODE_128, 480, turn, false));
+        }
+        CodeReader once = new CodeReader();
+        byte[] barcode = codeFrame("8991002101234", BarcodeFormat.EAN_13, 420, 0, false);
+        check("a barcode needs two matching frames", once.read(barcode, 720, 1560) == null);
+
+        CodeReader reader = new CodeReader();
+        java.util.Random random = new java.util.Random(5);
+        boolean quiet = true;
+        for (int f = 0; f < 24; f++) { // stripes and noise, like blinds or fabric
+            byte[] scene = new byte[720 * 1560];
+            int period = 3 + random.nextInt(20);
+            for (int i = 0; i < scene.length; i++) {
+                scene[i] = (byte) (((i % 720) / period % 2 == 0 ? 60 : 180) + random.nextInt(60) - 30);
+            }
+            quiet &= reader.read(scene, 720, 1560) == null;
+        }
+        check("no codes in stripes", quiet);
+    }
+
+    private static void understands(String text, ScannedCode.Kind kind, String label) {
+        ScannedCode code = ScannedCode.of(text, BarcodeFormat.QR_CODE);
+        check(kind + " is recognised, not " + code.kind, code.kind == kind);
+        check(label + " / " + code.label, code.label.equals(label));
+    }
+
+    private static void codesAreUnderstood() {
+        understands("https://www.tokopedia.com/a?b=c", ScannedCode.Kind.LINK, "Buka tokopedia.com");
+        understands("HTTPS://S.ID/abc", ScannedCode.Kind.LINK, "Buka s.id");
+        understands("https://google.com@evil.example/login", ScannedCode.Kind.LINK, "Buka evil.example");
+        understands("https://evil.example\\@google.com/", ScannedCode.Kind.LINK, "Buka evil.example");
+        understands("https://g\u043e\u043egle.com/", ScannedCode.Kind.LINK, "Buka xn--ggle-55da.com");
+        understands("https://accounts.google.com.secure-login.verify.example/", ScannedCode.Kind.LINK,
+                "Buka …e.com.secure-login.verify.example");
+        understands("intent://scan/#Intent;package=x;end", ScannedCode.Kind.TEXT,
+                "Lihat teks: intent://scan/#Intent;package=x;e…");
+        understands("https://www.tiktok.com/@toko", ScannedCode.Kind.LINK, "Buka tiktok.com");
+        understands("s.id/menu", ScannedCode.Kind.LINK, "Buka s.id");
+        understands("javascript:alert(1)", ScannedCode.Kind.TEXT, "Lihat teks: javascript:alert(1)");
+        understands("WIFI:T:WPA;S:Kopi Kita;P:rahasia123;;", ScannedCode.Kind.WIFI, "Sambung WiFi Kopi Kita");
+        understands("BEGIN:VCARD\nVERSION:3.0\nFN:Budi Santoso\nTEL:+628123\nEND:VCARD", ScannedCode.Kind.CONTACT,
+                "Simpan kontak Budi Santoso");
+        understands("tel:+62215550100", ScannedCode.Kind.PHONE, "Telepon +62215550100");
+        understands("smsto:0812:Halo", ScannedCode.Kind.SMS, "Kirim SMS ke 0812");
+        understands("mailto:a@b.id", ScannedCode.Kind.EMAIL, "Email a@b.id");
+        understands("geo:-6.2,106.8", ScannedCode.Kind.PLACE, "Buka lokasi di peta");
+        understands("BEGIN:VEVENT\nSUMMARY:Rapat\nDTSTART:20270101T090000\nEND:VEVENT", ScannedCode.Kind.EVENT,
+                "Tambah acara Rapat");
+        understands("00020101021126180014ID.CO.QRIS.WWW5802ID5911WARUNG BUDI6007JAKARTA6304ABCD",
+                ScannedCode.Kind.PAYMENT, "QRIS · WARUNG BUDI");
+        understands("halo dunia", ScannedCode.Kind.TEXT, "Lihat teks: halo dunia");
+        check("damaged payment code", ScannedCode.of("000201599", BarcodeFormat.QR_CODE).kind == ScannedCode.Kind.TEXT);
+        check("product", ScannedCode.of("8991002101234", BarcodeFormat.EAN_13).label.equals("Cari produk 8991002101234"));
     }
 
     private static void tapFocusIsReleased() {

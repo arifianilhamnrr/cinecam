@@ -353,6 +353,11 @@ public class GlVideoEngine {
         /** Asked on the GL thread before each copy; return false while still busy. */
         boolean wantsFrame();
 
+        /** Where to put the next frame; override to reuse memory. */
+        default byte[] buffer(int size) {
+            return new byte[size];
+        }
+
         /** @param rgba bottom-up pixels as read from OpenGL */
         void onFrame(byte[] rgba);
     }
@@ -465,6 +470,7 @@ public class GlVideoEngine {
     private int ghostFbo = 0, ghostTex = 0;
     private volatile FrameTap frameTap;
     private int frameTapW = 0, frameTapH = 0;
+    private boolean frameTapZoomed = false;
     private int frameTapFbo = 0, frameTapTex = 0;
     private ByteBuffer frameTapBuf;
     private final Supplier<SceneSegmenter> segmenterSource;
@@ -957,12 +963,22 @@ public class GlVideoEngine {
 
     /** Starts or stops copying whole frames (no screen crop, no zoom) at the given size. */
     public void setFrameTap(FrameTap tap, int width, int height) {
+        setTap(tap, width, height, false);
+    }
+
+    /** Like {@link #setFrameTap}, but with the zoom of the viewfinder; never mirrored. */
+    public void setViewfinderTap(FrameTap tap, int width, int height) {
+        setTap(tap, width, height, true);
+    }
+
+    private void setTap(FrameTap tap, int width, int height, boolean zoomed) {
         if (glHandler == null) return;
         glHandler.post(() -> {
             frameTap = tap;
             if (tap != null) {
                 frameTapW = width;
                 frameTapH = height;
+                frameTapZoomed = zoomed;
             }
         });
     }
@@ -1037,13 +1053,14 @@ public class GlVideoEngine {
             setupFboTexture(frameTapFbo, frameTapTex, frameTapW, frameTapH);
         }
         float[] matrix = new float[16];
-        buildSingleMatrix(matrix, frameTapW, frameTapH, false, 1.0f, false);
+        buildSingleMatrix(matrix, frameTapW, frameTapH, false,
+                frameTapZoomed ? computeLiveMicroZoomScale() : 1.0f, false);
         captureLiveFrameToFbo(frameTapFbo, frameTapW, frameTapH, matrix);
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, frameTapFbo);
         frameTapBuf.position(0);
         GLES20.glReadPixels(0, 0, frameTapW, frameTapH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, frameTapBuf);
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
-        byte[] rgba = new byte[frameTapW * frameTapH * 4];
+        byte[] rgba = tap.buffer(frameTapW * frameTapH * 4);
         frameTapBuf.position(0);
         frameTapBuf.get(rgba);
         tap.onFrame(rgba);

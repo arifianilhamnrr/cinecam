@@ -273,6 +273,10 @@ public class SettingsGlassSheet extends FrameLayout {
                     callbacks.onMirrorFrontToggled(checked);
                 }, true);
 
+        addSwitchRow(capGroup, "Scan QR & Barcode",
+                "Di mode Photo, kode yang terlihat langsung dikenali. Diproses di HP, tanpa internet",
+                settings.isCodeScanEnabled(),
+                checked -> settings.setCodeScanEnabled(checked), true);
         addSwitchRow(capGroup, "Finishing AI (bokeh)",
                 "Proses ulang foto Portrait & video Cinematic setelah diambil. Lebih rapi, butuh waktu",
                 settings.isFinishingEnabled(),

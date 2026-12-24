@@ -191,6 +191,14 @@ public class AppSettings implements VideoPreferences {
     }
 
     /** Reprocess bokeh after the shot, at higher quality than the live preview. */
+    public boolean isCodeScanEnabled() {
+        return prefs.getBoolean("code_scan", true);
+    }
+
+    public void setCodeScanEnabled(boolean enabled) {
+        prefs.edit().putBoolean("code_scan", enabled).apply();
+    }
+
     public boolean isFinishingEnabled() {
         return prefs.getBoolean("finishing", false);
     }

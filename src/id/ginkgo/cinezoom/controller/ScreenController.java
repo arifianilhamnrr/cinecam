@@ -43,6 +43,7 @@ public final class ScreenController implements ScreenActions, CameraSession.List
     private RecordingController recording;
     private PanoramaController panorama;
     private DoubleExposureController doubleExposure;
+    private ScanController scanner;
     private SettingsController settingsSheet;
     private boolean restoringMode = false;
     /** Fixed focus lenses the user has been told about. */
@@ -66,7 +67,8 @@ public final class ScreenController implements ScreenActions, CameraSession.List
         panorama = new PanoramaController(activity, settings, state, view, session, luts);
         panorama.setOnSaved(this::refreshThumbnail);
         recording.setOnSaved(this::refreshThumbnail);
-        settingsSheet = new SettingsController(activity, state, view, session, livePhoto, presenter);
+        scanner = new ScanController(activity, settings, state, view, session);
+        settingsSheet = new SettingsController(activity, state, view, session, livePhoto, presenter, scanner);
         session.connect(bokeh, livePhoto, luts, this);
     }
 
@@ -106,6 +108,7 @@ public final class ScreenController implements ScreenActions, CameraSession.List
         panorama.stop(); // first: a sweep also sets the recording state
         recording.stopNow();
         livePhoto.stop();
+        scanner.stop();
         session.pause();
     }
 
@@ -165,6 +168,7 @@ public final class ScreenController implements ScreenActions, CameraSession.List
     @Override
     public void onCameraReconfigured() {
         presenter.all();
+        scanner.sync();
     }
 
     @Override
@@ -244,6 +248,7 @@ public final class ScreenController implements ScreenActions, CameraSession.List
                 || ((previous == CaptureMode.TIMELAPSE) != (mode == CaptureMode.TIMELAPSE)
                         && settings.getVideoResolution() == AppSettings.RES_4K);
         if (restoringMode) return; // no pipeline yet; opening it will use this mode
+        scanner.sync();
         if (needReopen) {
             session.reopen();
         } else {
@@ -411,6 +416,16 @@ public final class ScreenController implements ScreenActions, CameraSession.List
     @Override
     public void onDoubleExposureReset() {
         doubleExposure.reset();
+    }
+
+    @Override
+    public void onOpenCode() {
+        scanner.openCurrent();
+    }
+
+    @Override
+    public void onCodeDetails() {
+        scanner.showCurrentDetails();
     }
 
     @Override
