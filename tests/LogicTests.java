@@ -381,39 +381,137 @@ public final class LogicTests {
             }
         }
         check("the picture edge never shows", inside);
+        // Measured on a phone: a 4.7 mm lens going from far away to a hand magnifies by almost two percent
+        double grows = VideoStabilizer.Optics.breathing(4.74f, 3.5f) / VideoStabilizer.Optics.breathing(4.74f, 0f);
+        check("focusing near magnifies: " + grows, grows > 1.014 && grows < 1.02);
         check("no readings, no change", java.util.Arrays.equals(new VideoStabilizer().frame(1L, optics),
                 VideoStabilizer.identity()));
     }
 
-    private static final int AF_IDLE = FocusKeeper.INACTIVE, AF_SCAN = FocusKeeper.SEARCHING, AF_OK = FocusKeeper.FOCUSED;
+    /** A camera's autofocus: how it behaves differs a lot between phones. */
+    private static final class FakeLens {
+        final boolean noticesChanges;
+        double at = 0, goal = 0, subject = 0;
+        boolean single, locked, searching;
+        int state = FocusKeeper.FOCUSED;
+        long started = -1, noticeAt = -1;
+        double travelled = 0;
+
+        FakeLens(boolean noticesChanges) {
+            this.noticesChanges = noticesChanges;
+        }
+
+        void moveSubject(double diopters, long now) {
+            subject = diopters;
+            noticeAt = now + 150;
+        }
+
+        void obey(FocusKeeper.Action action, long now) {
+            if (action == FocusKeeper.Action.RELEASE) {
+                single = locked = searching = false;
+                state = FocusKeeper.FOCUSED; // still believes in the old place
+                noticeAt = now + 150;
+            } else if (action == FocusKeeper.Action.FORCE) {
+                single = true;
+                locked = false;
+                searching = true;
+                state = 3;
+            } else if (action == FocusKeeper.Action.FINISH) {
+                single = true;
+                if (!searching) {
+                    locked = true;
+                    state = FocusKeeper.LOCKED_SHARP;
+                }
+            }
+        }
+
+        void frame(long now) {
+            if (locked) return;
+            boolean offTarget = Math.abs(at - subject) > 0.05;
+            if (!searching && !single && offTarget && noticesChanges && now >= noticeAt) {
+                searching = true;
+                state = FocusKeeper.SEARCHING;
+            }
+            double before = at;
+            if (searching) {
+                at += Math.max(-0.35, Math.min(0.35, subject - at));
+                if (Math.abs(at - subject) < 0.05) {
+                    searching = false;
+                    state = single ? FocusKeeper.LOCKED_SHARP : FocusKeeper.FOCUSED;
+                    locked = single;
+                }
+            } else if (!single) {
+                at = subject * 0 + at + 0.15 * Math.sin(now * 0.03); // fidgets while it is free
+            }
+            travelled += Math.abs(at - before);
+        }
+    }
+
+    /** Fills a tiny picture; {@code hand} puts something bright into its middle. */
+    private static byte[] smallPicture(boolean hand, double wobble) {
+        byte[] small = new byte[SceneWatch.SMALL_W * SceneWatch.SMALL_H * 4];
+        for (int y = 0, i = 0; y < SceneWatch.SMALL_H; y++) {
+            for (int x = 0; x < SceneWatch.SMALL_W; x++, i += 4) {
+                boolean in = hand && Math.abs(x - 14 - wobble) < 8 && Math.abs(y - 26) < 14;
+                small[i] = small[i + 1] = small[i + 2] = (byte) (in ? 190 : 60 + (x * 7 + y * 5) % 40);
+            }
+        }
+        return small;
+    }
 
     private static void focusStaysCalm() {
+        byte[] patch = new byte[SceneWatch.PATCH * SceneWatch.PATCH * 4];
+        java.util.Random random = new java.util.Random(3);
+        random.nextBytes(patch);
+        for (boolean notices : new boolean[]{true, false}) {
+            FakeLens lens = new FakeLens(notices);
+            SceneWatch scene = new SceneWatch();
+            FocusKeeper keeper = new FocusKeeper();
+            double[] still = new double[1];
+            long arrived = -1;
+            boolean[] hand = {false};
+            double idleTravel = 0;
+            for (long t = 0; t < 40_000; t += 33) {
+                if (t / 33 == 10_000 / 33) { // a hand comes into the picture and stops after 0.3 s
+                    idleTravel = lens.travelled;
+                    lens.moveSubject(3.5, t);
+                    hand[0] = true;
+                }
+                double wobble = t >= 10_000 && t < 10_300 ? (10_300 - t) / 30.0 : 0;
+                if (t / 33 % 3 == 0) scene.add(smallPicture(hand[0], wobble), patch, true);
+                lens.frame(t);
+                lens.obey(keeper.step(lens.state, false, 0.02f, 0.1f, scene, t), t);
+                if (hand[0] && arrived < 0 && keeper.isHolding() && Math.abs(lens.at - 3.5) < 0.2) {
+                    arrived = t;
+                    still[0] = lens.travelled;
+                }
+            }
+            String who = notices ? "attentive camera" : "sleepy camera";
+            check(who + " fidgets only at the start: " + idleTravel, idleTravel < 2);
+            check(who + " focuses on what comes in after " + (arrived - 10_000) + " ms", arrived > 0 && arrived < 11_300);
+            check(who + " then stands still", arrived > 0 && lens.travelled - still[0] < 0.01);
+        }
+
         SceneWatch scene = new SceneWatch();
+        for (int i = 0; i < 5; i++) scene.add(smallPicture(false, 0), patch, true);
+        check("a quiet scene is settled", scene.isSettled() && !scene.hasChanged());
+        scene.begin();
+        for (int i = 0; i < 4; i++) scene.add(smallPicture(false, 0), patch, true);
+        for (int i = 0; i < 2; i++) scene.add(smallPicture(true, 0), patch, true);
+        float[] place = scene.placeOfChange();
+        check("knows where something came in: " + place[0] + ", " + place[1], scene.hasPlaceOfChange()
+                && Math.abs(place[0] - 0.4f) < 0.1f && Math.abs(place[1] - 0.6f) < 0.1f);
+
         FocusKeeper keeper = new FocusKeeper();
-        // An autofocus that starts a needless search every second, for a minute
-        int holds = 0, releases = 0, moving = 0;
-        for (int t = 0; t < 60_000; t += 33) {
-            int state = keeper.isHolding() ? 4 : t % 1000 < 350 ? AF_SCAN : AF_OK;
-            if (state == AF_SCAN) moving++;
-            FocusKeeper.Action a = keeper.step(state, false, 0.02f, 0.1f, scene, true, t);
-            if (a == FocusKeeper.Action.HOLD) holds++;
-            if (a == FocusKeeper.Action.RELEASE) releases++;
-        }
-        check("restless autofocus is stopped once", holds == 1 && releases == 0 && moving < 40);
-        check("turning the phone searches again",
-                keeper.step(4, false, 0.4f, 0f, scene, true, 61_000) == FocusKeeper.Action.RELEASE);
-        check("not held while searching", keeper.step(AF_SCAN, false, 0f, 0f, scene, true, 61_500) == FocusKeeper.Action.NONE);
-        check("a lock waits for the search", keeper.step(AF_SCAN, true, 0f, 0f, scene, true, 61_600) == FocusKeeper.Action.NONE
-                && keeper.step(AF_OK, true, 0f, 0f, scene, true, 61_700) == FocusKeeper.Action.HOLD);
-        check("a lock ignores movement", keeper.step(4, true, 2f, 3f, scene, true, 70_000) == FocusKeeper.Action.NONE);
-        FocusKeeper dark = new FocusKeeper();
-        int tries = 0;
-        for (int t = 0; t < 30_000; t += 33) {
-            FocusKeeper.Action a = dark.step(dark.isHolding() ? 5 : FocusKeeper.UNFOCUSED, false, 0f, 0f, scene, false, t);
-            if (a == FocusKeeper.Action.RELEASE) tries++;
-        }
-        check("tries again now and then when nothing is found: " + tries, tries >= 2 && tries <= 4);
-        check("idle is left alone", new FocusKeeper().step(AF_IDLE, false, 0f, 0f, scene, false, 9_000) == FocusKeeper.Action.NONE);
+        check("a lock waits for the search", keeper.step(FocusKeeper.SEARCHING, true, 0f, 0f, new SceneWatch(), 100)
+                == FocusKeeper.Action.NONE);
+        check("and then holds", keeper.step(FocusKeeper.FOCUSED, true, 0f, 0f, new SceneWatch(), 200)
+                == FocusKeeper.Action.FINISH);
+        keeper.step(FocusKeeper.LOCKED_SHARP, true, 0f, 0f, new SceneWatch(), 233);
+        check("a lock ignores movement", keeper.isHolding() && keeper.step(4, true, 2f, 3f, scene, 9_000)
+                == FocusKeeper.Action.NONE);
+        check("turning the phone searches again", keeper.step(4, false, 0.4f, 0f, new SceneWatch(), 9_100)
+                == FocusKeeper.Action.RELEASE);
     }
 
     /** Soft random blobs, detailed enough to recognise movement in. */

@@ -479,7 +479,7 @@ public class GlVideoEngine {
     private FrameTap frameTapDrawn;
 
     // Small copies for noticing scene changes: the whole picture above, a piece of its middle below
-    private static final long SCENE_INTERVAL_MS = 180L;
+    private static final long SCENE_INTERVAL_MS = 95L;
     private volatile SceneListener sceneListener;
     private int sceneFbo = 0, sceneTex = 0, patchFbo = 0, patchTex = 0;
     private ByteBuffer sceneBuf;

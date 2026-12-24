@@ -20,10 +20,18 @@ public final class SceneWatch {
     private static final double NOISE = 90;
     /** Below this a scene has too little detail to judge focus by it. */
     private static final float PLAIN = 0.06f;
-    private static final int SOFT_SAMPLES = 4;
+    private static final int SOFT_SAMPLES = 6;
     private static final int LEARNING_SAMPLES = 3;
 
+    /** Change from one sample to the next while something is still moving. */
+    private static final float MOVING_SCENE = 0.035f;
+    private static final float MOVING_AREA = 0.16f;
+
     private float[] areas;
+    private float[] previous;
+    private int settledInRow = 0;
+    private float changeX = 0.5f;
+    private float changeY = 0.5f;
     private float sharpness;
     private int samples = 0;
     private int differentInRow = 0;
@@ -49,6 +57,11 @@ public final class SceneWatch {
     public synchronized void add(byte[] small, byte[] patch, boolean still) {
         float[] now = areasOf(small);
         float sharp = sharpnessOf(patch);
+        if (previous != null) {
+            boolean moving = average(now, previous) > MOVING_SCENE || most(now, previous) > MOVING_AREA;
+            settledInRow = moving ? 0 : settledInRow + 1;
+        }
+        previous = now;
         if (samples < LEARNING_SAMPLES) {
             if (areas == null) areas = now;
             for (int i = 0; i < now.length; i++) areas[i] += (now[i] - areas[i]) / (samples + 1);
@@ -56,27 +69,56 @@ public final class SceneWatch {
             samples++;
             return;
         }
-        float sum = 0f;
-        float most = 0f;
-        for (int i = 0; i < now.length; i++) {
-            float d = Math.abs(now[i] - areas[i]);
-            sum += d;
-            most = Math.max(most, d);
-        }
-        boolean different = sum / now.length > OTHER_SCENE || most > OTHER_AREA;
+        boolean different = average(now, areas) > OTHER_SCENE || most(now, areas) > OTHER_AREA;
         differentInRow = different ? differentInRow + 1 : 0;
+        if (different) locateChange(now);
         if (still) softInRow = sharpness > PLAIN && sharp < sharpness * SOFT ? softInRow + 1 : 0;
         if (differentInRow >= 2) changed = true;
         if (softInRow >= SOFT_SAMPLES) soft = true;
+    }
+
+    private static float average(float[] a, float[] b) {
+        float sum = 0f;
+        for (int i = 0; i < a.length; i++) sum += Math.abs(a[i] - b[i]);
+        return sum / a.length;
+    }
+
+    private static float most(float[] a, float[] b) {
+        float most = 0f;
+        for (int i = 0; i < a.length; i++) most = Math.max(most, Math.abs(a[i] - b[i]));
+        return most;
+    }
+
+    /** Middle of what is different, which is where the eye goes as well. */
+    private void locateChange(float[] now) {
+        float x = 0f, y = 0f, total = 0f;
+        for (int i = 0; i < now.length; i++) {
+            float d = now[i] - areas[i];
+            x += d * d * (i % COLUMNS + 0.5f) / COLUMNS;
+            y += d * d * (i / COLUMNS + 0.5f) / ROWS;
+            total += d * d;
+        }
+        changeX = x / total;
+        changeY = 1f - y / total; // samples start at the bottom
+    }
+
+    /** True once nothing moves any more, so that a search can arrive somewhere. */
+    public synchronized boolean isSettled() {
+        return settledInRow >= 2;
+    }
+
+    /** Where the change happened, 0..1 of the upright camera picture from the top left. */
+    public synchronized float[] placeOfChange() {
+        return new float[]{changeX, changeY};
     }
 
     public synchronized boolean hasChanged() {
         return changed || soft;
     }
 
-    /** True when it was softness, not another scene, that was noticed. */
-    public synchronized boolean becameSoft() {
-        return soft;
+    /** True when something moved or came in, false when the picture only became soft. */
+    public synchronized boolean hasPlaceOfChange() {
+        return changed;
     }
 
     /** Brightness by area relative to the whole, so that exposure changes do not matter. */

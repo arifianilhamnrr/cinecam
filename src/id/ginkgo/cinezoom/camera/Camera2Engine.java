@@ -187,6 +187,10 @@ public class Camera2Engine {
     private final SceneWatch sceneWatch = new SceneWatch();
     private float[] holdOrientation;
     private float holdLight = Float.NaN;
+    private MeteringRectangle[] changeRegions;
+    /** First frame that knows about the last order to autofocus. */
+    private long focusOrderFrame = 0L;
+    private long focusOrderMs = 0L;
 
     // Semi-Pro manual controls (null / <=0 means AUTO)
     private Integer manualIso = null;
@@ -253,6 +257,9 @@ public class Camera2Engine {
     /** Hears how every video frame was exposed; needed to match it with the gyroscope. */
     public interface FrameTimingListener {
         void onFrameTiming(long exposureNs, long readoutNs, float equivalentFocalMm, float zoom);
+
+        /** Where the lens stood for a frame; see GyroStabilizer. */
+        void onFrameFocus(long timestampNs, float focalMm, float diopters, boolean calibrated);
     }
 
     public void setFrameTimingListener(FrameTimingListener listener) {
@@ -437,7 +444,7 @@ public class Camera2Engine {
         if (camHandler == null) return;
         camHandler.post(() -> {
             manualFocusDiopters = diopters;
-            if (diopters != null) forgetTapFocus();
+            forgetTapFocus();
             scheduleRepeatingUpdate();
         });
     }
@@ -605,36 +612,105 @@ public class Camera2Engine {
         return (float) Math.hypot(at[0] - orientation[0], at[1] - orientation[1]);
     }
 
-    /** Holds the lens while continuous autofocus has nothing useful to do. */
+    /** Lets the {@link FocusKeeper} decide when the lens may move, and carries it out. */
     private void keepFocusSteady(TotalCaptureResult result) {
+        if (activeProfile == null || tapActive || manualFocusDiopters != null || activeHighSpeedSession
+                || activeProfile.minFocusDistance <= 0f || burst != null) {
+            return;
+        }
         Integer mode = result.get(CaptureResult.CONTROL_AF_MODE);
         Integer state = result.get(CaptureResult.CONTROL_AF_STATE);
-        boolean continuous = mode != null && (mode == CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-                || mode == CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
-        if (tapActive || manualFocusDiopters != null || !continuous || state == null || activeHighSpeedSession
-                || activeProfile.minFocusDistance <= 0f || burst != null) {
+        if (focusOrderFrame == Long.MAX_VALUE
+                && android.os.SystemClock.uptimeMillis() - focusOrderMs > 1000L) {
+            focusOrderFrame = 0L; // the order got lost
+        }
+        // Frames from before the last change of mode say nothing about it
+        if (mode == null || state == null || mode != wantedAfMode()
+                || result.getFrameNumber() < focusOrderFrame) {
             return;
         }
         long now = android.os.SystemClock.uptimeMillis();
         float light = lightLevel();
-        // Exposure may still be settling when the lens is
         if (Float.isNaN(holdLight)) holdLight = light;
+        boolean wasHolding = focusKeeper.isHolding();
         FocusKeeper.Action action = focusKeeper.step(state, aeAfLocked, turnedSince(holdOrientation),
-                light - holdLight, sceneWatch, !photoMode, now);
+                light - holdLight, sceneWatch, now);
+        if (!wasHolding && focusKeeper.isHolding()) {
+            holdOrientation = motionSource != null ? motionSource.get() : null;
+            holdLight = light;
+        }
         if (action == FocusKeeper.Action.NONE) return;
         try {
-            if (action == FocusKeeper.Action.HOLD) {
-                sceneWatch.begin();
-                holdOrientation = motionSource != null ? motionSource.get() : null;
-                holdLight = light;
-                sendAfTrigger(CameraMetadata.CONTROL_AF_TRIGGER_START, null);
-            } else {
-                Log.i(TAG, "Focus searches again, " + (sceneWatch.hasChanged() ? "the picture changed" : "the phone moved"));
-                sendAfTrigger(CameraMetadata.CONTROL_AF_TRIGGER_CANCEL, null);
+            switch (action) {
+                case FINISH:
+                    sendAfTrigger(CameraMetadata.CONTROL_AF_TRIGGER_START, focusOrdered);
+                    break;
+                case FORCE:
+                    sendAfTrigger(CameraMetadata.CONTROL_AF_TRIGGER_CANCEL, null);
+                    applyRepeatingNow(); // AUTO mode
+                    sendAfTrigger(CameraMetadata.CONTROL_AF_TRIGGER_START, focusOrdered);
+                    break;
+                default: // RELEASE
+                    changeRegions = sceneWatch.hasPlaceOfChange() ? regionAround(sceneWatch.placeOfChange()) : null;
+                    sendAfTrigger(CameraMetadata.CONTROL_AF_TRIGGER_CANCEL, focusOrdered);
+                    applyRepeatingNow(); // following again, at the place of the change
+                    break;
             }
+            focusOrderFrame = Long.MAX_VALUE; // until the order has reached the camera
+            focusOrderMs = now;
         } catch (Exception e) {
             Log.w(TAG, "Steady focus failed", e);
         }
+    }
+
+    private long lastFocusReport = 0L;
+
+    private void reportFocus(CaptureResult result) {
+        FrameTimingListener timing = frameTiming;
+        if (timing == null || photoMode || activeProfile == null || activeProfile.minFocusDistance <= 0f) return;
+        Long time = result.get(CaptureResult.SENSOR_TIMESTAMP);
+        Float diopters = result.get(CaptureResult.LENS_FOCUS_DISTANCE);
+        if (time == null || diopters == null || time <= lastFocusReport) return;
+        lastFocusReport = time;
+        Integer quality = activeChars != null
+                ? activeChars.get(CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION) : null;
+        timing.onFrameFocus(time, activeProfile.focalLength, diopters, quality != null
+                && quality != CameraMetadata.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_UNCALIBRATED);
+    }
+
+    private final CameraCaptureSession.CaptureCallback focusOrdered = new CameraCaptureSession.CaptureCallback() {
+        @Override
+        public void onCaptureCompleted(CameraCaptureSession session, CaptureRequest request, TotalCaptureResult result) {
+            focusOrderFrame = result.getFrameNumber();
+        }
+    };
+
+    private int wantedAfMode() {
+        if (tapActive && canScanFocus() || focusKeeper.isForced() && canScanFocus()) {
+            return CameraMetadata.CONTROL_AF_MODE_AUTO;
+        }
+        // The video variant is slow on purpose; with a single search per scene there is no need for that
+        boolean quick = photoMode || !activeHighSpeedSession && supports(
+                CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+        return quick ? CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE : CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO;
+    }
+
+    /** A quarter of the picture around a place, drawn a little to the middle, where subjects are. */
+    private MeteringRectangle[] regionAround(float[] place) {
+        Rect full = activeChars != null ? activeChars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) : null;
+        if (full == null || isFront(activeProfile)) return null;
+        float x = Math.max(0.25f, Math.min(0.75f, 0.5f + (place[0] - 0.5f) * 0.75f));
+        float y = Math.max(0.25f, Math.min(0.75f, 0.5f + (place[1] - 0.5f) * 0.75f));
+        float[] upright = CoordinateMapper.cropToFull(x, y, streamAspect, uprightAspect(full));
+        float[] sensor = CoordinateMapper.previewToSensor(upright[0], upright[1],
+                activeProfile.sensorOrientation, isMirrored(activeProfile));
+        Rect area = activeProfile.supportsZoomRatio ? full : zoomCrop(full);
+        int halfW = area.width() / 8, halfH = area.height() / 8;
+        int cx = area.left + (int) (sensor[0] * area.width());
+        int cy = area.top + (int) (sensor[1] * area.height());
+        return new MeteringRectangle[]{new MeteringRectangle(new Rect(Math.max(area.left, cx - halfW),
+                Math.max(area.top, cy - halfH), Math.min(area.right, cx + halfW),
+                Math.min(area.bottom, cy + halfH)), 900)};
     }
 
     /** Receives small copies of the picture to notice when the scene changes. */
@@ -663,6 +739,8 @@ public class Camera2Engine {
     private void forgetTapFocus() {
         focusKeeper.reset(android.os.SystemClock.uptimeMillis());
         holdLight = Float.NaN;
+        changeRegions = null;
+        focusOrderFrame = 0L;
         tapActive = false;
         tapScanning = false;
         lockAfterFocus = false;
@@ -1318,6 +1396,7 @@ public class Camera2Engine {
     private final CameraCaptureSession.CaptureCallback repeatingCallback = new CameraCaptureSession.CaptureCallback() {
         @Override
         public void onCaptureProgressed(CameraCaptureSession session, CaptureRequest request, CaptureResult partialResult) {
+            reportFocus(partialResult); // the sooner the better, the picture is on its way
             processPrecaptureResult(partialResult);
         }
 
@@ -1335,8 +1414,9 @@ public class Camera2Engine {
             if (apVal != null && apVal > 0f) lastMeteredAperture = apVal;
 
             processTapFocus(result);
-            if (activeProfile != null) keepFocusSteady(result);
+            keepFocusSteady(result);
 
+            reportFocus(result);
             FrameTimingListener timing = frameTiming;
             if (timing != null && !photoMode && activeProfile != null) {
                 Long readout = result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW);
@@ -1529,14 +1609,12 @@ public class Camera2Engine {
             float d = Math.max(0f, Math.min(activeProfile.minFocusDistance, manualFocusDiopters));
             b.set(CaptureRequest.LENS_FOCUS_DISTANCE, d);
         } else {
-            boolean hold = tapActive && canScanFocus();
-            b.set(CaptureRequest.CONTROL_AF_MODE, hold ? CameraMetadata.CONTROL_AF_MODE_AUTO
-                    : photoMode ? CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-                    : CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
+            b.set(CaptureRequest.CONTROL_AF_MODE, wantedAfMode());
         }
         // Set even without a tap, or the builder would keep the last point forever
         MeteringRectangle[] regions = focusRegions != null ? focusRegions : WHOLE_PICTURE;
-        if (hasRegions(CameraCharacteristics.CONTROL_MAX_REGIONS_AF)) b.set(CaptureRequest.CONTROL_AF_REGIONS, regions);
+        if (hasRegions(CameraCharacteristics.CONTROL_MAX_REGIONS_AF)) b.set(CaptureRequest.CONTROL_AF_REGIONS,
+                focusRegions == null && changeRegions != null ? changeRegions : regions);
         if (hasRegions(CameraCharacteristics.CONTROL_MAX_REGIONS_AE)) b.set(CaptureRequest.CONTROL_AE_REGIONS, regions);
     }
 

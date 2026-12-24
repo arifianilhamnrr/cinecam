@@ -1,94 +1,151 @@
 package id.ginkgo.cinezoom.model;
 
 /**
- * Keeps continuous autofocus from twitching. Left alone it goes on searching although the
- * picture is sharp, and every search visibly pumps the picture. So the lens is held once it is
- * focused, and let go when the scene really changes.
+ * Runs autofocus so that it neither twitches nor sleeps. The lens is held while the scene stays
+ * the same. When the scene changes there is one search, and the lens is held again as soon as
+ * that search arrives, without the back and forth of a camera left to itself.
  */
 public final class FocusKeeper {
-    public enum Action { NONE, HOLD, RELEASE }
+    public enum Action {
+        NONE,
+        /** End the running search at its goal and hold the lens there. */
+        FINISH,
+        /** Start one complete search; the camera did not begin by itself. */
+        FORCE,
+        /** Let the lens follow the scene again. */
+        RELEASE
+    }
+
+    private enum Phase { FOLLOWING, FINISHING, FORCED, HELD }
 
     /** What autofocus reports, from CaptureResult.CONTROL_AF_STATE. */
     public static final int INACTIVE = 0;
     public static final int SEARCHING = 1;
     public static final int FOCUSED = 2;
+    public static final int LOCKED_SHARP = 4;
+    public static final int LOCKED_SOFT = 5;
     public static final int UNFOCUSED = 6;
 
-    private static final long CALM_PHOTO_MS = 450L;
-    private static final long CALM_VIDEO_MS = 700L;
-    /** A camera that finds nothing would go back and forth forever. */
-    private static final long GIVE_UP_MS = 3500L;
+    /** A camera that has noticed the change itself starts within this time. */
+    private static final long OWN_START_MS = 250L;
+    private static final long LONGEST_WAIT_MS = 2500L;
+    private static final long CALM_MS = 150L;
+    private static final long CALM_WHILE_MOVING_MS = 700L;
+    private static final long FINISH_TIMEOUT_MS = 1500L;
+    private static final long FORCED_TIMEOUT_MS = 2500L;
     private static final long TRY_AGAIN_MS = 6000L;
-    private static final long SEARCH_AFTER_BLUR_MS = 2500L;
     private static final float TURNED_RADIANS = 0.17f;
     private static final float LIGHT_STOPS = 1.3f;
-    private static final int RESTLESS = 3;
 
-    private boolean holding = false;
-    private boolean sharp = false;
-    private long since = 0L;        // start of holding, or of searching
+    private Phase phase = Phase.FOLLOWING;
+    private long since = 0L;
     private long calmSince = -1L;
-    private int searches = 0;
-    private int lastState = -1;
-    private boolean afterBlur = false;
+    private boolean sharp = false;
+    private boolean searched = false;
+    private boolean mustSearch = false;
+    private boolean forced = false;
 
     /** Autofocus is free again, for example with a new lens or after tapping. */
     public void reset(long nowMs) {
-        holding = false;
+        enter(Phase.FOLLOWING, nowMs);
+        searched = false;
+        mustSearch = false;
+        forced = false;
+    }
+
+    private void enter(Phase next, long nowMs) {
+        phase = next;
         since = nowMs;
         calmSince = -1L;
-        searches = 0;
-        lastState = -1;
-        afterBlur = false;
     }
 
     public boolean isHolding() {
-        return holding;
+        return phase == Phase.HELD;
+    }
+
+    /** True while the camera runs, or stands after, a complete search instead of following. */
+    public boolean isForced() {
+        return forced;
     }
 
     /**
      * Decides after every frame.
      *
-     * @param state    what autofocus reports
+     * @param state    what autofocus reports for this frame
      * @param locked   the user or the mode wants focus fixed
      * @param turned   rotation of the phone since holding began in radians, NaN when unknown
      * @param light    change of light since then in stops
      * @param scene    what the picture itself says
-     * @param video    be calmer, a search would be recorded
      */
-    public Action step(int state, boolean locked, float turned, float light, SceneWatch scene,
-                       boolean video, long nowMs) {
-        if (holding) {
-            if (locked) return Action.NONE;
-            boolean other = scene.hasChanged() || turned > TURNED_RADIANS || Math.abs(light) > LIGHT_STOPS;
-            boolean retry = !sharp && nowMs - since > TRY_AGAIN_MS;
-            if (!other && !retry) return Action.NONE;
-            boolean blur = scene.becameSoft();
-            reset(nowMs);
-            afterBlur = blur;
-            return Action.RELEASE;
+    public Action step(int state, boolean locked, float turned, float light, SceneWatch scene, long nowMs) {
+        long time = nowMs - since;
+        switch (phase) {
+            case HELD:
+                return held(locked, turned, light, scene, time, nowMs);
+            case FINISHING:
+                if (state == LOCKED_SOFT && !forced) return force(nowMs);
+                if (state == LOCKED_SHARP || state == LOCKED_SOFT || time > FINISH_TIMEOUT_MS) {
+                    hold(state != LOCKED_SOFT, scene, nowMs);
+                }
+                return Action.NONE;
+            case FORCED:
+                if (state == LOCKED_SHARP || state == LOCKED_SOFT || time > FORCED_TIMEOUT_MS) {
+                    hold(state == LOCKED_SHARP, scene, nowMs);
+                }
+                return Action.NONE;
+            default:
+                return following(state, locked, scene, time, nowMs);
         }
+    }
 
-        if (state == SEARCHING && lastState != SEARCHING) searches++;
-        if (state == FOCUSED) {
-            if (calmSince < 0L) calmSince = nowMs;
-        } else {
+    private Action held(boolean locked, float turned, float light, SceneWatch scene, long time, long nowMs) {
+        if (locked) return Action.NONE;
+        boolean other = scene.hasChanged() || turned > TURNED_RADIANS || Math.abs(light) > LIGHT_STOPS;
+        if (!other && (sharp || time < TRY_AGAIN_MS)) return Action.NONE;
+        reset(nowMs);
+        mustSearch = true;
+        return Action.RELEASE;
+    }
+
+    private Action following(int state, boolean locked, SceneWatch scene, long time, long nowMs) {
+        boolean settled = scene.isSettled();
+        if (state == SEARCHING) searched = true;
+        if (state != FOCUSED) {
             calmSince = -1L;
+        } else if (calmSince < 0L) {
+            calmSince = nowMs;
         }
-        lastState = state;
+        // "Focused" without having searched only means that the camera has not noticed yet
+        if (mustSearch && !searched) {
+            boolean due = time > OWN_START_MS && settled || time > LONGEST_WAIT_MS;
+            return due ? force(nowMs) : Action.NONE;
+        }
+        if (state == SEARCHING) {
+            // While things still move the camera should keep following them
+            return settled && !locked || time > LONGEST_WAIT_MS ? finish(nowMs) : Action.NONE;
+        }
+        if (state == FOCUSED) {
+            long calm = nowMs - calmSince;
+            return locked || calm >= (settled ? CALM_MS : CALM_WHILE_MOVING_MS) ? finish(nowMs) : Action.NONE;
+        }
+        if (state == UNFOCUSED && (settled || time > LONGEST_WAIT_MS)) return force(nowMs);
+        return Action.NONE;
+    }
 
-        boolean calm = calmSince >= 0L && nowMs - calmSince >= (video ? CALM_VIDEO_MS : CALM_PHOTO_MS);
-        boolean restless = state == FOCUSED && searches >= RESTLESS;
-        // Autofocus that calls a soft picture sharp has to search at least once
-        if (afterBlur && searches == 0 && nowMs - since < SEARCH_AFTER_BLUR_MS) return Action.NONE;
-        long searching = nowMs - since;
-        boolean hopeless = state == UNFOCUSED && searching > GIVE_UP_MS || state == SEARCHING && searching > 2 * GIVE_UP_MS;
-        // Freezing the lens in the middle of a search would leave it out of focus
-        boolean now = locked && state != SEARCHING;
-        if (!calm && !restless && !hopeless && !now) return Action.NONE;
-        holding = true;
-        sharp = state == FOCUSED;
-        since = nowMs;
-        return Action.HOLD;
+    private Action finish(long nowMs) {
+        enter(Phase.FINISHING, nowMs);
+        return Action.FINISH;
+    }
+
+    private Action force(long nowMs) {
+        enter(Phase.FORCED, nowMs);
+        forced = true;
+        return Action.FORCE;
+    }
+
+    private void hold(boolean isSharp, SceneWatch scene, long nowMs) {
+        enter(Phase.HELD, nowMs);
+        sharp = isSharp;
+        scene.begin();
     }
 }
