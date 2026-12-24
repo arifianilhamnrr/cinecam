@@ -27,6 +27,7 @@ import com.google.zxing.client.result.WifiParsedResult;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Locale;
 
 import id.ginkgo.cinezoom.scan.ScannedCode;
 
@@ -65,7 +66,7 @@ final class CodeOpener {
 
     /** The whole content, to read, copy or share. */
     void showDetails(ScannedCode code) {
-        AlertDialog.Builder dialog = new AlertDialog.Builder(activity)
+        AlertDialog.Builder dialog = dialog()
                 .setTitle(code.kind == ScannedCode.Kind.TEXT ? "Isi kode" : code.label)
                 .setMessage(code.kind == ScannedCode.Kind.PAYMENT
                         ? "Ini kode pembayaran. Untuk membayar, scan dari aplikasi bank atau e-wallet kamu.\n\n" + code.text
@@ -139,38 +140,74 @@ final class CodeOpener {
         return intent;
     }
 
-    /** Lets Android ask whether to save the network; needs no permission. */
+    /**
+     * Shows the network and leads to the WiFi list with the password copied. Android can also add
+     * the network by itself, but its panel for that stays blank on some phones, so it comes second.
+     */
     private void joinWifi(WifiParsedResult wifi) {
         String password = wifi.getPassword();
-        String security = wifi.getNetworkEncryption() == null ? "" : wifi.getNetworkEncryption().toUpperCase();
+        boolean open = password == null || password.isEmpty();
+        AlertDialog.Builder dialog = dialog()
+                .setTitle("WiFi " + wifi.getSsid())
+                .setMessage(open ? "Jaringan ini tanpa password. Pilih namanya di daftar WiFi."
+                        : "Password: " + password + "\n\nPassword akan disalin. Di daftar WiFi, pilih "
+                        + wifi.getSsid() + " lalu tempel.")
+                .setPositiveButton(open ? "Buka WiFi" : "Salin & Buka WiFi", (d, w) -> openWifiList(wifi))
+                .setNegativeButton("Tutup", null);
+        WifiNetworkSuggestion network = suggestion(wifi);
+        if (network != null) dialog.setNeutralButton("Otomatis", (d, w) -> addWifi(wifi, network));
+        dialog.show();
+    }
+
+    private void openWifiList(WifiParsedResult wifi) {
+        String password = wifi.getPassword();
+        if (password != null && !password.isEmpty()) {
+            copy(password, true);
+            toast("Password disalin. Pilih " + wifi.getSsid() + " lalu tempel");
+        }
+        try {
+            activity.startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS));
+        } catch (ActivityNotFoundException e) {
+            Log.w(TAG, "No WiFi settings", e);
+        }
+    }
+
+    /** Lets Android ask whether to save the network; needs no permission. */
+    private void addWifi(WifiParsedResult wifi, WifiNetworkSuggestion network) {
+        try {
+            // For a result, because the system wants to know who is asking
+            activity.startActivityForResult(new Intent(Settings.ACTION_WIFI_ADD_NETWORKS)
+                    .putParcelableArrayListExtra(Settings.EXTRA_WIFI_NETWORK_LIST,
+                            new ArrayList<>(Collections.singletonList(network))), REQUEST_WIFI);
+        } catch (ActivityNotFoundException | SecurityException e) {
+            Log.w(TAG, "Adding the network is not possible", e);
+            openWifiList(wifi);
+        }
+    }
+
+    /** The network as Android wants it, or null when it cannot add this kind. */
+    private static WifiNetworkSuggestion suggestion(WifiParsedResult wifi) {
+        String password = wifi.getPassword();
+        String security = wifi.getNetworkEncryption() == null ? ""
+                : wifi.getNetworkEncryption().toUpperCase(Locale.ROOT);
+        if (security.startsWith("WEP") || security.contains("EAP")) return null;
         try {
             WifiNetworkSuggestion.Builder network = new WifiNetworkSuggestion.Builder()
                     .setSsid(wifi.getSsid())
                     .setIsHiddenSsid(wifi.isHidden());
-            if (security.startsWith("WEP") || security.contains("EAP")) {
-                throw new IllegalArgumentException("Unsupported security " + security);
-            }
             if (security.equals("SAE")) {
                 network.setWpa3Passphrase(password);
             } else if (password != null && !password.isEmpty() && !security.equals("NOPASS")) {
                 network.setWpa2Passphrase(password);
             }
-            // For a result, because the system wants to know who is asking
-            activity.startActivityForResult(new Intent(Settings.ACTION_WIFI_ADD_NETWORKS)
-                    .putParcelableArrayListExtra(Settings.EXTRA_WIFI_NETWORK_LIST,
-                            new ArrayList<>(Collections.singletonList(network.build()))), REQUEST_WIFI);
-        } catch (IllegalArgumentException | ActivityNotFoundException | SecurityException e) {
-            Log.w(TAG, "Adding the network is not possible, falling back to the settings", e);
-            if (password != null && !password.isEmpty()) {
-                copy(password, true);
-                toast("Password WiFi disalin. Pilih " + wifi.getSsid() + " lalu tempel");
-            }
-            try {
-                activity.startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS));
-            } catch (ActivityNotFoundException ignored) {
-                // The password is on the clipboard, that has to do
-            }
+            return network.build();
+        } catch (IllegalArgumentException | NullPointerException e) {
+            return null; // for example a password of an impossible length
         }
+    }
+
+    private AlertDialog.Builder dialog() {
+        return new AlertDialog.Builder(activity, android.R.style.Theme_Material_Dialog_Alert);
     }
 
     private void copy(String text, boolean secret) {
