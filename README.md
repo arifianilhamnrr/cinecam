@@ -2,7 +2,7 @@
 
 Native Android Camera2 + OpenGL ES 2.0 camera app, built without Gradle (also directly in Termux on ARM64). It started on the **Xiaomi Redmi Note 8 (`ginkgo`)** and now adapts to the cameras of any phone with Android 11 or newer.
 
-## Features (v0.13.1)
+## Features (v0.13.2)
 - **Works with each phone's cameras:** main, ultrawide, telephoto, macro and front are recognised from their characteristics, including logical multi-cameras that reach ultrawide and tele through the zoom ratio. *Settings → Cek Kamera HP Ini* lists what every camera supports, tests them one by one and shares the report.
 - **AI portrait bokeh, offline:** people are found through their faces (also small or low in the frame), any tapped object is cut out and followed, and without people the object in the middle is chosen. Uses MediaPipe BlazeFace, Selfie Segmentation and Magic Touch on LiteRT.
 - **Finishing AI (optional):** after a Portrait photo or Cinematic video the blur is redone at higher quality from the untouched picture.

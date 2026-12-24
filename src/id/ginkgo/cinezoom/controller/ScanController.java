@@ -49,7 +49,7 @@ public final class ScanController implements GlVideoEngine.FrameTap {
         this.state = state;
         this.view = view;
         this.session = session;
-        this.opener = new CodeOpener(activity);
+        this.opener = new CodeOpener(activity, view);
         hideFrame = () -> view.renderCodeFrame(null);
         hideButton = this::forget;
     }
@@ -63,6 +63,7 @@ public final class ScanController implements GlVideoEngine.FrameTap {
                 && gl != null
                 && session.isSurfaceReady()
                 && !view.isSettingsOpen()
+                && !view.isDialogOpen()
                 && viewfinder.getWidth() > 0 && viewfinder.getHeight() > 0;
         if (!shouldRun) {
             stop();

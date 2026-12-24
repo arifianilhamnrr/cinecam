@@ -35,6 +35,11 @@ final class GlassSync {
 
         List<GlVideoEngine.GlassShape> list = new ArrayList<>();
 
+        if (screen.dialogCard() != null) {
+            addViewGlass(list, screen.dialogCard(), svX, svY, Ui.dp(screen.getContext(), 28), 0x00000000);
+            return list;
+        }
+
         // When SettingsGlassSheet is open, devote live GL Liquid Glass refraction purely to it!
         if (settingsSheet != null && settingsSheet.getVisibility() == View.VISIBLE) {
             addViewGlass(list, settingsSheet.getGlassCardView(), svX, svY, Ui.dp(screen.getContext(), 28), 0x00000000);

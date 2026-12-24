@@ -1,7 +1,6 @@
 package id.ginkgo.cinezoom.controller;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.SearchManager;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
@@ -9,7 +8,6 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
-import android.net.wifi.WifiNetworkSuggestion;
 import android.os.PersistableBundle;
 import android.provider.CalendarContract;
 import android.provider.ContactsContract;
@@ -25,11 +23,9 @@ import com.google.zxing.client.result.SMSParsedResult;
 import com.google.zxing.client.result.TelParsedResult;
 import com.google.zxing.client.result.WifiParsedResult;
 
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Locale;
-
 import id.ginkgo.cinezoom.scan.ScannedCode;
+import id.ginkgo.cinezoom.view.CameraScreenView;
+import id.ginkgo.cinezoom.view.GlassDialog;
 
 /**
  * Hands a scanned code to the app that deals with it. Nothing is sent, saved or paid here: the
@@ -37,12 +33,13 @@ import id.ginkgo.cinezoom.scan.ScannedCode;
  */
 final class CodeOpener {
     private static final String TAG = "CineZoom.Codes";
-    private static final int REQUEST_WIFI = 71;
 
     private final Activity activity;
+    private final CameraScreenView view;
 
-    CodeOpener(Activity activity) {
+    CodeOpener(Activity activity, CameraScreenView view) {
         this.activity = activity;
+        this.view = view;
     }
 
     void open(ScannedCode code) {
@@ -66,20 +63,26 @@ final class CodeOpener {
 
     /** The whole content, to read, copy or share. */
     void showDetails(ScannedCode code) {
-        AlertDialog.Builder dialog = dialog()
-                .setTitle(code.kind == ScannedCode.Kind.TEXT ? "Isi kode" : code.label)
-                .setMessage(code.kind == ScannedCode.Kind.PAYMENT
-                        ? "Ini kode pembayaran. Untuk membayar, scan dari aplikasi bank atau e-wallet kamu.\n\n" + code.text
-                        : code.text)
-                .setPositiveButton("Salin", (d, w) -> {
-                    copy(code.text, code.kind == ScannedCode.Kind.WIFI);
-                    toast("Disalin");
-                })
-                .setNegativeButton("Tutup", null)
-                .setNeutralButton("Bagikan", (d, w) -> activity.startActivity(Intent.createChooser(
-                        new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, code.text),
-                        null)));
-        dialog.show();
+        GlassDialog dialog;
+        if (code.kind == ScannedCode.Kind.PAYMENT) {
+            dialog = view.dialog("Kode Pembayaran");
+            addRow(dialog, "Merchant", ScannedCode.paymentField(code.text, "59"));
+            addRow(dialog, "Kota", ScannedCode.paymentField(code.text, "60"));
+            addRow(dialog, "Nominal", ScannedCode.paymentField(code.text, "54"));
+            dialog.message("Untuk membayar, scan kode ini dari aplikasi bank atau e-wallet kamu.");
+        } else {
+            dialog = view.dialog(code.kind == ScannedCode.Kind.TEXT ? "Isi Kode" : code.label).message(code.text);
+        }
+        dialog.button("Salin", GlassDialog.Style.PRIMARY, () -> {
+            copy(code.text, code.kind == ScannedCode.Kind.WIFI);
+            toast("Disalin");
+        }).button("Bagikan", GlassDialog.Style.PLAIN, () -> activity.startActivity(Intent.createChooser(
+                new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, code.text), null))
+        ).button("Tutup", GlassDialog.Style.PLAIN, null).show();
+    }
+
+    private static void addRow(GlassDialog dialog, String name, String value) {
+        if (value != null && !value.isEmpty()) dialog.row(name, value);
     }
 
     private Intent intentFor(ScannedCode code) {
@@ -141,22 +144,19 @@ final class CodeOpener {
     }
 
     /**
-     * Shows the network and leads to the WiFi list with the password copied. Android can also add
-     * the network by itself, but its panel for that stays blank on some phones, so it comes second.
+     * Shows the network and leads to the WiFi list with the password copied. Apps may not connect
+     * by themselves, and Android's own panel for adding a network stays blank on some phones.
      */
     private void joinWifi(WifiParsedResult wifi) {
         String password = wifi.getPassword();
         boolean open = password == null || password.isEmpty();
-        AlertDialog.Builder dialog = dialog()
-                .setTitle("WiFi " + wifi.getSsid())
-                .setMessage(open ? "Jaringan ini tanpa password. Pilih namanya di daftar WiFi."
-                        : "Password: " + password + "\n\nPassword akan disalin. Di daftar WiFi, pilih "
-                        + wifi.getSsid() + " lalu tempel.")
-                .setPositiveButton(open ? "Buka WiFi" : "Salin & Buka WiFi", (d, w) -> openWifiList(wifi))
-                .setNegativeButton("Tutup", null);
-        WifiNetworkSuggestion network = suggestion(wifi);
-        if (network != null) dialog.setNeutralButton("Otomatis", (d, w) -> addWifi(wifi, network));
-        dialog.show();
+        GlassDialog dialog = view.dialog("Sambung WiFi").row("Jaringan", wifi.getSsid());
+        if (!open) dialog.row("Password", password);
+        dialog.message(open ? "Jaringan ini tanpa password. Pilih namanya di daftar WiFi."
+                        : "Password akan disalin. Pilih jaringannya di daftar WiFi, lalu tempel.")
+                .button(open ? "Buka WiFi" : "Salin & Buka WiFi", GlassDialog.Style.PRIMARY, () -> openWifiList(wifi))
+                .button("Tutup", GlassDialog.Style.PLAIN, null)
+                .show();
     }
 
     private void openWifiList(WifiParsedResult wifi) {
@@ -170,44 +170,6 @@ final class CodeOpener {
         } catch (ActivityNotFoundException e) {
             Log.w(TAG, "No WiFi settings", e);
         }
-    }
-
-    /** Lets Android ask whether to save the network; needs no permission. */
-    private void addWifi(WifiParsedResult wifi, WifiNetworkSuggestion network) {
-        try {
-            // For a result, because the system wants to know who is asking
-            activity.startActivityForResult(new Intent(Settings.ACTION_WIFI_ADD_NETWORKS)
-                    .putParcelableArrayListExtra(Settings.EXTRA_WIFI_NETWORK_LIST,
-                            new ArrayList<>(Collections.singletonList(network))), REQUEST_WIFI);
-        } catch (ActivityNotFoundException | SecurityException e) {
-            Log.w(TAG, "Adding the network is not possible", e);
-            openWifiList(wifi);
-        }
-    }
-
-    /** The network as Android wants it, or null when it cannot add this kind. */
-    private static WifiNetworkSuggestion suggestion(WifiParsedResult wifi) {
-        String password = wifi.getPassword();
-        String security = wifi.getNetworkEncryption() == null ? ""
-                : wifi.getNetworkEncryption().toUpperCase(Locale.ROOT);
-        if (security.startsWith("WEP") || security.contains("EAP")) return null;
-        try {
-            WifiNetworkSuggestion.Builder network = new WifiNetworkSuggestion.Builder()
-                    .setSsid(wifi.getSsid())
-                    .setIsHiddenSsid(wifi.isHidden());
-            if (security.equals("SAE")) {
-                network.setWpa3Passphrase(password);
-            } else if (password != null && !password.isEmpty() && !security.equals("NOPASS")) {
-                network.setWpa2Passphrase(password);
-            }
-            return network.build();
-        } catch (IllegalArgumentException | NullPointerException e) {
-            return null; // for example a password of an impossible length
-        }
-    }
-
-    private AlertDialog.Builder dialog() {
-        return new AlertDialog.Builder(activity, android.R.style.Theme_Material_Dialog_Alert);
     }
 
     private void copy(String text, boolean secret) {

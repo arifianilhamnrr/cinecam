@@ -1,7 +1,6 @@
 package id.ginkgo.cinezoom.controller;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Intent;
 import android.widget.Toast;
 
@@ -18,6 +17,7 @@ import id.ginkgo.cinezoom.model.DeviceCameras;
 import id.ginkgo.cinezoom.util.CrashLogger;
 import id.ginkgo.cinezoom.util.DeviceName;
 import id.ginkgo.cinezoom.view.CameraScreenView;
+import id.ginkgo.cinezoom.view.GlassDialog;
 import id.ginkgo.cinezoom.view.SettingsGlassSheet;
 
 /** The settings sheet, the crash log viewer and the camera capability report. */
@@ -111,27 +111,23 @@ public final class SettingsController implements SettingsGlassSheet.Callbacks {
         if (crash == null || !crash.exists()) return;
         try {
             String text = new String(Files.readAllBytes(crash.toPath()), StandardCharsets.UTF_8);
-            dialog().setTitle("Last Crash Log")
-                    .setMessage(text)
-                    .setPositiveButton("OK", null)
-                    .setNegativeButton("Hapus", (d, w) -> crash.delete())
+            view.dialog("Last Crash Log")
+                    .message(text)
+                    .button("OK", GlassDialog.Style.PRIMARY, null)
+                    .button("Hapus", GlassDialog.Style.DANGER, crash::delete)
                     .show();
         } catch (Exception ignored) {
         }
     }
 
-    private AlertDialog.Builder dialog() {
-        return new AlertDialog.Builder(activity, android.R.style.Theme_Material_Dialog_Alert);
-    }
-
     @Override
     public void onCameraReportRequested() {
         String report = CapabilityReport.describe(state.cameras(), DeviceName.marketing());
-        dialog().setTitle("Kamera HP Ini")
-                .setMessage(report)
-                .setPositiveButton("Tutup", null)
-                .setNeutralButton("Tes Kamera", (d, w) -> runSelfTest())
-                .setNegativeButton("Bagikan", (d, w) -> share(report))
+        view.dialog("Kamera HP Ini")
+                .message(report)
+                .button("Tutup", GlassDialog.Style.PRIMARY, null)
+                .button("Tes Kamera", GlassDialog.Style.PLAIN, this::runSelfTest)
+                .button("Bagikan", GlassDialog.Style.PLAIN, () -> share(report))
                 .show();
     }
 

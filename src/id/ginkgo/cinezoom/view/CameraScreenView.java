@@ -41,6 +41,8 @@ public final class CameraScreenView extends FrameLayout {
     SettingsGlassSheet settingsSheet;
 
     private final AppSettings settings;
+    private final ScreenActions actions;
+    private GlassDialog dialog;
     private final GlassSync glassSync;
     private GlassSink glassSink;
     private float uiRotation = 0f;
@@ -54,6 +56,7 @@ public final class CameraScreenView extends FrameLayout {
     public CameraScreenView(Context context, AppSettings settings, ScreenActions actions) {
         super(context);
         this.settings = settings;
+        this.actions = actions;
         setBackgroundColor(Color.BLACK);
 
         surfaceView = new SurfaceView(context);
@@ -536,6 +539,59 @@ public final class CameraScreenView extends FrameLayout {
 
     public boolean isSettingsOpen() {
         return settingsSheet != null && settingsSheet.getVisibility() == View.VISIBLE;
+    }
+
+    // ---- dialogs ----
+
+    /** A new dialog; fill it and call show(). It replaces one that is still open. */
+    public GlassDialog dialog(String title) {
+        return new GlassDialog(getContext(), title, settings.getLiquidGlassTint(), new GlassDialog.Host() {
+            @Override
+            public void attach(GlassDialog shown) {
+                if (dialog != null) removeView(dialog);
+                dialog = shown;
+                // Glass shows what is behind it, so nothing but the picture may be there
+                setChromeVisible(false);
+                if (settingsSheet != null) settingsSheet.setAlpha(0f);
+                addView(shown, new FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+                actions.onDialogChanged();
+            }
+
+            @Override
+            public void detach(GlassDialog closed) {
+                if (dialog != closed) return; // replaced in the meantime
+                removeView(closed);
+                dialog = null;
+                if (settingsSheet != null) {
+                    settingsSheet.setAlpha(1f);
+                } else {
+                    setChromeVisible(true);
+                }
+                scheduleGlassSync();
+                actions.onDialogChanged();
+            }
+
+            @Override
+            public void onMoved() {
+                syncGlass();
+            }
+        });
+    }
+
+    public boolean isDialogOpen() {
+        return dialog != null;
+    }
+
+    /** @return true when there was a dialog to close */
+    public boolean dismissDialog() {
+        if (dialog == null) return false;
+        dialog.dismiss();
+        return true;
+    }
+
+    View dialogCard() {
+        return dialog != null ? dialog.card() : null;
     }
 
     private void setChromeVisible(boolean visible) {

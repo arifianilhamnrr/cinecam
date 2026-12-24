@@ -113,7 +113,7 @@ public final class ScannedCode {
     }
 
     /** A top level field of an EMV payment code: two digit tag, two digit length, value. */
-    static String paymentField(String text, String tag) {
+    public static String paymentField(String text, String tag) {
         int at = 0;
         while (at + 4 <= text.length()) {
             int length;

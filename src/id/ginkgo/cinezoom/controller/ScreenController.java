@@ -23,6 +23,7 @@ import id.ginkgo.cinezoom.model.CaptureMode;
 import id.ginkgo.cinezoom.model.DeviceCameras;
 import id.ginkgo.cinezoom.model.MediaItem;
 import id.ginkgo.cinezoom.view.CameraScreenView;
+import id.ginkgo.cinezoom.view.GlassDialog;
 import id.ginkgo.cinezoom.view.ScreenActions;
 
 /**
@@ -127,6 +128,7 @@ public final class ScreenController implements ScreenActions, CameraSession.List
 
     /** @return true when the back press closed something on this screen. */
     public boolean onBack() {
+        if (view.dismissDialog()) return true;
         if (view.isSettingsOpen()) {
             view.dismissSettings();
             return true;
@@ -198,6 +200,7 @@ public final class ScreenController implements ScreenActions, CameraSession.List
 
     @Override
     public void onShutter() {
+        if (view.isDialogOpen()) return; // volume keys
         view.pressShutterHaptic();
         view.closePanels();
         if (state.isStillMode()) {
@@ -419,6 +422,11 @@ public final class ScreenController implements ScreenActions, CameraSession.List
     }
 
     @Override
+    public void onDialogChanged() {
+        scanner.sync();
+    }
+
+    @Override
     public void onOpenCode() {
         scanner.openCurrent();
     }
@@ -570,7 +578,11 @@ public final class ScreenController implements ScreenActions, CameraSession.List
 
     @Override
     public void onDeleteLut(LutManager.LutEntry entry) {
-        luts.delete(entry);
+        view.dialog("Hapus LUT Custom?")
+                .message("Hapus file LUT \"" + entry.name + "\" dari aplikasi?")
+                .button("Hapus", GlassDialog.Style.DANGER, () -> luts.delete(entry))
+                .button("Batal", GlassDialog.Style.PLAIN, null)
+                .show();
     }
 
     private void peaking(boolean active) {

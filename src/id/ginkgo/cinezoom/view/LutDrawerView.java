@@ -1,6 +1,5 @@
 package id.ginkgo.cinezoom.view;
 
-import android.app.AlertDialog;
 import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -337,14 +336,7 @@ public class LutDrawerView extends LinearLayout {
 
             if (entry.isCustom) {
                 chip.setOnLongClickListener(v -> {
-                    new AlertDialog.Builder(ctx)
-                            .setTitle("Hapus LUT Custom?")
-                            .setMessage("Hapus file LUT \"" + entry.name + "\" dari aplikasi?")
-                            .setPositiveButton("Hapus", (d, w) -> {
-                                if (listener != null) listener.onDeleteCustomLutRequested(entry);
-                            })
-                            .setNegativeButton("Batal", null)
-                            .show();
+                    if (listener != null) listener.onDeleteCustomLutRequested(entry);
                     return true;
                 });
             }
