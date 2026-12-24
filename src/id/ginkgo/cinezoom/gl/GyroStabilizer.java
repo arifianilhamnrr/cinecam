@@ -53,6 +53,7 @@ public class GyroStabilizer implements SensorEventListener {
     private long lastTurnTs = 0L;
     private volatile float turnX = 0f;
     private volatile float turnY = 0f;
+    private volatile float turnSpeed = 0f;
     private volatile float horizonDegrees = 0f;
     private volatile float lightDirX = -0.58f;
     private volatile float lightDirY = -0.81f;
@@ -71,6 +72,11 @@ public class GyroStabilizer implements SensorEventListener {
     /** Rotation about the phone's x and y axes in radians since some fixed moment. */
     public float[] turned() {
         return new float[]{turnX, turnY};
+    }
+
+    /** False while the phone moves so fast that the picture blurs. */
+    public boolean isCalm() {
+        return turnSpeed < 0.25f;
     }
 
     public void start() {
@@ -229,6 +235,7 @@ public class GyroStabilizer implements SensorEventListener {
                 turnY += event.values[1] * step;
             }
             lastTurnTs = event.timestamp;
+            turnSpeed = turnSpeed * 0.9f + 0.1f * (float) Math.hypot(event.values[0], event.values[1]);
             if (eisActive) {
                 stabilizer.addGyro(sinceBoot(event.timestamp), event.values[0], event.values[1], event.values[2]);
             }

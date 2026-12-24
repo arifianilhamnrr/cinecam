@@ -5,6 +5,8 @@ import com.google.zxing.common.BitMatrix;
 import id.ginkgo.cinezoom.gl.VideoStabilizer;
 import id.ginkgo.cinezoom.gl.GyroCalibrator;
 import id.ginkgo.cinezoom.media.burst.BurstMerger;
+import id.ginkgo.cinezoom.model.FocusKeeper;
+import id.ginkgo.cinezoom.model.SceneWatch;
 import id.ginkgo.cinezoom.media.burst.Picture;
 import id.ginkgo.cinezoom.scan.CodeReader;
 import id.ginkgo.cinezoom.scan.ScannedCode;
@@ -42,6 +44,7 @@ public final class LogicTests {
         panoramaIsStitched();
         exposuresBlend();
         tapFocusIsReleased();
+        focusStaysCalm();
         videoIsSteadied();
         gyroIsCalibrated();
         burstIsMerged();
@@ -382,6 +385,37 @@ public final class LogicTests {
                 VideoStabilizer.identity()));
     }
 
+    private static final int AF_IDLE = FocusKeeper.INACTIVE, AF_SCAN = FocusKeeper.SEARCHING, AF_OK = FocusKeeper.FOCUSED;
+
+    private static void focusStaysCalm() {
+        SceneWatch scene = new SceneWatch();
+        FocusKeeper keeper = new FocusKeeper();
+        // An autofocus that starts a needless search every second, for a minute
+        int holds = 0, releases = 0, moving = 0;
+        for (int t = 0; t < 60_000; t += 33) {
+            int state = keeper.isHolding() ? 4 : t % 1000 < 350 ? AF_SCAN : AF_OK;
+            if (state == AF_SCAN) moving++;
+            FocusKeeper.Action a = keeper.step(state, false, 0.02f, 0.1f, scene, true, t);
+            if (a == FocusKeeper.Action.HOLD) holds++;
+            if (a == FocusKeeper.Action.RELEASE) releases++;
+        }
+        check("restless autofocus is stopped once", holds == 1 && releases == 0 && moving < 40);
+        check("turning the phone searches again",
+                keeper.step(4, false, 0.4f, 0f, scene, true, 61_000) == FocusKeeper.Action.RELEASE);
+        check("not held while searching", keeper.step(AF_SCAN, false, 0f, 0f, scene, true, 61_500) == FocusKeeper.Action.NONE);
+        check("a lock waits for the search", keeper.step(AF_SCAN, true, 0f, 0f, scene, true, 61_600) == FocusKeeper.Action.NONE
+                && keeper.step(AF_OK, true, 0f, 0f, scene, true, 61_700) == FocusKeeper.Action.HOLD);
+        check("a lock ignores movement", keeper.step(4, true, 2f, 3f, scene, true, 70_000) == FocusKeeper.Action.NONE);
+        FocusKeeper dark = new FocusKeeper();
+        int tries = 0;
+        for (int t = 0; t < 30_000; t += 33) {
+            FocusKeeper.Action a = dark.step(dark.isHolding() ? 5 : FocusKeeper.UNFOCUSED, false, 0f, 0f, scene, false, t);
+            if (a == FocusKeeper.Action.RELEASE) tries++;
+        }
+        check("tries again now and then when nothing is found: " + tries, tries >= 2 && tries <= 4);
+        check("idle is left alone", new FocusKeeper().step(AF_IDLE, false, 0f, 0f, scene, false, 9_000) == FocusKeeper.Action.NONE);
+    }
+
     /** Soft random blobs, detailed enough to recognise movement in. */
     private static double texture(double x, double y) {
         return 118 + 32 * Math.sin(x * 0.11 + 2 * Math.sin(y * 0.031)) + 28 * Math.sin(y * 0.093 + 1.7 * Math.sin(x * 0.043))
@@ -613,13 +647,13 @@ public final class LogicTests {
 
     private static void tapFocusIsReleased() {
         float none = Float.NaN;
-        check("holds right after the tap", !TapFocusPolicy.shouldRelease(500, 1f, 3f, false));
+        check("holds right after the tap", !TapFocusPolicy.shouldRelease(500, 1f, 3f, true));
         check("holds while the phone is still", !TapFocusPolicy.shouldRelease(5000, 0.05f, 0.3f, false));
         check("lets go when the phone turns", TapFocusPolicy.shouldRelease(2000, 0.4f, 0f, false));
-        check("lets go when the light changes", TapFocusPolicy.shouldRelease(2000, 0f, -2f, true));
-        check("keeps focus through a steady video", !TapFocusPolicy.shouldRelease(60_000, 0.05f, 0f, true));
-        check("without gyroscope it times out", TapFocusPolicy.shouldRelease(7000, none, 0f, false)
-                && !TapFocusPolicy.shouldRelease(7000, none, 0f, true));
+        check("lets go when the light changes", TapFocusPolicy.shouldRelease(2000, 0f, -2f, false));
+        check("keeps focus as long as nothing happens", !TapFocusPolicy.shouldRelease(600_000, 0.05f, 0f, false));
+        check("without gyroscope the picture decides", !TapFocusPolicy.shouldRelease(7000, none, 0f, false)
+                && TapFocusPolicy.shouldRelease(7000, none, 0f, true));
     }
 
     private static void exposuresBlend() {

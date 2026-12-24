@@ -25,6 +25,7 @@ import id.ginkgo.cinezoom.model.CaptureMode;
 import id.ginkgo.cinezoom.model.DeviceCameras;
 import id.ginkgo.cinezoom.model.DeviceQuirks;
 import id.ginkgo.cinezoom.model.LensRole;
+import id.ginkgo.cinezoom.model.SceneWatch;
 import id.ginkgo.cinezoom.model.ZoomLensSelector;
 import id.ginkgo.cinezoom.model.ZoomPlan;
 import id.ginkgo.cinezoom.segmentation.Segmenters;
@@ -200,6 +201,8 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         gl.setSubjectListener(bokeh::onSubjectPresence);
         gl.setFrontPreviewMirror(settings.isMirrorFrontPhotoEnabled());
         gl.setFaceListener(bokeh::onDetectedFace);
+        final SceneWatch scene = camera.sceneWatch();
+        gl.setSceneListener((small, patch) -> scene.add(small, patch, gyro.isCalm()));
         gl.start((st, surface) -> {
             cameraSurface = surface;
             if (camera != null) camera.setPreviewSurface(surface);

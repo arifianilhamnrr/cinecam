@@ -22,6 +22,7 @@ import java.util.function.Supplier;
 
 import id.ginkgo.cinezoom.lut.LutManager;
 import id.ginkgo.cinezoom.model.ExposureBlend;
+import id.ginkgo.cinezoom.model.SceneWatch;
 import id.ginkgo.cinezoom.segmentation.FaceBox;
 import id.ginkgo.cinezoom.segmentation.SceneSegmenter;
 import id.ginkgo.cinezoom.segmentation.Segmenters;
@@ -475,6 +476,17 @@ public class GlVideoEngine {
     private long usualDelayNs = -1L; // between exposure and arrival of a frame
     private int frameTapW = 0, frameTapH = 0;
     private boolean frameTapZoomed = false;
+    private FrameTap frameTapDrawn;
+
+    // Small copies for noticing scene changes: the whole picture above, a piece of its middle below
+    private static final long SCENE_INTERVAL_MS = 180L;
+    private volatile SceneListener sceneListener;
+    private int sceneFbo = 0, sceneTex = 0, patchFbo = 0, patchTex = 0;
+    private ByteBuffer sceneBuf;
+    private final byte[] sceneSmall = new byte[SceneWatch.SMALL_W * SceneWatch.SMALL_H * 4];
+    private final byte[] scenePatch = new byte[SceneWatch.PATCH * SceneWatch.PATCH * 4];
+    private boolean sceneDrawn = false;
+    private long lastSceneMs = 0L;
     private int frameTapFbo = 0, frameTapTex = 0;
     private ByteBuffer frameTapBuf;
     private final Supplier<SceneSegmenter> segmenterSource;
@@ -917,6 +929,9 @@ public class GlVideoEngine {
             return;
         }
         long timestampNs = cameraSurfaceTexture.getTimestamp();
+        // Drawn with the last frame and finished by now, so reading does not hold anything up
+        readSceneSample();
+        readFrameForTap();
         gyroStabilizer.onFrame(timestampNs, stMatrix, frontMirrored, cameraBufW, cameraBufH,
                 computeLiveMicroZoomScale());
         if (waitingForNewLensFrame && newLensSignaled) {
@@ -932,6 +947,62 @@ public class GlVideoEngine {
         renderAllOutputs(evenTime(timestampNs));
         if (gyroStabilizer.wantsSample()) sampleForGyro();
         copyFrameForTap();
+        drawSceneSample();
+    }
+
+    /** Receives a tiny copy of the picture and a piece of its middle a few times per second. */
+    public interface SceneListener {
+        void onSceneSample(byte[] small, byte[] patch);
+    }
+
+    public void setSceneListener(SceneListener listener) {
+        sceneListener = listener;
+    }
+
+    private void drawSceneSample() {
+        long now = SystemClock.uptimeMillis();
+        if (sceneListener == null || frameTap != null && !frameTapZoomed || now - lastSceneMs < SCENE_INTERVAL_MS) return;
+        lastSceneMs = now;
+        eglCore.makeDummyCurrent();
+        if (sceneFbo == 0) {
+            int[] ids = new int[2];
+            GLES20.glGenTextures(2, ids, 0);
+            sceneTex = ids[0];
+            patchTex = ids[1];
+            GLES20.glGenFramebuffers(2, ids, 0);
+            sceneFbo = ids[0];
+            patchFbo = ids[1];
+            setupFboTexture(sceneFbo, sceneTex, SceneWatch.SMALL_W, SceneWatch.SMALL_H);
+            setupFboTexture(patchFbo, patchTex, SceneWatch.PATCH, SceneWatch.PATCH);
+            sceneBuf = ByteBuffer.allocateDirect(scenePatch.length).order(ByteOrder.nativeOrder());
+        }
+        captureLiveFrameToFbo(sceneFbo, SceneWatch.SMALL_W, SceneWatch.SMALL_H, identityMatrix);
+        float[] middle = new float[16];
+        Matrix.setIdentityM(middle, 0);
+        Matrix.scaleM(middle, 0, SceneWatch.PATCH / (float) Math.max(1, Math.min(cameraBufW, cameraBufH)),
+                SceneWatch.PATCH / (float) Math.max(1, Math.max(cameraBufW, cameraBufH)), 1f);
+        captureLiveFrameToFbo(patchFbo, SceneWatch.PATCH, SceneWatch.PATCH, middle);
+        sceneDrawn = true;
+    }
+
+    private void readSceneSample() {
+        if (!sceneDrawn) return;
+        sceneDrawn = false;
+        SceneListener listener = sceneListener;
+        if (listener == null) return;
+        eglCore.makeDummyCurrent();
+        readFbo(sceneFbo, SceneWatch.SMALL_W, SceneWatch.SMALL_H, sceneBuf, sceneSmall);
+        readFbo(patchFbo, SceneWatch.PATCH, SceneWatch.PATCH, sceneBuf, scenePatch);
+        listener.onSceneSample(sceneSmall, scenePatch);
+    }
+
+    private static void readFbo(int fbo, int w, int h, ByteBuffer buffer, byte[] into) {
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo);
+        buffer.position(0);
+        GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buffer);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+        buffer.position(0);
+        buffer.get(into);
     }
 
     /** Reads a small copy of the whole camera stream, as it came. */
@@ -1028,6 +1099,7 @@ public class GlVideoEngine {
                 frameTapW = width;
                 frameTapH = height;
                 frameTapZoomed = zoomed;
+                frameTapDrawn = null; // the size may have changed
             }
         });
     }
@@ -1105,6 +1177,15 @@ public class GlVideoEngine {
         buildSingleMatrix(matrix, frameTapW, frameTapH, false,
                 frameTapZoomed ? computeLiveMicroZoomScale() : 1.0f, false);
         captureLiveFrameToFbo(frameTapFbo, frameTapW, frameTapH, matrix);
+        frameTapDrawn = tap;
+        if (!frameTapZoomed) readFrameForTap(); // must fit the moment it was taken
+    }
+
+    private void readFrameForTap() {
+        FrameTap tap = frameTapDrawn;
+        frameTapDrawn = null;
+        if (tap == null || tap != frameTap) return;
+        eglCore.makeDummyCurrent();
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, frameTapFbo);
         frameTapBuf.position(0);
         GLES20.glReadPixels(0, 0, frameTapW, frameTapH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, frameTapBuf);

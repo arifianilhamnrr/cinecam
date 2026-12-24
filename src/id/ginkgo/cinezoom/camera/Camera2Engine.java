@@ -46,7 +46,9 @@ import id.ginkgo.cinezoom.model.AppSettings;
 import id.ginkgo.cinezoom.model.CameraProfile;
 import id.ginkgo.cinezoom.model.CoordinateMapper;
 import id.ginkgo.cinezoom.model.DeviceQuirks;
+import id.ginkgo.cinezoom.model.FocusKeeper;
 import id.ginkgo.cinezoom.model.OrientationMath;
+import id.ginkgo.cinezoom.model.SceneWatch;
 import id.ginkgo.cinezoom.model.TapFocusPolicy;
 
 /**
@@ -179,6 +181,12 @@ public class Camera2Engine {
     private float tapLight = Float.NaN;
     private float[] tapOrientation;
     private volatile Supplier<float[]> motionSource;
+
+    // Steady focus (camera thread)
+    private final FocusKeeper focusKeeper = new FocusKeeper();
+    private final SceneWatch sceneWatch = new SceneWatch();
+    private float[] holdOrientation;
+    private float holdLight = Float.NaN;
 
     // Semi-Pro manual controls (null / <=0 means AUTO)
     private Integer manualIso = null;
@@ -570,6 +578,7 @@ public class Camera2Engine {
             if (!focused && !missed && !timeout) return;
             tapScanning = false;
             tapSettledMs = now;
+            sceneWatch.begin();
             tapLight = Float.NaN;
             tapOrientation = motionSource != null ? motionSource.get() : null;
             if (lockAfterFocus) {
@@ -583,12 +592,54 @@ public class Camera2Engine {
         float light = lightLevel();
         // Exposure needs a moment to settle on the new point before it can serve as reference
         if (now - tapSettledMs < 1000L || Float.isNaN(tapLight)) tapLight = light;
-        float turned = Float.NaN;
-        float[] at = motionSource != null ? motionSource.get() : null;
-        if (at != null && tapOrientation != null) {
-            turned = (float) Math.hypot(at[0] - tapOrientation[0], at[1] - tapOrientation[1]);
+        if (TapFocusPolicy.shouldRelease(now - tapSettledMs, turnedSince(tapOrientation), light - tapLight,
+                sceneWatch.hasChanged())) {
+            endTapFocus();
         }
-        if (TapFocusPolicy.shouldRelease(now - tapSettledMs, turned, light - tapLight, !photoMode)) endTapFocus();
+    }
+
+    /** Rotation of the phone since a moment in radians, NaN without a gyroscope. */
+    private float turnedSince(float[] orientation) {
+        float[] at = motionSource != null ? motionSource.get() : null;
+        if (at == null || orientation == null) return Float.NaN;
+        return (float) Math.hypot(at[0] - orientation[0], at[1] - orientation[1]);
+    }
+
+    /** Holds the lens while continuous autofocus has nothing useful to do. */
+    private void keepFocusSteady(TotalCaptureResult result) {
+        Integer mode = result.get(CaptureResult.CONTROL_AF_MODE);
+        Integer state = result.get(CaptureResult.CONTROL_AF_STATE);
+        boolean continuous = mode != null && (mode == CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                || mode == CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
+        if (tapActive || manualFocusDiopters != null || !continuous || state == null || activeHighSpeedSession
+                || activeProfile.minFocusDistance <= 0f || burst != null) {
+            return;
+        }
+        long now = android.os.SystemClock.uptimeMillis();
+        float light = lightLevel();
+        // Exposure may still be settling when the lens is
+        if (Float.isNaN(holdLight)) holdLight = light;
+        FocusKeeper.Action action = focusKeeper.step(state, aeAfLocked, turnedSince(holdOrientation),
+                light - holdLight, sceneWatch, !photoMode, now);
+        if (action == FocusKeeper.Action.NONE) return;
+        try {
+            if (action == FocusKeeper.Action.HOLD) {
+                sceneWatch.begin();
+                holdOrientation = motionSource != null ? motionSource.get() : null;
+                holdLight = light;
+                sendAfTrigger(CameraMetadata.CONTROL_AF_TRIGGER_START, null);
+            } else {
+                Log.i(TAG, "Focus searches again, " + (sceneWatch.hasChanged() ? "the picture changed" : "the phone moved"));
+                sendAfTrigger(CameraMetadata.CONTROL_AF_TRIGGER_CANCEL, null);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Steady focus failed", e);
+        }
+    }
+
+    /** Receives small copies of the picture to notice when the scene changes. */
+    public SceneWatch sceneWatch() {
+        return sceneWatch;
     }
 
     /** Metered light in stops; only differences mean anything. */
@@ -610,6 +661,8 @@ public class Camera2Engine {
     }
 
     private void forgetTapFocus() {
+        focusKeeper.reset(android.os.SystemClock.uptimeMillis());
+        holdLight = Float.NaN;
         tapActive = false;
         tapScanning = false;
         lockAfterFocus = false;
@@ -1282,6 +1335,7 @@ public class Camera2Engine {
             if (apVal != null && apVal > 0f) lastMeteredAperture = apVal;
 
             processTapFocus(result);
+            if (activeProfile != null) keepFocusSteady(result);
 
             FrameTimingListener timing = frameTiming;
             if (timing != null && !photoMode && activeProfile != null) {

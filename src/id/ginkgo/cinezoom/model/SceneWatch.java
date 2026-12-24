@@ -1,0 +1,123 @@
+package id.ginkgo.cinezoom.model;
+
+/**
+ * Notices when the camera looks at something else than before, or when the picture has become
+ * soft. Fed a few times per second with a tiny copy of the picture and a piece of its middle.
+ */
+public final class SceneWatch {
+    public static final int SMALL_W = 36;
+    public static final int SMALL_H = 64;
+    public static final int PATCH = 256;
+
+    private static final int COLUMNS = 6;
+    private static final int ROWS = 8;
+    /** Average change per area, as a part of the brightness, that counts as another scene. */
+    private static final float OTHER_SCENE = 0.16f;
+    /** One area alone changing this much, like someone stepping in. */
+    private static final float OTHER_AREA = 0.45f;
+    private static final float SOFT = 0.4f;
+    /** What plain noise adds to the detail of a patch. */
+    private static final double NOISE = 90;
+    /** Below this a scene has too little detail to judge focus by it. */
+    private static final float PLAIN = 0.06f;
+    private static final int SOFT_SAMPLES = 4;
+    private static final int LEARNING_SAMPLES = 3;
+
+    private float[] areas;
+    private float sharpness;
+    private int samples = 0;
+    private int differentInRow = 0;
+    private int softInRow = 0;
+    private boolean changed = false;
+    private boolean soft = false;
+
+    /** Takes the coming pictures as the scene to compare with. */
+    public synchronized void begin() {
+        areas = null;
+        samples = 0;
+        differentInRow = 0;
+        softInRow = 0;
+        changed = false;
+        soft = false;
+    }
+
+    /**
+     * @param small RGBA, {@link #SMALL_W} x {@link #SMALL_H}
+     * @param patch RGBA, {@link #PATCH} squared, in the resolution of the camera
+     * @param still false while the phone moves so fast that everything is blurred
+     */
+    public synchronized void add(byte[] small, byte[] patch, boolean still) {
+        float[] now = areasOf(small);
+        float sharp = sharpnessOf(patch);
+        if (samples < LEARNING_SAMPLES) {
+            if (areas == null) areas = now;
+            for (int i = 0; i < now.length; i++) areas[i] += (now[i] - areas[i]) / (samples + 1);
+            sharpness = samples == 0 ? sharp : Math.max(sharpness, sharp);
+            samples++;
+            return;
+        }
+        float sum = 0f;
+        float most = 0f;
+        for (int i = 0; i < now.length; i++) {
+            float d = Math.abs(now[i] - areas[i]);
+            sum += d;
+            most = Math.max(most, d);
+        }
+        boolean different = sum / now.length > OTHER_SCENE || most > OTHER_AREA;
+        differentInRow = different ? differentInRow + 1 : 0;
+        if (still) softInRow = sharpness > PLAIN && sharp < sharpness * SOFT ? softInRow + 1 : 0;
+        if (differentInRow >= 2) changed = true;
+        if (softInRow >= SOFT_SAMPLES) soft = true;
+    }
+
+    public synchronized boolean hasChanged() {
+        return changed || soft;
+    }
+
+    /** True when it was softness, not another scene, that was noticed. */
+    public synchronized boolean becameSoft() {
+        return soft;
+    }
+
+    /** Brightness by area relative to the whole, so that exposure changes do not matter. */
+    private static float[] areasOf(byte[] small) {
+        float[] sum = new float[COLUMNS * ROWS];
+        float total = 0f;
+        for (int y = 0, i = 0; y < SMALL_H; y++) {
+            for (int x = 0; x < SMALL_W; x++, i += 4) {
+                int light = (small[i] & 0xFF) + 2 * (small[i + 1] & 0xFF) + (small[i + 2] & 0xFF);
+                sum[y * ROWS / SMALL_H * COLUMNS + x * COLUMNS / SMALL_W] += light;
+                total += light;
+            }
+        }
+        float usual = Math.max(total / sum.length, SMALL_W * SMALL_H / (float) sum.length * 4f * 8f);
+        for (int i = 0; i < sum.length; i++) sum[i] /= usual;
+        return sum;
+    }
+
+    /**
+     * Detail a few pixels wide compared with the contrast of the whole patch; falls when the
+     * lens is out of focus. Pairs of pixels are averaged and the usual noise taken off, because
+     * noise looks like perfect detail.
+     */
+    static float sharpnessOf(byte[] patch) {
+        double detail = 0, sum = 0, square = 0;
+        int count = 0;
+        for (int y = 0; y < PATCH; y += 2) {
+            int row = y * PATCH * 4 + 1;
+            for (int x = 4; x < PATCH - 6; x += 2) {
+                int p = row + x * 4;
+                int middle = (patch[p] & 0xFF) + (patch[p + 4] & 0xFF);
+                int left = (patch[p - 16] & 0xFF) + (patch[p - 12] & 0xFF);
+                int right = (patch[p + 16] & 0xFF) + (patch[p + 20] & 0xFF);
+                int d = 2 * middle - left - right;
+                detail += d * d;
+                sum += middle;
+                square += middle * middle;
+                count++;
+            }
+        }
+        double spread = square / count - sum / count * sum / count;
+        return (float) (Math.max(0, detail / count - NOISE) / (spread + 200));
+    }
+}

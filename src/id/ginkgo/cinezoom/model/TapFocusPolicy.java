@@ -10,16 +10,15 @@ public final class TapFocusPolicy {
     private TapFocusPolicy() {}
 
     /**
+     * There is no time limit: letting go for no reason shows as a twitch.
+     *
      * @param sinceMs      time since the lens settled on the point
      * @param turned       rotation of the phone since the tap in radians, NaN without a gyroscope
      * @param lightStops   change in metered light since then, in stops
-     * @param video        true in the video modes, where a sudden refocus would show
+     * @param otherScene   the picture shows something else now
      */
-    public static boolean shouldRelease(long sinceMs, float turned, float lightStops, boolean video) {
+    public static boolean shouldRelease(long sinceMs, float turned, float lightStops, boolean otherScene) {
         if (sinceMs < SETTLE_MS) return false;
-        if (Math.abs(lightStops) > LIGHT_CHANGE_STOPS) return true;
-        if (Float.isNaN(turned)) return sinceMs > (video ? 10_000L : 6_000L);
-        if (turned > TURNED_RADIANS) return true;
-        return !video && sinceMs > 15_000L;
+        return otherScene || Math.abs(lightStops) > LIGHT_CHANGE_STOPS || turned > TURNED_RADIANS;
     }
 }
