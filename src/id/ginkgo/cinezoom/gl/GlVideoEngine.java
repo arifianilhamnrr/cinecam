@@ -1,6 +1,9 @@
 package id.ginkgo.cinezoom.gl;
 
+import android.graphics.Bitmap;
+import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
+import android.opengl.GLUtils;
 import android.opengl.EGLSurface;
 import android.opengl.GLES11Ext;
 import android.opengl.GLES20;
@@ -15,7 +18,14 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 
+import java.util.function.Supplier;
+
 import id.ginkgo.cinezoom.lut.LutManager;
+import id.ginkgo.cinezoom.model.ExposureBlend;
+import id.ginkgo.cinezoom.model.SceneWatch;
+import id.ginkgo.cinezoom.segmentation.FaceBox;
+import id.ginkgo.cinezoom.segmentation.SceneSegmenter;
+import id.ginkgo.cinezoom.segmentation.Segmenters;
 
 /**
  * OpenGL ES 2.0 Cinema & Liquid Glass Engine:
@@ -42,7 +52,7 @@ public class GlVideoEngine {
              1f,  1f, 1f, 1f
     };
 
-    private static final String VERTEX_SHADER =
+    static final String VERTEX_SHADER =
             "attribute vec4 aPos;\n" +
             "attribute vec2 aTex;\n" +
             "uniform mat4 uTexMatrix;\n" +
@@ -62,7 +72,7 @@ public class GlVideoEngine {
             "}\n";
 
     // Pass 0: Copy OES -> clean display-aligned 2D texture (eliminates stMatrix rotation distortion!)
-    private static final String FRAGMENT_SHADER_CAPTURE_FBO =
+    static final String FRAGMENT_SHADER_CAPTURE_FBO =
             "#extension GL_OES_EGL_image_external : require\n" +
             "precision mediump float;\n" +
             "uniform samplerExternalOES uLiveTex;\n" +
@@ -72,16 +82,19 @@ public class GlVideoEngine {
             "}\n";
 
     // Smooth 9-tap separable Gaussian blur on display-aligned 2D texture (2 passes -> creamy DSLR bokeh, 0 ghosting!)
-    private static final String FRAGMENT_SHADER_SEPARABLE_BLUR =
+    static final String FRAGMENT_SHADER_SEPARABLE_BLUR =
             "precision mediump float;\n" +
             "uniform sampler2D uSrcTex;\n" +
             "uniform vec2 uStep;\n" +
             "uniform float uHighlightBoost;\n" +
+            "uniform sampler2D uMaskTex;\n" +
+            "uniform float uMaskWeight;\n" +
             "varying vec2 vScreenUv;\n" +
             "vec3 sampleWeighted(vec2 uv, float baseW, inout float wSum) {\n" +
             "  vec3 c = texture2D(uSrcTex, clamp(uv, vec2(0.002), vec2(0.998))).rgb;\n" +
             "  float l = dot(c, vec3(0.299, 0.587, 0.114));\n" +
             "  float w = baseW * (1.0 + uHighlightBoost * smoothstep(0.68, 0.98, l));\n" +
+            "  w *= mix(1.0, 0.02 + texture2D(uMaskTex, uv).r, uMaskWeight);\n" +
             "  wSum += w;\n" +
             "  return c * w;\n" +
             "}\n" +
@@ -113,8 +126,10 @@ public class GlVideoEngine {
             "uniform float uFrozenMix;\n" +
             "uniform float uPeaking;\n" +
             "uniform float uBokehStrength;\n" +
+            "uniform float uGhostMode;\n" +
             "uniform float uRotateEnc90;\n" +
             "uniform float uFlipMaskX;\n" +
+            "uniform vec2 uMaskScale;\n" +
             "uniform float uLeicaFilter;\n" +
             "uniform vec2 uTexelStep;\n" +
             "varying vec2 vTexOes;\n" +
@@ -177,12 +192,21 @@ public class GlVideoEngine {
             "  vec2 uprightUv = (uRotateEnc90 > 0.5) ? vec2(vScreenUv.y, 1.0 - vScreenUv.x) : vScreenUv;\n" +
             "  if (uBokehStrength > 0.005 && uFrozenMix < 0.5) {\n" +
             "    vec2 mapUv = (uFlipMaskX > 0.5) ? vec2(1.0 - uprightUv.x, uprightUv.y) : uprightUv;\n" +
+            "    mapUv = (mapUv - 0.5) * uMaskScale + 0.5;\n" +
             "    float blurMask = texture2D(uMaskTex, mapUv).r;\n" +
             "    blurMask = clamp(blurMask * uBokehStrength, 0.0, 1.0);\n" +
             "    if (blurMask > 0.005) {\n" +
             "      vec4 bokeh = texture2D(uBokehTex, mapUv);\n" +
             "      col = mix(col, bokeh, blurMask);\n" +
             "    }\n" +
+            "  }\n" +
+            "  if (uGhostMode > 0.5) {\n" +
+            "    // First half of a double exposure; same formulas as ExposureBlend\n" +
+            "    vec3 ghost = texture2D(uBokehTex, uprightUv).rgb;\n" +
+            "    if (uGhostMode < 1.5) col.rgb = (col.rgb + ghost) * 0.5;\n" +
+            "    else if (uGhostMode < 2.5) col.rgb = 1.0 - (1.0 - col.rgb) * (1.0 - ghost);\n" +
+            "    else if (uGhostMode < 3.5) col.rgb = max(col.rgb, ghost);\n" +
+            "    else col.rgb = min(col.rgb, ghost);\n" +
             "  }\n" +
             "  col.rgb = applyLeicaColor(col.rgb, uLeicaFilter, uprightUv);\n" +
             "  if (uLutEnabled > 0.5) {\n" +
@@ -289,6 +313,16 @@ public class GlVideoEngine {
             "  gl_FragColor = vec4(col, cov);\n" +
             "}\n";
 
+    static final String FRAGMENT_SHADER_OVERLAY =
+            "precision mediump float;\n" +
+            "uniform sampler2D uOverlay;\n" +
+            "uniform float uRotated;\n" +
+            "varying vec2 vScreenUv;\n" +
+            "void main() {\n" +
+            "  vec2 uv = (uRotated > 0.5) ? vec2(vScreenUv.y, 1.0 - vScreenUv.x) : vScreenUv;\n" +
+            "  gl_FragColor = texture2D(uOverlay, vec2(uv.x, 1.0 - uv.y));\n" +
+            "}\n";
+
     public interface SurfaceReadyCallback {
         void onCameraSurfaceReady(SurfaceTexture surfaceTexture, Surface cameraSurface);
     }
@@ -310,8 +344,27 @@ public class GlVideoEngine {
         }
     }
 
-    public interface FallbackFaceListener {
-        void onFallbackFaceChanged(boolean hasFace, float normX, float normY, float normW, float normH);
+    /** Tells when a bokeh subject appears or disappears. */
+    public interface SubjectListener {
+        void onSubjectChanged(boolean present);
+    }
+
+    /** Receives upright copies of whole camera frames, at its own pace. */
+    public interface FrameTap {
+        /** Asked on the GL thread before each copy; return false while still busy. */
+        boolean wantsFrame();
+
+        /** Where to put the next frame; override to reuse memory. */
+        default byte[] buffer(int size) {
+            return new byte[size];
+        }
+
+        /** @param rgba bottom-up pixels as read from OpenGL */
+        void onFrame(byte[] rgba);
+    }
+
+    public interface FaceListener {
+        void onFaceChanged(boolean hasFace, float normX, float normY, float normW, float normH);
     }
 
     private final GyroStabilizer gyroStabilizer;
@@ -347,7 +400,7 @@ public class GlVideoEngine {
     // 1. frozenTex (lens-swap crossfade)
     // 2. sharpBackdropTex (display-aligned sharp preview backdrop for blur & Liquid Glass refraction)
     // 3. blurTexA + blurTexB (2-pass smooth separable optical blur for Cinematic Bokeh AND Liquid Glass!)
-    // 4. segTex + maskTex (96x128 live frame readback + real PersonSegmenter edge-preserving matte!)
+    // 4. segTex + maskTex (live frame readback + SceneSegmenter matte)
     private int fboFrozenId = 0, frozenTexId = 0;
     private int fboSharpId = 0, sharpTexId = 0;
     private int fboBlurAId = 0, blurTexAId = 0;
@@ -357,7 +410,8 @@ public class GlVideoEngine {
 
     private static final int FROZEN_W = 720, FROZEN_H = 1280;
     private static final int BLUR_W = 360, BLUR_H = 640;
-    private static final int SEG_W = 96, SEG_H = 128;
+    /** Width of the frame copy the segmenter looks at; its height follows the preview. */
+    private static final int SEG_WIDTH = 384, SEG_MAX_HEIGHT = 864;
 
     private int mainProgram = 0;
     private int fboProgram = 0;
@@ -381,9 +435,9 @@ public class GlVideoEngine {
     private float frozenSourceScale = 1.0f;
     private volatile float liveGlobalZoom = 1.0f;
     private volatile float appliedIspGlobalZoom = 1.0f;
-    private volatile boolean activeLensIsUltrawide = false;
+    private volatile boolean auxLensActive = false;
     private volatile boolean gpuZoomForMain = false;
-    private volatile float ultrawideBaseZoom = 0.6f;
+    private volatile float auxLensBaseZoom = 0.6f;
 
     // Focus peaking, Leica real-time color grading, 3D Cinema LUT & iOS 27 Liquid Glass transparency slider
     private volatile boolean focusPeakingActive = false;
@@ -404,25 +458,58 @@ public class GlVideoEngine {
     private volatile float targetCineH = 0.25f;
     private volatile boolean targetIsFace = false;
     private volatile boolean targetIsManualSubject = false;
-    private volatile FallbackFaceListener fallbackFaceListener;
+    private volatile FaceListener faceListener;
+    private volatile SubjectListener subjectListener;
+    private volatile boolean reportPresence = false;
+    // GL thread only: watermark laid over the encoded frames
+    private Bitmap overlayBitmap;
+    private Rect overlayContent;
+    private int overlayTex = 0, overlayProgram = 0;
+    private boolean overlayDirty = false;
+    // GL thread only: 0 = no ghost, else ExposureBlend ordinal + 1
+    private int ghostMode = 0;
+    private int ghostFbo = 0, ghostTex = 0;
+    private volatile FrameTap frameTap;
+    private int gyroFbo = 0, gyroTex = 0;
+    private ByteBuffer gyroBuf;
+    private final byte[] gyroPixels = new byte[GyroCalibrator.WIDTH * GyroCalibrator.HEIGHT * 4];
+    private volatile long usualDelayNs = -1L; // between exposure and arrival of a frame
+    private int frameTapW = 0, frameTapH = 0;
+    private boolean frameTapZoomed = false;
+    private FrameTap frameTapDrawn;
 
+    // Small copies for noticing scene changes: the whole picture above, a piece of its middle below
+    private static final long SCENE_INTERVAL_MS = 62L;
+    private volatile SceneListener sceneListener;
+    private int sceneFbo = 0, sceneTex = 0, patchFbo = 0, patchTex = 0;
+    private ByteBuffer sceneBuf;
+    private final byte[] sceneSmall = new byte[SceneWatch.SMALL_W * SceneWatch.SMALL_H * 4];
+    private final byte[] scenePatch = new byte[SceneWatch.PATCH * SceneWatch.PATCH * 4];
+    private boolean sceneDrawn = false;
+    private boolean patchDrawn = false;
+    private int patchTurn = 0;
+    private long lastSceneMs = 0L;
+    private int frameTapFbo = 0, frameTapTex = 0;
+    private ByteBuffer frameTapBuf;
+    private final Supplier<SceneSegmenter> segmenterSource;
+    private SceneSegmenter segmenter; // segmentation thread only
+    private volatile boolean resetSegmenter = false;
+    private volatile boolean cleanEncoder = false;
+
+    // GL thread
+    private int segW = 0, segH = 0;
     private ByteBuffer segReadBuf;
-    private final byte[] segWorkRgba = new byte[SEG_W * SEG_H * 4];
-    private final int[] segArgb = new int[SEG_W * SEG_H];
-    private final float[] segRawMask = new float[SEG_W * SEG_H];
-    private final float[] segEmaMask = new float[SEG_W * SEG_H];
-    private final byte[] segUploadBytes = new byte[SEG_W * SEG_H * 4];
+    private int maskTexW = 0, maskTexH = 0;
     private ByteBuffer maskUploadBuf;
+    // handed from the segmentation thread to the GL thread
     private final Object maskLock = new Object();
+    private byte[] pendingMask;
+    private int pendingMaskW, pendingMaskH;
     private volatile boolean segInFlight = false;
     private volatile boolean maskNeedsUpload = false;
     private volatile boolean segHasValidMask = false;
-    private boolean segHadMaskPrev = false;
+    private boolean segHadSubject = false; // segmentation thread only
     private int segFrameTick = 0;
-    private long lastFallbackCheckMs = 0L;
-    private long lastFallbackSeenMs = 0L;
-    private final float[] fallbackFaceRect = new float[]{0.5f, 0.45f, 0.28f, 0.25f};
-    private boolean fallbackFaceActive = false;
     private float curBokehAlpha = 0f;
 
     // QWEA0 Liquid Glass shapes rendered on Preview
@@ -459,8 +546,9 @@ public class GlVideoEngine {
         }
     };
 
-    public GlVideoEngine(GyroStabilizer gyroStabilizer) {
+    public GlVideoEngine(GyroStabilizer gyroStabilizer, Supplier<SceneSegmenter> segmenterSource) {
         this.gyroStabilizer = gyroStabilizer;
+        this.segmenterSource = segmenterSource;
         Matrix.setIdentityM(stMatrix, 0);
         Matrix.setIdentityM(identityMatrix, 0);
         quadBuf = ByteBuffer.allocateDirect(FULL_QUAD.length * 4)
@@ -468,13 +556,15 @@ public class GlVideoEngine {
                 .asFloatBuffer();
         quadBuf.put(FULL_QUAD);
         quadBuf.position(0);
-        segReadBuf = ByteBuffer.allocateDirect(SEG_W * SEG_H * 4).order(ByteOrder.nativeOrder());
-        maskUploadBuf = ByteBuffer.allocateDirect(SEG_W * SEG_H * 4).order(ByteOrder.nativeOrder());
         lutUploadBuf = ByteBuffer.allocateDirect(LutManager.ATLAS_BYTES).order(ByteOrder.nativeOrder());
     }
 
-    public void setFallbackFaceListener(FallbackFaceListener listener) {
-        this.fallbackFaceListener = listener;
+    public void setFaceListener(FaceListener listener) {
+        this.faceListener = listener;
+    }
+
+    public void setSubjectListener(SubjectListener listener) {
+        this.subjectListener = listener;
     }
 
     public void start(SurfaceReadyCallback callback) {
@@ -558,6 +648,7 @@ public class GlVideoEngine {
             cameraBufW = safeW;
             cameraBufH = safeH;
             frontMirrored = isFront;
+            resetSegmenter = true; // another lens or format: forget the old scene
             if (cameraSurfaceTexture != null) {
                 cameraSurfaceTexture.setDefaultBufferSize(cameraBufW, cameraBufH);
             }
@@ -648,20 +739,27 @@ public class GlVideoEngine {
         }
         encoderRotateLandscape90 = false;
         trueHighSpeedSlowMo = false;
+        cleanEncoder = false;
+        overlayBitmap = null;
+        overlayContent = null;
         onEncoderFrameRendered = null;
     }
 
     public void setLiveGlobalZoom(float globalZoom) {
-        this.liveGlobalZoom = Math.max(0.5f, globalZoom);
+        this.liveGlobalZoom = Math.max(0.4f, globalZoom);
     }
 
     public void setAppliedIspGlobalZoom(float appliedGlobalZoom) {
-        this.appliedIspGlobalZoom = Math.max(0.5f, appliedGlobalZoom);
+        this.appliedIspGlobalZoom = Math.max(0.4f, appliedGlobalZoom);
     }
 
-    public void setUltrawideZoomState(boolean isUltrawide, float uwBase) {
-        this.activeLensIsUltrawide = isUltrawide;
-        this.ultrawideBaseZoom = Math.max(0.4f, uwBase);
+    /**
+     * @param aux  an ultrawide or telephoto is streaming, so the GPU scales its frames
+     * @param base zoom value at which that lens shows its native field of view
+     */
+    public void setAuxLensZoomState(boolean aux, float base) {
+        this.auxLensActive = aux;
+        this.auxLensBaseZoom = Math.max(0.4f, base);
     }
 
     /** In 4K UHD video mode, run silky 60fps floating-point GPU zoom on Main while keeping 4K ISP steady at 1.0x! */
@@ -677,15 +775,17 @@ public class GlVideoEngine {
         this.glassShapes = (shapes != null) ? shapes : new GlassShape[0];
     }
 
-    public void beginLensTransition(float currentGlobalZoom, boolean fromUltrawide) {
+    /** Call before switching {@link #setAuxLensZoomState} to the new lens. */
+    public void beginLensTransition(float currentGlobalZoom, boolean fromAux) {
         if (glHandler == null) return;
+        final float fromBase = auxLensBaseZoom;
         glHandler.post(() -> {
             if (hasFrame) {
                 captureLiveFrameToFbo(fboFrozenId, FROZEN_W, FROZEN_H, identityMatrix);
             }
-            frozenBaseGlobalZoom = Math.max(0.5f, currentGlobalZoom);
-            frozenSourceScale = fromUltrawide
-                    ? Math.max(1.0f, Math.min(4.0f, frozenBaseGlobalZoom / Math.max(0.4f, ultrawideBaseZoom)))
+            frozenBaseGlobalZoom = Math.max(0.4f, currentGlobalZoom);
+            frozenSourceScale = fromAux
+                    ? Math.max(1.0f, Math.min(4.0f, frozenBaseGlobalZoom / Math.max(0.4f, fromBase)))
                     : (gpuZoomForMain ? Math.max(1.0f, Math.min(8.0f, frozenBaseGlobalZoom)) : 1.0f);
             liveGlobalZoom = frozenBaseGlobalZoom;
             waitingForNewLensFrame = true;
@@ -734,9 +834,10 @@ public class GlVideoEngine {
     public void setCinematicBokeh(boolean enabled, float fStop) {
         this.cinematicBokehEnabled = enabled;
         this.cinematicFStop = Math.max(1.4f, Math.min(8.0f, fStop));
+        this.reportPresence = true; // the screen may have forgotten what it was told
         if (!enabled) {
             this.segHasValidMask = false;
-            this.fallbackFaceActive = false;
+            this.resetSegmenter = true;
             this.curBokehAlpha = 0f;
         }
     }
@@ -749,12 +850,34 @@ public class GlVideoEngine {
         this.targetCineH = Math.max(0.14f, Math.min(0.55f, normH));
         this.targetIsFace = isPortraitFace;
         this.targetIsManualSubject = isManualTap;
-        if (isPortraitFace || isManualTap) {
-            this.fallbackFaceActive = false;
-        }
+    }
+
+    /**
+     * Lays a watermark over everything recorded from now until the encoder is detached.
+     *
+     * @param overlay transparent picture covering the whole frame, in portrait orientation
+     * @param content where in it the camera image goes (equal to the whole for plain stamps)
+     */
+    public void setEncoderOverlay(Bitmap overlay, Rect content) {
+        if (glHandler == null) return;
+        glHandler.post(() -> {
+            overlayBitmap = overlay;
+            overlayContent = content;
+            overlayDirty = true;
+        });
+    }
+
+    /**
+     * Records the plain picture while the preview keeps its bokeh, so that the finishing pass
+     * can redo the blur from untouched pixels.
+     */
+    public void setCleanRecording(boolean clean) {
+        // Queued behind attachEncoderSurface; detaching the encoder switches it off again
+        if (glHandler != null) glHandler.post(() -> cleanEncoder = clean);
     }
 
     public void release() {
+        frameTap = null;
         if (glHandler == null) return;
         final Object lock = new Object();
         glHandler.post(() -> {
@@ -807,6 +930,12 @@ public class GlVideoEngine {
             Log.w(TAG, "updateTexImage failed", e);
             return;
         }
+        long timestampNs = cameraSurfaceTexture.getTimestamp();
+        // Drawn with the last frame and finished by now, so reading does not hold anything up
+        readSceneSample();
+        readFrameForTap();
+        gyroStabilizer.onFrame(timestampNs, stMatrix, frontMirrored, cameraBufW, cameraBufH,
+                computeLiveMicroZoomScale());
         if (waitingForNewLensFrame && newLensSignaled) {
             settleFramesRemaining--;
             if (settleFramesRemaining <= 0) {
@@ -817,7 +946,270 @@ public class GlVideoEngine {
                 crossfadeStartMs = SystemClock.uptimeMillis();
             }
         }
-        renderAllOutputs(System.nanoTime());
+        renderAllOutputs(evenTime(timestampNs));
+        if (gyroStabilizer.wantsSample()) sampleForGyro();
+        copyFrameForTap();
+        drawSceneSample();
+    }
+
+    /** Receives a tiny copy of the picture and a piece of its middle a few times per second. */
+    public interface SceneListener {
+        /** @param patch only every other time, else null; {@code place} says where it is from */
+        void onSceneSample(byte[] small, byte[] patch, int place);
+    }
+
+    public void setSceneListener(SceneListener listener) {
+        sceneListener = listener;
+    }
+
+    private void drawSceneSample() {
+        long now = SystemClock.uptimeMillis();
+        if (sceneListener == null || frameTap != null && !frameTapZoomed || now - lastSceneMs < SCENE_INTERVAL_MS) return;
+        lastSceneMs = now;
+        eglCore.makeDummyCurrent();
+        if (sceneFbo == 0) {
+            int[] ids = new int[2];
+            GLES20.glGenTextures(2, ids, 0);
+            sceneTex = ids[0];
+            patchTex = ids[1];
+            GLES20.glGenFramebuffers(2, ids, 0);
+            sceneFbo = ids[0];
+            patchFbo = ids[1];
+            setupFboTexture(sceneFbo, sceneTex, SceneWatch.SMALL_W, SceneWatch.SMALL_H);
+            setupFboTexture(patchFbo, patchTex, SceneWatch.PATCH, SceneWatch.PATCH);
+            sceneBuf = ByteBuffer.allocateDirect(scenePatch.length).order(ByteOrder.nativeOrder());
+        }
+        captureLiveFrameToFbo(sceneFbo, SceneWatch.SMALL_W, SceneWatch.SMALL_H, identityMatrix);
+        sceneDrawn = true;
+        patchDrawn = !patchDrawn;
+        if (!patchDrawn) return;
+        float[] middle = new float[16];
+        Matrix.setIdentityM(middle, 0);
+        patchTurn = (patchTurn + 1) % 4; // the middle twice as often: 0, 1, 0, 2
+        Matrix.translateM(middle, 0, 0f, patchPlace() == 1 ? 0.2f : patchPlace() == 2 ? -0.2f : 0f, 0f);
+        Matrix.scaleM(middle, 0, SceneWatch.PATCH / (float) Math.max(1, Math.min(cameraBufW, cameraBufH)),
+                SceneWatch.PATCH / (float) Math.max(1, Math.max(cameraBufW, cameraBufH)), 1f);
+        captureLiveFrameToFbo(patchFbo, SceneWatch.PATCH, SceneWatch.PATCH, middle);
+    }
+
+    private void readSceneSample() {
+        if (!sceneDrawn) return;
+        sceneDrawn = false;
+        SceneListener listener = sceneListener;
+        if (listener == null) return;
+        eglCore.makeDummyCurrent();
+        readFbo(sceneFbo, SceneWatch.SMALL_W, SceneWatch.SMALL_H, sceneBuf, sceneSmall);
+        if (patchDrawn) readFbo(patchFbo, SceneWatch.PATCH, SceneWatch.PATCH, sceneBuf, scenePatch);
+        listener.onSceneSample(sceneSmall, patchDrawn ? scenePatch : null, patchPlace());
+    }
+
+    private int patchPlace() {
+        return patchTurn == 1 ? 1 : patchTurn == 3 ? 2 : 0;
+    }
+
+    private static void readFbo(int fbo, int w, int h, ByteBuffer buffer, byte[] into) {
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo);
+        buffer.position(0);
+        GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buffer);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+        buffer.position(0);
+        buffer.get(into);
+    }
+
+    /** Time a frame usually takes from the sensor to the screen and the recording. */
+    public long frameDelayNs() {
+        return Math.max(0L, usualDelayNs);
+    }
+
+    /** Reads a small copy of the whole camera stream, as it came. */
+    private void sampleForGyro() {
+        int w = GyroCalibrator.WIDTH;
+        int h = GyroCalibrator.HEIGHT;
+        eglCore.makeDummyCurrent();
+        if (gyroFbo == 0) {
+            int[] ids = new int[1];
+            GLES20.glGenTextures(1, ids, 0);
+            gyroTex = ids[0];
+            GLES20.glGenFramebuffers(1, ids, 0);
+            gyroFbo = ids[0];
+            setupFboTexture(gyroFbo, gyroTex, w, h);
+            gyroBuf = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder());
+        }
+        captureLiveFrameToFbo(gyroFbo, w, h, identityMatrix);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, gyroFbo);
+        gyroBuf.position(0);
+        GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, gyroBuf);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+        gyroBuf.position(0);
+        gyroBuf.get(gyroPixels);
+        gyroStabilizer.onSample(gyroPixels);
+    }
+
+    /**
+     * When this frame would have arrived without the hiccups of delivery. Recording by arrival
+     * time makes steady movement stutter, and drops frames that come right after a late one.
+     */
+    private long evenTime(long timestampNs) {
+        long now = System.nanoTime();
+        long taken = GyroStabilizer.sinceBoot(timestampNs) - (SystemClock.elapsedRealtimeNanos() - now);
+        long delay = now - taken;
+        if (delay < 0L || delay > 1_000_000_000L) return now; // not a usable clock
+        if (usualDelayNs < 0L || Math.abs(delay - usualDelayNs) > 80_000_000L) {
+            usualDelayNs = delay;
+        } else {
+            usualDelayNs += (delay - usualDelayNs) / 20L;
+        }
+        return taken + usualDelayNs;
+    }
+
+    /** Keeps what the viewfinder shows now and blends it over the live picture from here on. */
+    public void captureGhost(ExposureBlend blend) {
+        if (glHandler == null) return;
+        glHandler.post(() -> {
+            if (!hasFrame || eglCore == null) return;
+            eglCore.makeDummyCurrent();
+            int w = 720;
+            int h = Math.max(16, Math.round(w * previewH / (float) Math.max(1, previewW)));
+            if (ghostTex == 0) {
+                int[] ids = new int[1];
+                GLES20.glGenTextures(1, ids, 0);
+                ghostTex = ids[0];
+                GLES20.glGenFramebuffers(1, ids, 0);
+                ghostFbo = ids[0];
+            }
+            setupFboTexture(ghostFbo, ghostTex, w, h);
+            float[] matrix = new float[16];
+            buildSingleMatrix(matrix, previewW, previewH, frontMirrored && frontPreviewMirror,
+                    computeLiveMicroZoomScale(), false);
+            captureLiveFrameToFbo(ghostFbo, w, h, matrix);
+            ghostMode = blend.ordinal() + 1;
+        });
+    }
+
+    public void setGhostBlend(ExposureBlend blend) {
+        if (glHandler == null) return;
+        glHandler.post(() -> {
+            if (ghostMode > 0) ghostMode = blend.ordinal() + 1;
+        });
+    }
+
+    public void clearGhost() {
+        if (glHandler != null) glHandler.post(() -> ghostMode = 0);
+    }
+
+    /** Starts or stops copying whole frames (no screen crop, no zoom) at the given size. */
+    public void setFrameTap(FrameTap tap, int width, int height) {
+        setTap(tap, width, height, false);
+    }
+
+    /** Like {@link #setFrameTap}, but with the zoom of the viewfinder; never mirrored. */
+    public void setViewfinderTap(FrameTap tap, int width, int height) {
+        setTap(tap, width, height, true);
+    }
+
+    private void setTap(FrameTap tap, int width, int height, boolean zoomed) {
+        if (glHandler == null) return;
+        glHandler.post(() -> {
+            frameTap = tap;
+            if (tap != null) {
+                frameTapW = width;
+                frameTapH = height;
+                frameTapZoomed = zoomed;
+                frameTapDrawn = null; // the size may have changed
+            }
+        });
+    }
+
+    /** Camera image into its place inside the encoder frame, then the watermark on top. */
+    private void drawWithOverlay(float frozenMix) {
+        // Content rectangle as fractions of the portrait frame, origin bottom left
+        float fullW = overlayBitmap.getWidth();
+        float fullH = overlayBitmap.getHeight();
+        float left = overlayContent.left / fullW;
+        float bottom = 1f - overlayContent.bottom / fullH;
+        float width = overlayContent.width() / fullW;
+        float height = overlayContent.height() / fullH;
+        boolean rotated = encoderRotateLandscape90;
+        int x = Math.round(encoderW * (rotated ? 1f - bottom - height : left));
+        int y = Math.round(encoderH * (rotated ? left : bottom));
+        int w = Math.round(encoderW * (rotated ? height : width));
+        int h = Math.round(encoderH * (rotated ? width : height));
+
+        GLES20.glViewport(x, y, w, h);
+        buildMatrices(w, h, false, rotated);
+        drawMainPass(frozenMix, false, w, h, false, rotated, !cleanEncoder);
+
+        GLES20.glViewport(0, 0, encoderW, encoderH);
+        if (overlayProgram == 0) overlayProgram = createProgram(VERTEX_SHADER, FRAGMENT_SHADER_OVERLAY);
+        if (overlayTex == 0) {
+            int[] ids = new int[1];
+            GLES20.glGenTextures(1, ids, 0);
+            overlayTex = ids[0];
+            overlayDirty = true;
+        }
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, overlayTex);
+        if (overlayDirty) {
+            overlayDirty = false;
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, overlayBitmap, 0);
+        }
+        GLES20.glUseProgram(overlayProgram);
+        int aPos = GLES20.glGetAttribLocation(overlayProgram, "aPos");
+        int aTex = GLES20.glGetAttribLocation(overlayProgram, "aTex");
+        for (String name : new String[]{"uTexMatrix", "uLiveMatrix", "uFrozenMatrix"}) {
+            int location = GLES20.glGetUniformLocation(overlayProgram, name);
+            if (location >= 0) GLES20.glUniformMatrix4fv(location, 1, false, identityMatrix, 0);
+        }
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(overlayProgram, "uRotated"), rotated ? 1f : 0f);
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(overlayProgram, "uOverlay"), 0);
+        // Bitmaps upload with premultiplied alpha
+        GLES20.glEnable(GLES20.GL_BLEND);
+        GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA);
+        bindQuad(aPos, aTex);
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+        GLES20.glDisable(GLES20.GL_BLEND);
+    }
+
+    private void copyFrameForTap() {
+        FrameTap tap = frameTap;
+        if (tap == null || !hasFrame || !tap.wantsFrame()) return;
+        eglCore.makeDummyCurrent();
+        if (frameTapFbo == 0) {
+            int[] ids = new int[1];
+            GLES20.glGenTextures(1, ids, 0);
+            frameTapTex = ids[0];
+            GLES20.glGenFramebuffers(1, ids, 0);
+            frameTapFbo = ids[0];
+        }
+        if (frameTapBuf == null || frameTapBuf.capacity() != frameTapW * frameTapH * 4) {
+            frameTapBuf = ByteBuffer.allocateDirect(frameTapW * frameTapH * 4).order(ByteOrder.nativeOrder());
+            setupFboTexture(frameTapFbo, frameTapTex, frameTapW, frameTapH);
+        }
+        float[] matrix = new float[16];
+        buildSingleMatrix(matrix, frameTapW, frameTapH, false,
+                frameTapZoomed ? computeLiveMicroZoomScale() : 1.0f, false);
+        captureLiveFrameToFbo(frameTapFbo, frameTapW, frameTapH, matrix);
+        frameTapDrawn = tap;
+        if (!frameTapZoomed) readFrameForTap(); // must fit the moment it was taken
+    }
+
+    private void readFrameForTap() {
+        FrameTap tap = frameTapDrawn;
+        frameTapDrawn = null;
+        if (tap == null || tap != frameTap) return;
+        eglCore.makeDummyCurrent();
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, frameTapFbo);
+        frameTapBuf.position(0);
+        GLES20.glReadPixels(0, 0, frameTapW, frameTapH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, frameTapBuf);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+        byte[] rgba = tap.buffer(frameTapW * frameTapH * 4);
+        frameTapBuf.position(0);
+        frameTapBuf.get(rgba);
+        tap.onFrame(rgba);
     }
 
     private float computeFrozenMix() {
@@ -839,116 +1231,80 @@ public class GlVideoEngine {
 
     private void dispatchAsyncSegmentation() {
         if (segHandler == null || segInFlight || !hasFrame) return;
-        // Capture preview-aligned upright live frame into tiny 96x128 FBO and read back (~49KB, <0.3ms)
+        ensureSegmentationBuffers();
+        // Capture the preview-aligned upright live frame and read it back
         buildSingleMatrix(liveMatrix, previewW, previewH, frontMirrored && frontPreviewMirror, computeLiveMicroZoomScale(), false);
-        captureLiveFrameToFbo(fboSegId, SEG_W, SEG_H, liveMatrix);
+        captureLiveFrameToFbo(fboSegId, segW, segH, liveMatrix);
 
         eglCore.makeDummyCurrent();
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboSegId);
         segReadBuf.position(0);
-        GLES20.glReadPixels(0, 0, SEG_W, SEG_H, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, segReadBuf);
+        GLES20.glReadPixels(0, 0, segW, segH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, segReadBuf);
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
 
+        final int w = segW;
+        final int h = segH;
+        final byte[] rgba = new byte[w * h * 4];
         segReadBuf.position(0);
-        segReadBuf.get(segWorkRgba);
+        segReadBuf.get(rgba);
         segInFlight = true;
 
-        final boolean halFace = targetIsFace;
-        final boolean manualTap = targetIsManualSubject;
-        final float sx = targetCineX;
-        final float sy = targetCineY;
-        final float sw = targetCineW;
-        final float sh = targetCineH;
+        final SceneSegmenter.Target target = new SceneSegmenter.Target(targetIsManualSubject, targetIsFace,
+                targetCineX, targetCineY, targetCineW, targetCineH);
 
         segHandler.post(() -> {
             try {
-                // Flip GL bottom-up RGBA -> top-left upright ARGB_8888
-                for (int y = 0; y < SEG_H; y++) {
-                    int srcRow = (SEG_H - 1 - y) * SEG_W * 4;
-                    int dstRow = y * SEG_W;
-                    for (int x = 0; x < SEG_W; x++) {
-                        int off = srcRow + x * 4;
-                        int r = segWorkRgba[off] & 0xFF;
-                        int g = segWorkRgba[off + 1] & 0xFF;
-                        int b = segWorkRgba[off + 2] & 0xFF;
-                        segArgb[dstRow + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                if (segmenter == null) segmenter = segmenterSource.get();
+                if (resetSegmenter) {
+                    resetSegmenter = false;
+                    segmenter.reset();
+                    segHadSubject = false;
+                }
+                int[] argb = topDownArgb(rgba, w, h);
+                int mw = w / 2;
+                int mh = h / 2;
+                float[] background = new float[mw * mh];
+                SceneSegmenter.Result result = segmenter.segment(argb, w, h, target, mw, mh, background);
+
+                FaceListener faceTarget = faceListener;
+                if (faceTarget != null && !target.tap && Segmenters.detectsFaces()) {
+                    FaceBox f = result.face;
+                    if (f != null) {
+                        faceTarget.onFaceChanged(true, f.x, f.y, f.width, f.height);
+                    } else {
+                        faceTarget.onFaceChanged(false, 0.5f, 0.45f, 0.28f, 0.25f);
                     }
                 }
+                SubjectListener sl = subjectListener;
+                if (sl != null && (result.found != segHadSubject || reportPresence)) {
+                    reportPresence = false;
+                    sl.onSubjectChanged(result.found);
+                }
+                segHadSubject = result.found;
 
-                boolean effFace = halFace;
-                boolean effManual = manualTap;
-                float effX = sx, effY = sy, effW = sw, effH = sh;
-
-                // Lightweight CPU FaceDetector fallback (~4Hz) if HAL didn't report a face & user didn't tap
-                if (!effFace && !effManual) {
-                    long nowMs = SystemClock.uptimeMillis();
-                    if (nowMs - lastFallbackCheckMs >= 240L) {
-                        lastFallbackCheckMs = nowMs;
-                        float[] det = new float[4];
-                        if (PersonSegmenter.detectFace(segArgb, SEG_W, SEG_H, det)) {
-                            fallbackFaceRect[0] = det[0];
-                            fallbackFaceRect[1] = det[1];
-                            fallbackFaceRect[2] = det[2];
-                            fallbackFaceRect[3] = det[3];
-                            lastFallbackSeenMs = nowMs;
-                            if (!fallbackFaceActive) {
-                                fallbackFaceActive = true;
-                            }
-                            FallbackFaceListener fl = fallbackFaceListener;
-                            if (fl != null) fl.onFallbackFaceChanged(true, det[0], det[1], det[2], det[3]);
-                        } else if (fallbackFaceActive && (nowMs - lastFallbackSeenMs) > 650L) {
-                            fallbackFaceActive = false;
-                            FallbackFaceListener fl = fallbackFaceListener;
-                            if (fl != null) fl.onFallbackFaceChanged(false, 0.5f, 0.45f, 0.28f, 0.25f);
+                if (result.found) {
+                    // Pack the top-left mask back into a GL bottom-up RGBA buffer
+                    byte[] packed = new byte[mw * mh * 4];
+                    for (int y = 0; y < mh; y++) {
+                        int srcRow = (mh - 1 - y) * mw;
+                        for (int x = 0; x < mw; x++) {
+                            byte v = (byte) Math.round(background[srcRow + x] * 255f);
+                            int off = (y * mw + x) * 4;
+                            packed[off] = v;
+                            packed[off + 1] = v;
+                            packed[off + 2] = v;
+                            packed[off + 3] = (byte) 255;
                         }
                     }
-                    if (fallbackFaceActive) {
-                        effFace = true;
-                        effX = fallbackFaceRect[0];
-                        effY = fallbackFaceRect[1];
-                        effW = fallbackFaceRect[2];
-                        effH = fallbackFaceRect[3];
+                    synchronized (maskLock) {
+                        pendingMask = packed;
+                        pendingMaskW = mw;
+                        pendingMaskH = mh;
+                        maskNeedsUpload = true;
                     }
                 }
-
-                boolean hasMask = PersonSegmenter.computeMask(
-                        segArgb, SEG_W, SEG_H,
-                        effFace, effManual,
-                        effX, effY, effW, effH,
-                        segRawMask);
-
-                if (hasMask) {
-                    float blend = segHadMaskPrev ? 0.42f : 1.0f;
-                    for (int i = 0; i < segRawMask.length; i++) {
-                        segEmaMask[i] += (segRawMask[i] - segEmaMask[i]) * blend;
-                    }
-                    segHadMaskPrev = true;
-                    segHasValidMask = true;
-                } else {
-                    for (int i = 0; i < segEmaMask.length; i++) {
-                        segEmaMask[i] = 0f;
-                    }
-                    segHadMaskPrev = false;
-                    segHasValidMask = false;
-                }
-
-                // Pack top-left mask back into GL bottom-up RGBA buffer
-                synchronized (maskLock) {
-                    for (int y = 0; y < SEG_H; y++) {
-                        int srcRow = (SEG_H - 1 - y) * SEG_W;
-                        int dstRow = y * SEG_W * 4;
-                        for (int x = 0; x < SEG_W; x++) {
-                            int v = Math.max(0, Math.min(255, Math.round(segEmaMask[srcRow + x] * 255f)));
-                            byte bv = (byte) v;
-                            int off = dstRow + x * 4;
-                            segUploadBytes[off] = bv;
-                            segUploadBytes[off + 1] = bv;
-                            segUploadBytes[off + 2] = bv;
-                            segUploadBytes[off + 3] = (byte) 255;
-                        }
-                    }
-                    maskNeedsUpload = true;
-                }
+                // The last matte stays in the texture while the bokeh fades out
+                segHasValidMask = result.found;
             } catch (Throwable t) {
                 Log.w(TAG, "Async segmentation failed", t);
             } finally {
@@ -957,18 +1313,58 @@ public class GlVideoEngine {
         });
     }
 
+    private static int[] topDownArgb(byte[] rgba, int w, int h) {
+        int[] argb = new int[w * h];
+        for (int y = 0; y < h; y++) {
+            int src = (h - 1 - y) * w * 4;
+            for (int x = 0; x < w; x++, src += 4) {
+                argb[y * w + x] = 0xFF000000 | ((rgba[src] & 0xFF) << 16)
+                        | ((rgba[src + 1] & 0xFF) << 8) | (rgba[src + 2] & 0xFF);
+            }
+        }
+        return argb;
+    }
+
+    private void ensureSegmentationBuffers() {
+        int w = SEG_WIDTH;
+        int h = Math.max(SEG_WIDTH, Math.min(SEG_MAX_HEIGHT,
+                Math.round(SEG_WIDTH * previewH / (float) Math.max(1, previewW)) & ~1));
+        if (w == segW && h == segH) return;
+        segW = w;
+        segH = h;
+        segReadBuf = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder());
+        eglCore.makeDummyCurrent();
+        setupFboTexture(fboSegId, segTexId, w, h);
+    }
+
     private void uploadPendingMaskIfNeeded() {
         if (!maskNeedsUpload || maskTexId == 0) return;
+        byte[] data;
+        int w, h;
         synchronized (maskLock) {
-            maskUploadBuf.position(0);
-            maskUploadBuf.put(segUploadBytes);
-            maskUploadBuf.position(0);
+            data = pendingMask;
+            w = pendingMaskW;
+            h = pendingMaskH;
             maskNeedsUpload = false;
         }
+        if (data == null) return;
+        if (maskUploadBuf == null || maskUploadBuf.capacity() < data.length) {
+            maskUploadBuf = ByteBuffer.allocateDirect(data.length).order(ByteOrder.nativeOrder());
+        }
+        maskUploadBuf.position(0);
+        maskUploadBuf.put(data);
+        maskUploadBuf.position(0);
         eglCore.makeDummyCurrent();
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexId);
-        GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, SEG_W, SEG_H,
-                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, maskUploadBuf);
+        if (w != maskTexW || h != maskTexH) {
+            maskTexW = w;
+            maskTexH = h;
+            GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0,
+                    GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, maskUploadBuf);
+        } else {
+            GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, w, h,
+                    GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, maskUploadBuf);
+        }
     }
 
     private void uploadPendingLutIfNeeded() {
@@ -1035,8 +1431,16 @@ public class GlVideoEngine {
                 hlBoost = 0.0f;
             }
 
-            runSeparableBlurPass(sharpTexId, fboBlurAId, stepScale / BLUR_W, 0f, hlBoost);
-            runSeparableBlurPass(blurTexAId, fboBlurBId, 0f, stepScale / BLUR_H, hlBoost);
+            float maskWeight = bokehVisibleNow ? 1f : 0f;
+            // Two tighter iterations look smoother than one wide one, which shows ghost edges
+            float step = bokehVisibleNow ? stepScale * 0.8f : stepScale;
+            runSeparableBlurPass(sharpTexId, fboBlurAId, step / BLUR_W, 0f, hlBoost, maskWeight);
+            runSeparableBlurPass(blurTexAId, fboBlurBId, 0f, step / BLUR_H, hlBoost, maskWeight);
+            if (bokehVisibleNow) {
+                float fine = stepScale * 0.45f;
+                runSeparableBlurPass(blurTexBId, fboBlurAId, fine / BLUR_W, 0f, 0f, maskWeight);
+                runSeparableBlurPass(blurTexAId, fboBlurBId, 0f, fine / BLUR_H, 0f, maskWeight);
+            }
         }
 
         // 1. Render Preview (60fps, optional focus peaking, + live iOS 27 Liquid Glass UI pass!)
@@ -1045,7 +1449,7 @@ public class GlVideoEngine {
             eglCore.makeCurrent(previewEglSurface);
             GLES20.glViewport(0, 0, previewW, previewH);
             buildMatrices(previewW, previewH, frontMirrored && frontPreviewMirror, false);
-            drawMainPass(frozenMix, focusPeakingActive, previewW, previewH, true, false);
+            drawMainPass(frozenMix, focusPeakingActive, previewW, previewH, true, false, true);
 
             if (needGlass) {
                 drawLiquidGlassPass(activeGlass);
@@ -1097,9 +1501,13 @@ public class GlVideoEngine {
                 encodedFrameCount++;
 
                 eglCore.makeCurrent(encoderEglSurface);
-                GLES20.glViewport(0, 0, encoderW, encoderH);
-                buildMatrices(encoderW, encoderH, false, encoderRotateLandscape90);
-                drawMainPass(frozenMix, false, encoderW, encoderH, false, encoderRotateLandscape90);
+                if (overlayBitmap == null) {
+                    GLES20.glViewport(0, 0, encoderW, encoderH);
+                    buildMatrices(encoderW, encoderH, false, encoderRotateLandscape90);
+                    drawMainPass(frozenMix, false, encoderW, encoderH, false, encoderRotateLandscape90, !cleanEncoder);
+                } else {
+                    drawWithOverlay(frozenMix);
+                }
                 eglCore.setPresentationTime(encoderEglSurface, ptsNs);
                 eglCore.swapBuffers(encoderEglSurface);
                 if (onEncoderFrameRendered != null) {
@@ -1117,8 +1525,8 @@ public class GlVideoEngine {
      * - On 1080p / Photo Main/Front: keep at 1.0x so native Camera2 CONTROL_ZOOM_RATIO handles ISP zoom cleanly.
      */
     private float computeLiveMicroZoomScale() {
-        if (activeLensIsUltrawide) {
-            return Math.max(1.0f, Math.min(6.0f, liveGlobalZoom / Math.max(0.4f, ultrawideBaseZoom)));
+        if (auxLensActive) {
+            return Math.max(1.0f, Math.min(6.0f, liveGlobalZoom / Math.max(0.4f, auxLensBaseZoom)));
         }
         if (gpuZoomForMain) {
             return Math.max(1.0f, Math.min(8.0f, liveGlobalZoom));
@@ -1163,11 +1571,13 @@ public class GlVideoEngine {
         float sx = scaleX * invZoom * (mirrorX ? -1f : 1f);
         float sy = scaleY * invZoom;
 
-        Matrix.translateM(outMat, 0, gyroStabilizer.getShiftX(), gyroStabilizer.getShiftY(), 0f);
-        float rollDeg = (float) Math.toDegrees(gyroStabilizer.getRollRad());
-        if (Math.abs(rollDeg) > 0.01f) {
-            Matrix.rotateM(outMat, 0, rollDeg, 0f, 0f, 1f);
-        }
+        float[] steady = gyroStabilizer.affine();
+        outMat[0] = steady[0];
+        outMat[4] = steady[1];
+        outMat[12] = steady[2];
+        outMat[1] = steady[3];
+        outMat[5] = steady[4];
+        outMat[13] = steady[5];
         Matrix.scaleM(outMat, 0, sx, sy, 1f);
         if (rotateLandscape90) {
             // Maps landscape 3840x2160 buffer coords -> upright portrait coords before scaling
@@ -1202,7 +1612,8 @@ public class GlVideoEngine {
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
     }
 
-    private void runSeparableBlurPass(int srcTexId, int dstFboId, float stepX, float stepY, float highlightBoost) {
+    private void runSeparableBlurPass(int srcTexId, int dstFboId, float stepX, float stepY,
+                                      float highlightBoost, float maskWeight) {
         eglCore.makeDummyCurrent();
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, dstFboId);
         GLES20.glViewport(0, 0, BLUR_W, BLUR_H);
@@ -1222,6 +1633,10 @@ public class GlVideoEngine {
         if (uFrzM >= 0) GLES20.glUniformMatrix4fv(uFrzM, 1, false, identityMatrix, 0);
         GLES20.glUniform2f(uStep, stepX, stepY);
         GLES20.glUniform1f(uHl, highlightBoost);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(blurProgram, "uMaskWeight"), maskWeight);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexId);
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(blurProgram, "uMaskTex"), 1);
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTexId);
@@ -1233,7 +1648,7 @@ public class GlVideoEngine {
     }
 
     private void drawMainPass(float frozenMix, boolean peaking, int w, int h,
-                              boolean isPreview, boolean rotateEnc90) {
+                              boolean isPreview, boolean rotateEnc90, boolean withBokeh) {
         GLES20.glClearColor(0f, 0f, 0f, 1f);
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
         GLES20.glUseProgram(mainProgram);
@@ -1264,13 +1679,21 @@ public class GlVideoEngine {
         GLES20.glUniform1f(uPeak, peaking ? 1.0f : 0.0f);
 
         float bokehStrength = 0f;
-        if (cinematicBokehEnabled && curBokehAlpha > 0.005f) {
+        if (withBokeh && cinematicBokehEnabled && curBokehAlpha > 0.005f) {
             float fStr = Math.max(0.32f, Math.min(1.0f, (8.8f - cinematicFStop) / 7.4f));
             bokehStrength = fStr * curBokehAlpha;
         }
+        // The ghost takes the bokeh texture's place; the two are never used together
+        boolean ghost = isPreview && ghostMode > 0;
+        if (ghost) bokehStrength = 0f;
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(mainProgram, "uGhostMode"), ghost ? ghostMode : 0f);
         GLES20.glUniform1f(uBokehStr, bokehStrength);
         if (uRot90 >= 0) GLES20.glUniform1f(uRot90, rotateEnc90 ? 1.0f : 0.0f);
-        if (uFlipX >= 0) GLES20.glUniform1f(uFlipX, (!isPreview && frontMirrored) ? 1.0f : 0.0f);
+        if (uFlipX >= 0) {
+            boolean flip = !isPreview && frontMirrored && frontPreviewMirror;
+            GLES20.glUniform1f(uFlipX, flip ? 1.0f : 0.0f);
+        }
+        setMaskScale(w, h, rotateEnc90);
         GLES20.glUniform1f(uLeica, (float) leicaFilterMode);
         if (uLutEn >= 0) GLES20.glUniform1f(uLutEn, (lutActive && lutTexId != 0) ? 1.0f : 0.0f);
         GLES20.glUniform2f(uStep, 1.5f / Math.max(1, w), 1.5f / Math.max(1, h));
@@ -1284,7 +1707,7 @@ public class GlVideoEngine {
         GLES20.glUniform1i(uFrozen, 1);
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE2);
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, blurTexBId);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ghost ? ghostTex : blurTexBId);
         GLES20.glUniform1i(uBokeh, 2);
 
         if (uMask >= 0) {
@@ -1301,6 +1724,19 @@ public class GlVideoEngine {
 
         bindQuad(aPos, aTex);
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+    }
+
+    /**
+     * The mask and blur textures cover what the preview shows. Video has its own aspect ratio,
+     * so its coordinates are scaled to line up (both are center crops of the camera frame).
+     */
+    private void setMaskScale(int outW, int outH, boolean rotated) {
+        float camera = Math.min(cameraBufW, cameraBufH) / (float) Math.max(1, Math.max(cameraBufW, cameraBufH));
+        float out = (rotated ? outH : outW) / (float) Math.max(1, rotated ? outW : outH);
+        float preview = previewW / (float) Math.max(1, previewH);
+        float x = Math.min(1f, out / camera) / Math.min(1f, preview / camera);
+        float y = Math.min(1f, camera / out) / Math.min(1f, camera / preview);
+        GLES20.glUniform2f(GLES20.glGetUniformLocation(mainProgram, "uMaskScale"), x, y);
     }
 
     private void drawLiquidGlassPass(GlassShape[] shapes) {
@@ -1403,19 +1839,16 @@ public class GlVideoEngine {
         setupFboTexture(fboSharpId, sharpTexId, BLUR_W, BLUR_H);
         setupFboTexture(fboBlurAId, blurTexAId, BLUR_W, BLUR_H);
         setupFboTexture(fboBlurBId, blurTexBId, BLUR_W, BLUR_H);
-        setupFboTexture(fboSegId, segTexId, SEG_W, SEG_H);
 
-        // Initialize segmentation mask texture to all zeros (ZERO blur until a person/subject is present!)
+        // A single black texel until the first matte arrives: nothing is blurred
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexId);
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
-        maskUploadBuf.position(0);
-        for (int i = 0; i < SEG_W * SEG_H * 4; i++) maskUploadBuf.put((byte) 0);
-        maskUploadBuf.position(0);
-        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, SEG_W, SEG_H, 0,
-                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, maskUploadBuf);
+        ByteBuffer black = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder());
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, 1, 1, 0,
+                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, black);
 
         // Initialize 1024x32 3D LUT texture strip (GL_LINEAR for exact hardware bilinear RG + shader mix B)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutTexId);
@@ -1441,7 +1874,7 @@ public class GlVideoEngine {
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
     }
 
-    private static int createProgram(String vSrc, String fSrc) {
+    static int createProgram(String vSrc, String fSrc) {
         int vs = compileShader(GLES20.GL_VERTEX_SHADER, vSrc);
         int fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fSrc);
         int prog = GLES20.glCreateProgram();

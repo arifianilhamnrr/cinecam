@@ -20,6 +20,7 @@ import android.graphics.Typeface;
 import android.media.ExifInterface;
 import android.net.Uri;
 import android.os.Build;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.io.ByteArrayInputStream;
@@ -27,13 +28,26 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.nio.file.Files;
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 
-import id.ginkgo.cinezoom.gl.PersonSegmenter;
+import id.ginkgo.cinezoom.segmentation.SceneSegmenter;
+import id.ginkgo.cinezoom.segmentation.Segmenters;
 import id.ginkgo.cinezoom.lut.LutManager;
 import id.ginkgo.cinezoom.model.AppSettings;
+import id.ginkgo.cinezoom.model.ClipLayout;
+import id.ginkgo.cinezoom.model.ExposureBlend;
+import id.ginkgo.cinezoom.gl.GyroStabilizer;
+import id.ginkgo.cinezoom.gl.LiveClipFramer;
+import id.ginkgo.cinezoom.media.watermark.VideoOverlay;
+import id.ginkgo.cinezoom.media.watermark.WatermarkInfo;
+import id.ginkgo.cinezoom.media.watermark.WatermarkRenderer;
+import id.ginkgo.cinezoom.media.watermark.Watermarks;
+import id.ginkgo.cinezoom.model.WatermarkStyle;
+import id.ginkgo.cinezoom.util.DeviceName;
 
 /**
  * High-quality Photo Post-Processor for CineZoom (Ginkgo Optics):
@@ -50,9 +64,15 @@ public class PhotoPostProcessor {
         public long exposureNs = 10_000_000L; // 1/100s
         public float focalMm = 4.74f;
         public float apertureF = 1.79f;
-        public boolean isUltrawide = false;
+        /** 35mm equivalent of the lens that took the photo, 0 when unknown. */
+        public float equivalentFocalMm = 0f;
         public boolean isFront = false;
-        public boolean mirrorFront = false;
+        public boolean flipFront = false;
+        /** Spend more time on a better portrait blur. */
+        public boolean finishing = false;
+        /** Take several frames and merge them for more detail and less noise. */
+        public boolean multiFrame = false;
+        public WatermarkStyle watermarkStyle = WatermarkStyle.GINKGO;
         public float digitalCropZoom = 1.0f;
 
         // Processing options
@@ -70,6 +90,22 @@ public class PhotoPostProcessor {
         public boolean leicaWatermark = true;
         public int photoAspectRatio = AppSettings.ASPECT_4_3;
         public LivePhotoBuffer.CaptureTicket livePhotoTicket = null;
+        /** The clip arrives unmirrored; turn it over to match a mirrored selfie. */
+        public boolean mirrorClip = false;
+        /** Camera timestamps of the frames. */
+        public long[] takenNs = null;
+        /** Place in a series taken with the shutter held, 0 for a single photo. */
+        public int seriesNumber = 0;
+        /** The frame that became the photo. */
+        int reference = 0;
+        /** When the shutter was pressed. */
+        public long pressedMs = System.currentTimeMillis();
+
+        /** Set when this shot is one half of a double exposure. */
+        public DoubleExposure doubleExposure = null;
+        public ExposureBlend exposureBlend = ExposureBlend.AVERAGE;
+        /** Clockwise degrees from the phone's portrait view to the upright picture. */
+        public int exposureTurn = 0;
 
         public PhotoMeta copy() {
             PhotoMeta m = new PhotoMeta();
@@ -77,9 +113,12 @@ public class PhotoPostProcessor {
             m.exposureNs = this.exposureNs;
             m.focalMm = this.focalMm;
             m.apertureF = this.apertureF;
-            m.isUltrawide = this.isUltrawide;
+            m.equivalentFocalMm = this.equivalentFocalMm;
             m.isFront = this.isFront;
-            m.mirrorFront = this.mirrorFront;
+            m.flipFront = this.flipFront;
+            m.finishing = this.finishing;
+            m.multiFrame = this.multiFrame;
+            m.watermarkStyle = this.watermarkStyle;
             m.digitalCropZoom = this.digitalCropZoom;
             m.portraitBokeh = this.portraitBokeh;
             m.portraitFStop = this.portraitFStop;
@@ -94,20 +133,39 @@ public class PhotoPostProcessor {
             m.leicaWatermark = this.leicaWatermark;
             m.photoAspectRatio = this.photoAspectRatio;
             m.livePhotoTicket = this.livePhotoTicket;
+            m.mirrorClip = this.mirrorClip;
+            m.seriesNumber = this.seriesNumber;
+            m.takenNs = this.takenNs;
+            m.pressedMs = this.pressedMs;
+            m.doubleExposure = this.doubleExposure;
+            m.exposureBlend = this.exposureBlend;
+            m.exposureTurn = this.exposureTurn;
             return m;
         }
     }
 
+    /** @return the saved photo, or null when it was kept as the first half of a double exposure. */
     public static Uri processAndSave(Context ctx, byte[] jpegBytes, PhotoMeta meta) throws Exception {
+        return processAndSave(ctx, java.util.Collections.singletonList(jpegBytes), meta);
+    }
+
+    /** @param frames one JPEG, or a burst of the same scene to merge */
+    public static Uri processAndSave(Context ctx, List<byte[]> frames, PhotoMeta meta) throws Exception {
         if (meta == null) meta = new PhotoMeta();
+        boolean burst = frames.size() > 1;
+        int reference = burst ? BurstProcessor.sharpest(frames) : 0;
+        final byte[] jpegBytes = frames.get(reference);
+        meta.reference = reference;
         boolean needsCrop = meta.photoAspectRatio != AppSettings.ASPECT_4_3;
         boolean needsDigitalZoom = meta.digitalCropZoom > 1.02f;
         boolean hasLut = meta.composedLutRgba != null && meta.composedLutRgba.length >= LutManager.ATLAS_BYTES;
-        boolean needsProcessing = meta.portraitBokeh
+        boolean needsProcessing = burst
+                || meta.portraitBokeh
+                || meta.doubleExposure != null
                 || meta.leicaFilter != AppSettings.LEICA_OFF
                 || hasLut
                 || meta.leicaWatermark
-                || meta.isFront
+                || (meta.isFront && meta.flipFront)
                 || needsCrop
                 || needsDigitalZoom;
 
@@ -133,15 +191,19 @@ public class PhotoPostProcessor {
             return finalizeAndSave(ctx, jpegBytes, meta);
         }
 
-        // Cap >4096px so 48MP photos never OOM on 3GB/4GB RAM devices
+        // Up to 20 MP fits into memory; 48MP photos would not on 3GB/4GB RAM devices
         int sample = 1;
-        while ((bounds.outWidth / sample) > 4096 || (bounds.outHeight / sample) > 4096) {
+        while ((bounds.outWidth / sample) * (long) (bounds.outHeight / sample) > 20_500_000L) {
             sample *= 2;
         }
 
         Bitmap work = null;
         try {
-            work = decodeAndOrientSafely(jpegBytes, sample, exifOrientation);
+            if (burst) {
+                work = BurstProcessor.merge(frames, reference, sample);
+                if (work != null) work = orient(work, exifOrientation);
+            }
+            if (work == null) work = decodeAndOrientSafely(jpegBytes, sample, exifOrientation);
             if (work == null) {
                 return finalizeAndSave(ctx, jpegBytes, meta);
             }
@@ -166,7 +228,18 @@ public class PhotoPostProcessor {
 
             // 1. Portrait Mode Optical Bokeh (real PersonSegmenter — zero blur when empty!)
             if (meta.portraitBokeh) {
-                applyPortraitBokeh(work, meta);
+                applyPortraitBokeh(ctx, work, meta);
+            }
+
+            // Mirrored before blending, so that both halves match the viewfinder
+            boolean flip = meta.isFront && meta.flipFront;
+            if (meta.doubleExposure != null) {
+                if (flip) work = mirrored(work);
+                flip = false;
+                if (!meta.doubleExposure.add(work, meta.exposureTurn, meta.exposureBlend)) {
+                    work = null; // now owned by the double exposure
+                    return null;
+                }
             }
 
             // 2. Leica Color Grading Filter
@@ -179,31 +252,32 @@ public class PhotoPostProcessor {
                 LutManager.applyLutToBitmap(work, meta.composedLutRgba);
             }
 
-            // 2c. Selfie mirror: this device's front HAL already outputs the mirrored (preview-like) JPEG,
-            // so un-mirror it when the user wants a non-mirrored (rear-camera-like) result.
-            if (meta.isFront && !meta.mirrorFront) {
-                android.graphics.Matrix mm = new android.graphics.Matrix();
-                mm.postScale(-1f, 1f, work.getWidth() / 2f, work.getHeight() / 2f);
-                Bitmap mirrored = Bitmap.createBitmap(work, 0, 0, work.getWidth(), work.getHeight(), mm, true);
-                if (mirrored != work) {
-                    work.recycle();
-                    work = mirrored;
-                }
-            }
+            // 2c. Selfie mirror: some front HALs already mirror the JPEG and most do not; flip
+            // whenever the file does not yet match what the user chose.
+            if (flip) work = mirrored(work);
 
             // 3. Ginkgo Optics Watermark Frame
+            int pictureW = work.getWidth(), pictureH = work.getHeight();
+            boolean framedStill = false;
             if (meta.leicaWatermark) {
-                Bitmap framed = addGinkgoWatermark(work, meta);
+                Bitmap framed = Watermarks.of(meta.watermarkStyle).render(work, captionFor(meta));
                 if (framed != null && framed != work) {
                     work.recycle();
                     work = framed;
+                    framedStill = true;
                 }
             }
 
             // Encode JPEG with embedded EXIF in cache temp file BEFORE committing to MediaStore
             // (eliminates Android 11-16 Scoped Storage ExifInterface post-commit write failures)
             byte[] outBytes = compressWithExif(ctx, work, meta);
-            return finalizeAndSave(ctx, outBytes, meta);
+            VideoOverlay overlay = null;
+            if (meta.livePhotoTicket != null && (meta.leicaWatermark || meta.mirrorClip)) {
+                overlay = overlayFor(work, framedStill, pictureW, pictureH, meta);
+            }
+            work.recycle();
+            work = null; // room for the video encoder
+            return finalizeAndSave(ctx, outBytes, meta, overlay);
         } catch (OutOfMemoryError oom) {
             Log.e(TAG, "OOM during photo post-process, falling back to original JPEG", oom);
             if (work != null && !work.isRecycled()) {
@@ -219,18 +293,112 @@ public class PhotoPostProcessor {
         }
     }
 
+    /** @return the picture flipped left to right; the original is recycled. */
+    private static Bitmap mirrored(Bitmap picture) {
+        Matrix flip = new Matrix();
+        flip.postScale(-1f, 1f, picture.getWidth() / 2f, picture.getHeight() / 2f);
+        Bitmap out = Bitmap.createBitmap(picture, 0, 0, picture.getWidth(), picture.getHeight(), flip, true);
+        if (out != picture) picture.recycle();
+        if (out.isMutable()) return out;
+        Bitmap editable = out.copy(Bitmap.Config.ARGB_8888, true);
+        out.recycle();
+        return editable;
+    }
+
+    /** Applies the chosen look and watermark to a stitched panorama and saves it. */
+    public static Uri savePanorama(Context ctx, Bitmap panorama, PhotoMeta meta) throws Exception {
+        Bitmap work = panorama;
+        if (meta.leicaFilter != AppSettings.LEICA_OFF) applyLeicaFilter(work, meta.leicaFilter);
+        if (meta.composedLutRgba != null && meta.composedLutRgba.length >= LutManager.ATLAS_BYTES) {
+            LutManager.applyLutToBitmap(work, meta.composedLutRgba);
+        }
+        if (meta.leicaWatermark) {
+            Bitmap framed = Watermarks.of(meta.watermarkStyle).render(work, captionFor(meta));
+            if (framed != work) {
+                work.recycle();
+                work = framed;
+            }
+        }
+        byte[] jpeg = compressWithExif(ctx, work, meta);
+        work.recycle();
+        return MediaStoreHelper.savePhotoBytes(ctx, jpeg,
+                MediaStoreHelper.timestampName("PANO", "jpg"), "image/jpeg");
+    }
+
+    /** The frame of the finished still in the size of a video, open where the picture goes. */
+    private static VideoOverlay overlayFor(Bitmap still, boolean framed, int pictureW, int pictureH, PhotoMeta meta) {
+        int[] size = ClipLayout.sizeLike(still.getWidth(), still.getHeight());
+        WatermarkRenderer style = Watermarks.of(meta.watermarkStyle);
+        if (framed) return VideoOverlay.fromStill(still, style.photoOrigin(pictureW, pictureH), pictureW, pictureH, size[0], size[1]);
+        if (meta.leicaWatermark) return VideoOverlay.create(style, captionFor(meta), size[0], size[1]);
+        return VideoOverlay.empty(size[0], size[1]);
+    }
+
+    /** Puts the clip into the frame of the still; without success the bare clip has to do. */
+    private static byte[] frameClip(Context ctx, byte[] clip, VideoOverlay overlay, boolean mirror) {
+        File in = null, out = null;
+        try {
+            in = File.createTempFile("live_in_", ".mp4", ctx.getCacheDir());
+            out = File.createTempFile("live_out_", ".mp4", ctx.getCacheDir());
+            Files.write(in.toPath(), clip);
+            long started = System.currentTimeMillis();
+            LiveClipFramer.process(in, overlay.bitmap, overlay.content, mirror, out);
+            Log.i(TAG, "Live Photo framed in " + (System.currentTimeMillis() - started) + " ms");
+            return Files.readAllBytes(out.toPath());
+        } catch (Throwable e) {
+            Log.w(TAG, "Live Photo keeps its bare clip", e);
+            return clip;
+        } finally {
+            //noinspection ResultOfMethodCallIgnored
+            if (in != null) in.delete();
+            //noinspection ResultOfMethodCallIgnored
+            if (out != null) out.delete();
+        }
+    }
+
     private static Uri finalizeAndSave(Context ctx, byte[] finalJpeg, PhotoMeta meta) throws Exception {
+        return finalizeAndSave(ctx, finalJpeg, meta, null);
+    }
+
+    private static Uri finalizeAndSave(Context ctx, byte[] finalJpeg, PhotoMeta meta, VideoOverlay overlay)
+            throws Exception {
         if (meta != null && meta.livePhotoTicket != null) {
             LivePhotoBuffer.CaptureResultData live = meta.livePhotoTicket.await(2600L);
             if (live != null && live.mp4Bytes != null && live.mp4Bytes.length >= 4096) {
-                byte[] motionPhotoBytes = LivePhotoBuffer.packageMotionPhotoJpeg(
-                        finalJpeg, live.mp4Bytes, live.presentationTimestampUs);
+                byte[] clip = overlay == null ? live.mp4Bytes
+                        : frameClip(ctx, live.mp4Bytes, overlay, meta.mirrorClip);
+                long moment = live.presentationTimestampUs;
+                if (meta.takenNs != null && meta.reference < meta.takenNs.length) {
+                    // The clock of the camera may differ from System.nanoTime by the time asleep
+                    long taken = GyroStabilizer.sinceBoot(meta.takenNs[meta.reference])
+                            - (SystemClock.elapsedRealtimeNanos() - System.nanoTime());
+                    moment = Math.max(0L, Math.min(live.durationUs, meta.livePhotoTicket.momentOf(taken)));
+                }
+                byte[] motionPhotoBytes = LivePhotoBuffer.packageMotionPhotoJpeg(finalJpeg, clip, moment);
                 String mvName = MediaStoreHelper.timestampName("MVIMG", "jpg");
                 return MediaStoreHelper.savePhotoBytes(ctx, motionPhotoBytes, mvName, "image/jpeg");
             }
         }
-        String name = MediaStoreHelper.timestampName((meta != null && meta.portraitBokeh) ? "PRT" : "IMG", "jpg");
+        if (meta != null && meta.seriesNumber > 0) {
+            return MediaStoreHelper.savePhotoBytes(ctx, finalJpeg, String.format(Locale.US, "BURST_%s_%02d.jpg",
+                    new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date(meta.pressedMs)),
+                    meta.seriesNumber), "image/jpeg");
+        }
+        String name = MediaStoreHelper.timestampName(meta == null ? "IMG"
+                : meta.doubleExposure != null ? "DBL" : meta.portraitBokeh ? "PRT" : "IMG", "jpg");
         return MediaStoreHelper.savePhotoBytes(ctx, finalJpeg, name, "image/jpeg");
+    }
+
+    /** Turns a picture upright; the given one is recycled when a new one is made. */
+    private static Bitmap orient(Bitmap picture, int exifOrientation) {
+        Matrix m = buildExifMatrix(exifOrientation);
+        if (m.isIdentity()) return picture;
+        Bitmap turned = Bitmap.createBitmap(picture, 0, 0, picture.getWidth(), picture.getHeight(), m, true);
+        if (turned != picture) picture.recycle();
+        if (turned.isMutable()) return turned;
+        Bitmap editable = turned.copy(Bitmap.Config.ARGB_8888, true);
+        turned.recycle();
+        return editable;
     }
 
     private static Bitmap decodeAndOrientSafely(byte[] jpegBytes, int initialSample, int exifOrientation) {
@@ -320,7 +488,7 @@ public class PhotoPostProcessor {
                 ExifInterface exif = new ExifInterface(tmp.getAbsolutePath());
                 exif.setAttribute(ExifInterface.TAG_ORIENTATION, String.valueOf(ExifInterface.ORIENTATION_NORMAL));
                 exif.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER != null ? Build.MANUFACTURER : "Xiaomi");
-                exif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL != null ? Build.MODEL : "Redmi Note 8");
+                exif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL != null ? Build.MODEL : "Android");
                 exif.setAttribute(ExifInterface.TAG_SOFTWARE, "CineZoom Ginkgo Optics");
                 int safeIso = Math.max(50, meta.iso);
                 long safeExpNs = Math.max(10_000L, meta.exposureNs);
@@ -333,7 +501,7 @@ public class PhotoPostProcessor {
                 exif.setAttribute(ExifInterface.TAG_F_NUMBER, String.format(Locale.US, "%.2f", safeAp));
                 exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, Math.round(safeFocal * 100) + "/100");
                 exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL,
-                        new SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(new Date()));
+                        new SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(new Date(meta.pressedMs)));
                 exif.saveAttributes();
             } catch (Exception e) {
                 Log.w(TAG, "Temp EXIF embed skipped", e);
@@ -414,62 +582,48 @@ public class PhotoPostProcessor {
     }
 
     /**
-     * Real Edge-Preserving Portrait Mode Optical Bokeh:
-     * 1. Zero blur when pointing at an empty scene (only activates if a face is detected OR user tapped a subject!).
-     * 2. Uses PersonSegmenter (GeoS Geodesic Foreground Propagation + Guided Image Filter) so bokeh hugs
-     *    actual hair, head, shoulders, and foreground contours instead of a fake circle/oval.
-     * 3. Background-weighted 2-pass optical blur so sharp foreground colors NEVER bleed a milky halo outward!
+     * Portrait mode background blur. A tapped object stays sharp; otherwise the people, or
+     * the object in the middle. Nothing is blurred when none of those is found.
+     * The finishing option works at a higher resolution, checks every result twice and
+     * renders round lens-like highlights.
      */
-    private static void applyPortraitBokeh(Bitmap src, PhotoMeta meta) {
+    private static void applyPortraitBokeh(Context ctx, Bitmap src, PhotoMeta meta) {
         int w = src.getWidth();
         int h = src.getHeight();
-        int smallW = Math.max(160, Math.min(260, w / 10));
-        smallW = smallW & ~1; // even width for FaceDetector compatibility
-        int smallH = Math.max(160, Math.round(smallW * (h / (float) Math.max(1, w))));
+        int longSide = Math.max(w, h);
 
-        Bitmap smallSrc = Bitmap.createScaledBitmap(src, smallW, smallH, true);
-        int[] srcPx = new int[smallW * smallH];
-        smallSrc.getPixels(srcPx, 0, smallW, 0, 0, smallW, smallH);
-        smallSrc.recycle();
+        float analysisScale = Math.min(1f, (meta.finishing ? 1600f : 1024f) / longSide);
+        int analysisW = Math.max(16, Math.round(w * analysisScale));
+        int analysisH = Math.max(16, Math.round(h * analysisScale));
+        float maskScale = Math.min(1f, (meta.finishing ? 1280f : 768f) / longSide);
+        int smallW = Math.max(16, Math.round(w * maskScale));
+        int smallH = Math.max(16, Math.round(h * maskScale));
 
-        boolean hasFace = meta.isFaceTracked;
-        boolean hasManual = meta.manualSubjectTapped;
-        // Front-camera Camera2 JPEGs are unmirrored while live preview was mirrored -> flip X!
-        float subjX = meta.isFront ? (1.0f - meta.subjectNormX) : meta.subjectNormX;
-        float subjY = meta.subjectNormY;
-        float subjW = meta.subjectNormW;
-        float subjH = meta.subjectNormH;
-
-        // If Camera2 HAL didn't report a face at shutter time and user didn't tap, check photo with FaceDetector
-        if (!hasFace && !hasManual) {
-            float[] det = new float[4];
-            if (PersonSegmenter.detectFace(srcPx, smallW, smallH, det)) {
-                hasFace = true;
-                subjX = det[0];
-                subjY = det[1];
-                subjW = det[2];
-                subjH = det[3];
-            } else {
-                // Empty scene / no subject -> keep photo 100% sharp (NO default round blur!)
-                return;
-            }
-        }
+        // The subject is in preview coordinates; flip X when the JPEG is still mirrored differently.
+        float subjX = (meta.isFront && meta.flipFront) ? (1.0f - meta.subjectNormX) : meta.subjectNormX;
+        SceneSegmenter.Target target = new SceneSegmenter.Target(meta.manualSubjectTapped, meta.isFaceTracked,
+                subjX, meta.subjectNormY, meta.subjectNormW, meta.subjectNormH);
 
         float[] mask = new float[smallW * smallH];
-        boolean ok = PersonSegmenter.computeMask(
-                srcPx, smallW, smallH,
-                hasFace, hasManual,
-                subjX, subjY, subjW, subjH,
-                mask);
-        if (!ok) return;
+        if (!Segmenters.create(ctx, meta.finishing)
+                .segment(pixelsAt(src, analysisW, analysisH), analysisW, analysisH, target, smallW, smallH, mask)
+                .found) {
+            return;
+        }
+        int[] srcPx = pixelsAt(src, smallW, smallH);
 
-        // Background-Weighted 2-Pass Separable Optical Blur (foreground NEVER bleeds halo into background!)
         float fFactor = Math.max(0.25f, Math.min(1.0f, (8.5f - meta.portraitFStop) / 7.1f));
-        int radius = Math.max(5, Math.round(7 + fFactor * 14));
-        int[] blurredBg = weightedBackgroundBlur(srcPx, mask, smallW, smallH, radius);
-        blurredBg = weightedBackgroundBlur(blurredBg, mask, smallW, smallH, Math.max(3, radius * 2 / 3));
+        int radius = Math.max(5, Math.round((7 + fFactor * 14) * Math.min(smallW, smallH) / 260f));
+        int[] blurredBg;
+        if (meta.finishing) {
+            blurredBg = LensBlur.apply(srcPx, mask, smallW, smallH, Math.round(radius * 0.9f));
+        } else {
+            // Background-weighted 2-pass blur, so the subject never leaves a halo
+            blurredBg = weightedBackgroundBlur(srcPx, mask, smallW, smallH, radius);
+            blurredBg = weightedBackgroundBlur(blurredBg, mask, smallW, smallH, Math.max(3, radius * 2 / 3));
+        }
 
-        // Pack final RGBA overlay (RGB = clean background bokeh, Alpha = refined contour mask * fStop strength)
+        // Pack as overlay: RGB = blurred background, alpha = matte times aperture strength
         float strength = Math.max(0.38f, Math.min(0.98f, fFactor * 0.97f));
         for (int i = 0; i < blurredBg.length; i++) {
             float m = mask[i];
@@ -480,11 +634,18 @@ public class PhotoPostProcessor {
 
         Bitmap bokehOverlay = Bitmap.createBitmap(smallW, smallH, Bitmap.Config.ARGB_8888);
         bokehOverlay.setPixels(blurredBg, 0, smallW, 0, 0, smallW, smallH);
-
         Canvas outC = new Canvas(src);
         Paint compPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
         outC.drawBitmap(bokehOverlay, null, new Rect(0, 0, w, h), compPaint);
         bokehOverlay.recycle();
+    }
+
+    private static int[] pixelsAt(Bitmap src, int w, int h) {
+        Bitmap scaled = Bitmap.createScaledBitmap(src, w, h, true);
+        int[] px = new int[w * h];
+        scaled.getPixels(px, 0, w, 0, 0, w, h);
+        if (scaled != src) scaled.recycle();
+        return px;
     }
 
     /** Background-weighted separable box blur: prevents foreground subject colors from bleeding into bokeh */
@@ -500,7 +661,7 @@ public class PhotoPostProcessor {
             float rSum = 0f, gSum = 0f, bSum = 0f, wSum = 0f;
             for (int i = -radius; i <= radius; i++) {
                 int idx = row + Math.max(0, Math.min(w - 1, i));
-                float wt = 0.08f + bgMask[idx];
+                float wt = 0.01f + bgMask[idx];
                 int p = src[idx];
                 rSum += ((p >> 16) & 0xFF) * wt;
                 gSum += ((p >> 8) & 0xFF) * wt;
@@ -513,12 +674,12 @@ public class PhotoPostProcessor {
                 int g = Math.max(0, Math.min(255, Math.round(gSum * inv)));
                 int b = Math.max(0, Math.min(255, Math.round(bSum * inv)));
                 tmp[row + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
-                tmpW[row + x] = 0.08f + bgMask[row + x];
+                tmpW[row + x] = 0.01f + bgMask[row + x];
 
                 int outIdx = row + Math.max(0, x - radius);
                 int inIdx = row + Math.min(w - 1, x + radius + 1);
-                float wOut = 0.08f + bgMask[outIdx];
-                float wIn = 0.08f + bgMask[inIdx];
+                float wOut = 0.01f + bgMask[outIdx];
+                float wIn = 0.01f + bgMask[inIdx];
                 int pOut = src[outIdx];
                 int pIn = src[inIdx];
                 rSum += ((pIn >> 16) & 0xFF) * wIn - ((pOut >> 16) & 0xFF) * wOut;
@@ -666,227 +827,12 @@ public class PhotoPostProcessor {
         }
     }
 
-    /**
-     * Original Ginkgo Optics Bottom Frame Watermark:
-     * - Crisp pure-white gallery mat with subtle top hairline separator
-     * - Responsive auto-fit typography so narrow portrait photos NEVER overlap or drop the logo
-     * - Bespoke vector Ginkgo Leaf + Aperture Ring optical emblem (no external bitmap needed!)
-     */
-    private static Bitmap addGinkgoWatermark(Bitmap photo, PhotoMeta meta) {
-        int w = photo.getWidth();
-        int h = photo.getHeight();
-        int shortSide = Math.min(w, h);
-        int barH = Math.max(96, Math.round(shortSide * 0.125f));
-
-        Bitmap out = Bitmap.createBitmap(w, h + barH, Bitmap.Config.ARGB_8888);
-        Canvas c = new Canvas(out);
-        c.drawColor(0xFFFAFAFC);
-        c.drawBitmap(photo, 0f, 0f, null);
-
-        // Subtle hairline between image and matte frame
-        Paint hairPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        hairPaint.setColor(0x16000000);
-        hairPaint.setStrokeWidth(Math.max(1f, shortSide * 0.0012f));
-        c.drawLine(0f, h, w, h, hairPaint);
-
-        float padX = Math.max(24f, w * 0.042f);
-        float barTop = h;
-        float barCenterY = barTop + barH * 0.5f;
-
-        String deviceName = Build.MODEL != null ? Build.MODEL.toUpperCase(Locale.US) : "REDMI NOTE 8";
-        if (deviceName.contains("NOTE 8") || "ginkgo".equalsIgnoreCase(Build.DEVICE)) {
-            deviceName = "REDMI NOTE 8";
-        }
-        String subLine = "GINKGO OPTICS";
-
-        int eqMm = meta.isUltrawide ? 13 : (meta.isFront ? 24 : 26);
-        float fVal = meta.portraitBokeh ? meta.portraitFStop : meta.apertureF;
-        if (fVal <= 0.5f || Float.isNaN(fVal)) fVal = 1.8f;
-        int safeIso = Math.max(50, meta.iso);
-        String shutterStr = formatShutterSpeed(meta.exposureNs);
-        String exifLine = String.format(Locale.US, "%dmm  f/%.1f  %s  ISO%d", eqMm, fVal, shutterStr, safeIso);
-        String dateLine = new SimpleDateFormat("yyyy.MM.dd  HH:mm", Locale.US).format(new Date());
-
-        Paint titlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        titlePaint.setColor(0xFF111114);
-        titlePaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
-        titlePaint.setLetterSpacing(0.03f);
-
-        Paint subPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        subPaint.setColor(0xFF72727A);
-        subPaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL));
-        subPaint.setLetterSpacing(0.07f);
-
-        Paint metaPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        metaPaint.setColor(0xFF151519);
-        metaPaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
-        metaPaint.setTextAlign(Paint.Align.RIGHT);
-
-        Paint datePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        datePaint.setColor(0xFF84848D);
-        datePaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL));
-        datePaint.setTextAlign(Paint.Align.RIGHT);
-
-        // Initial font sizes proportional to bar height
-        float titleSize = barH * 0.255f;
-        float subSize = barH * 0.145f;
-        float metaSize = barH * 0.195f;
-        float dateSize = barH * 0.145f;
-        float emblemR = barH * 0.23f;
-
-        titlePaint.setTextSize(titleSize);
-        subPaint.setTextSize(subSize);
-        metaPaint.setTextSize(metaSize);
-        datePaint.setTextSize(dateSize);
-
-        // Auto-fit scale so left block + Ginkgo emblem + divider + right EXIF block NEVER overlap!
-        float leftW = Math.max(titlePaint.measureText(deviceName), subPaint.measureText(subLine));
-        float rightW = Math.max(metaPaint.measureText(exifLine), datePaint.measureText(dateLine));
-        float gapGap = Math.max(18f, shortSide * 0.024f);
-        float centerReserve = emblemR * 2f + gapGap * 2.4f;
-        float availW = w - padX * 2f;
-        float neededW = leftW + centerReserve + rightW;
-        if (neededW > availW && neededW > 1f) {
-            float scale = Math.max(0.62f, availW / neededW);
-            titlePaint.setTextSize(titleSize * scale);
-            subPaint.setTextSize(subSize * scale);
-            metaPaint.setTextSize(metaSize * scale);
-            datePaint.setTextSize(dateSize * scale);
-            emblemR *= Math.max(0.76f, scale);
-            gapGap *= scale;
-            rightW = Math.max(metaPaint.measureText(exifLine), datePaint.measureText(dateLine));
-        }
-
-        // Draw left block
-        c.drawText(deviceName, padX, barCenterY - barH * 0.05f, titlePaint);
-        c.drawText(subLine, padX, barCenterY + barH * 0.20f, subPaint);
-
-        // Draw right EXIF + date block
-        float rightX = w - padX;
-        c.drawText(exifLine, rightX, barCenterY - barH * 0.05f, metaPaint);
-        c.drawText(dateLine, rightX, barCenterY + barH * 0.20f, datePaint);
-
-        // Draw thin vertical divider + Original Ginkgo Optics Vector Emblem left of EXIF block
-        float divX = rightX - rightW - gapGap;
-        Paint divPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        divPaint.setColor(0xFFD4D4DC);
-        divPaint.setStrokeWidth(Math.max(1.4f, shortSide * 0.0018f));
-        c.drawLine(divX, barCenterY - barH * 0.24f, divX, barCenterY + barH * 0.24f, divPaint);
-
-        float emblemCx = divX - gapGap * 0.85f - emblemR;
-        drawGinkgoOpticsLogo(c, emblemCx, barCenterY, emblemR);
-
-        return out;
-    }
-
-    /**
-     * Original Vector Emblem for Ginkgo Optics (Redmi Note 8 'ginkgo'):
-     * A precision crimson optical badge containing a symmetrical twin-lobed Ginkgo biloba leaf
-     * fused with a minimalist aperture lens ring at its center.
-     */
-    public static void drawGinkgoOpticsLogo(Canvas c, float cx, float cy, float r) {
-        // 1. Subtle drop shadow for optical depth on white matte frame
-        Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        shadowPaint.setColor(0x1F000000);
-        c.drawCircle(cx, cy + r * 0.05f, r * 1.02f, shadowPaint);
-
-        // 2. Signature crimson-obsidian radial optical disc
-        Paint discPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        discPaint.setShader(new LinearGradient(
-                cx - r * 0.6f, cy - r,
-                cx + r * 0.6f, cy + r,
-                new int[]{0xFFE81D27, 0xFFC80C17, 0xFF9F0812},
-                new float[]{0f, 0.58f, 1f},
-                Shader.TileMode.CLAMP));
-        c.drawCircle(cx, cy, r, discPaint);
-
-        // 3. Delicate inner metallic optical ring
-        Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        ringPaint.setStyle(Paint.Style.STROKE);
-        ringPaint.setColor(0x52FFFFFF);
-        ringPaint.setStrokeWidth(Math.max(1f, r * 0.055f));
-        c.drawCircle(cx, cy, r * 0.88f, ringPaint);
-
-        // 4. Stylized symmetrical Ginkgo biloba fan leaf (two lobes + top cleft + slender stem)
-        Path leaf = new Path();
-        float stemTopY = cy + r * 0.24f;
-        float stemBotY = cy + r * 0.60f;
-        float topNotchY = cy - r * 0.25f;
-        float lobeTopY = cy - r * 0.58f;
-        float wingX = r * 0.58f;
-        float wingY = cy - r * 0.14f;
-
-        // Start at base of leaf fan
-        leaf.moveTo(cx, stemTopY);
-        // Left outer sweep up to left lobe crest
-        leaf.cubicTo(
-                cx - r * 0.30f, cy + r * 0.14f,
-                cx - wingX, cy + r * 0.04f,
-                cx - wingX * 0.90f, wingY);
-        leaf.cubicTo(
-                cx - r * 0.50f, cy - r * 0.44f,
-                cx - r * 0.26f, lobeTopY,
-                cx - r * 0.08f, lobeTopY + r * 0.06f);
-        // Signature Ginkgo central V-cleft
-        leaf.quadTo(cx - r * 0.02f, cy - r * 0.42f, cx, topNotchY);
-        leaf.quadTo(cx + r * 0.02f, cy - r * 0.42f, cx + r * 0.08f, lobeTopY + r * 0.06f);
-        // Right lobe crest down to right outer sweep
-        leaf.cubicTo(
-                cx + r * 0.26f, lobeTopY,
-                cx + r * 0.50f, cy - r * 0.44f,
-                cx + wingX * 0.90f, wingY);
-        leaf.cubicTo(
-                cx + wingX, cy + r * 0.04f,
-                cx + r * 0.30f, cy + r * 0.14f,
-                cx, stemTopY);
-        leaf.close();
-
-        Paint leafPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        leafPaint.setColor(Color.WHITE);
-        leafPaint.setStyle(Paint.Style.FILL);
-        c.drawPath(leaf, leafPaint);
-
-        // Slender tapering petiole stem curving delicately downward
-        Paint stemPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        stemPaint.setColor(Color.WHITE);
-        stemPaint.setStyle(Paint.Style.STROKE);
-        stemPaint.setStrokeWidth(Math.max(1.2f, r * 0.095f));
-        stemPaint.setStrokeCap(Paint.Cap.ROUND);
-        Path stem = new Path();
-        stem.moveTo(cx, stemTopY - r * 0.04f);
-        stem.quadTo(cx + r * 0.02f, cy + r * 0.44f, cx - r * 0.07f, stemBotY);
-        c.drawPath(stem, stemPaint);
-
-        // 5. Cut-out aperture lens iris ring in the heart of the Ginkgo leaf (crimson core + gold glint)
-        float irisCy = cy - r * 0.06f;
-        Paint irisCutPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        irisCutPaint.setColor(0xFFC80C17);
-        c.drawCircle(cx, irisCy, r * 0.155f, irisCutPaint);
-
-        Paint irisCorePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        irisCorePaint.setColor(Color.WHITE);
-        c.drawCircle(cx, irisCy, r * 0.072f, irisCorePaint);
-
-        // Subtle leaf-vein / shutter-blade accent lines radiating from iris
-        Paint veinPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        veinPaint.setColor(0x45C80C17);
-        veinPaint.setStrokeWidth(Math.max(0.8f, r * 0.032f));
-        veinPaint.setStrokeCap(Paint.Cap.ROUND);
-        c.drawLine(cx - r * 0.14f, irisCy - r * 0.10f, cx - r * 0.34f, cy - r * 0.34f, veinPaint);
-        c.drawLine(cx + r * 0.14f, irisCy - r * 0.10f, cx + r * 0.34f, cy - r * 0.34f, veinPaint);
-    }
-
-    private static String formatShutterSpeed(long exposureNs) {
-        if (exposureNs <= 0L) return "1/100s";
-        if (exposureNs >= 950_000_000L) {
-            double sec = exposureNs / 1_000_000_000.0;
-            if (Math.abs(sec - Math.round(sec)) < 0.08) {
-                return Math.round(sec) + "s";
-            }
-            return String.format(Locale.US, "%.1fs", sec);
-        }
-        int denom = (int) Math.max(1, Math.round(1_000_000_000.0 / exposureNs));
-        return "1/" + denom + "s";
+    private static WatermarkInfo captionFor(PhotoMeta meta) {
+        int focal = meta.equivalentFocalMm > 0f
+                ? Math.round(meta.equivalentFocalMm) : (meta.isFront ? 24 : 26);
+        float aperture = meta.portraitBokeh ? meta.portraitFStop : meta.apertureF;
+        return new WatermarkInfo(DeviceName.marketing(), focal, aperture, meta.iso,
+                meta.exposureNs, new Date(meta.pressedMs));
     }
 
     /** Fast O(W*H) separable box blur (2 passes = smooth Gaussian bokeh!) */
