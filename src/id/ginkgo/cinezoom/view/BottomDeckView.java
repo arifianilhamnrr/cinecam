@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -21,7 +22,7 @@ public final class BottomDeckView extends LinearLayout {
     ModeSwitcherView modeSwitcher;
     ImageView thumbBtn, btnControlsDots, flipBtn;
     FrameLayout shutterBtn;
-    private View shutterInner;
+    View shutterInner;
 
     public BottomDeckView(Context context, ScreenActions actions) {
         super(context);
@@ -126,6 +127,7 @@ public final class BottomDeckView extends LinearLayout {
         shutterInner = new View(context);
         shutterBtn.addView(shutterInner, new FrameLayout.LayoutParams(Ui.dp(context, 58), Ui.dp(context, 58), Gravity.CENTER));
         shutterBtn.setOnClickListener(v -> actions.onShutter());
+        shutterBtn.setOnTouchListener(new HoldListener(actions));
         shutterRow.addView(shutterBtn, new FrameLayout.LayoutParams(Ui.dp(context, 74), Ui.dp(context, 74), Gravity.CENTER));
 
         // Right cluster: Uniform 46dp Circular 6-Dot Controls + 46dp Flip Camera
@@ -193,5 +195,38 @@ public final class BottomDeckView extends LinearLayout {
         }
         shutterInner.setLayoutParams(lp);
         shutterInner.setBackground(inner);
+    }
+
+    /** Tells holding the shutter from tapping it, sooner than Android's own long press. */
+    private static final class HoldListener implements View.OnTouchListener {
+        private static final long HOLD_MS = 300L;
+        private final ScreenActions actions;
+        private boolean held = false;
+        private final Runnable hold;
+
+        HoldListener(ScreenActions actions) {
+            this.actions = actions;
+            hold = () -> held = actions.onShutterHeld();
+        }
+
+        @Override
+        public boolean onTouch(View v, MotionEvent event) {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    held = false;
+                    v.postDelayed(hold, HOLD_MS);
+                    return false;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    v.removeCallbacks(hold);
+                    if (!held) return false;
+                    held = false;
+                    actions.onShutterReleased();
+                    v.setPressed(false);
+                    return true; // no tap on top
+                default:
+                    return false;
+            }
+        }
     }
 }

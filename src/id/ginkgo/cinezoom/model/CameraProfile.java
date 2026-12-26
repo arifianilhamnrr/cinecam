@@ -48,6 +48,8 @@ public final class CameraProfile {
     public final float minFocusDistance;
 
     public final Size bestVideo1080p;
+    /** Viewfinder stream with the shape of the photo, or null. */
+    public final Size bestPhotoStream;
     public final Size bestVideo4K;
     public final Size bestPhoto12Mp;
     public final Size bestPhotoHighRes; // null if no >24MP size exposed
@@ -88,6 +90,7 @@ public final class CameraProfile {
         evStep = b.evStep;
         minFocusDistance = b.minFocusDistance;
         bestVideo1080p = b.bestVideo1080p;
+        bestPhotoStream = b.bestPhotoStream;
         bestVideo4K = b.bestVideo4K;
         bestPhoto12Mp = b.bestPhoto12Mp;
         bestPhotoHighRes = b.bestPhotoHighRes;
@@ -129,6 +132,7 @@ public final class CameraProfile {
         public float evStep = 1.0f / 6.0f;
         public float minFocusDistance;
         public Size bestVideo1080p;
+        public Size bestPhotoStream;
         public Size bestVideo4K;
         public Size bestPhoto12Mp;
         public Size bestPhotoHighRes;

@@ -323,6 +323,15 @@ public final class CameraScreenView extends FrameLayout {
         }
     }
 
+    /** A light tick and a wink of the button for every photo of a series. */
+    public void tickShutter() {
+        bottom.shutterBtn.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+        bottom.shutterInner.animate().cancel();
+        bottom.shutterInner.setScaleX(0.86f);
+        bottom.shutterInner.setScaleY(0.86f);
+        bottom.shutterInner.animate().scaleX(1f).scaleY(1f).setDuration(90).start();
+    }
+
     public void pressShutterHaptic() {
         bottom.shutterBtn.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP);
     }

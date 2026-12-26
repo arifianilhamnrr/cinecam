@@ -473,7 +473,7 @@ public class GlVideoEngine {
     private int gyroFbo = 0, gyroTex = 0;
     private ByteBuffer gyroBuf;
     private final byte[] gyroPixels = new byte[GyroCalibrator.WIDTH * GyroCalibrator.HEIGHT * 4];
-    private long usualDelayNs = -1L; // between exposure and arrival of a frame
+    private volatile long usualDelayNs = -1L; // between exposure and arrival of a frame
     private int frameTapW = 0, frameTapH = 0;
     private boolean frameTapZoomed = false;
     private FrameTap frameTapDrawn;
@@ -487,6 +487,7 @@ public class GlVideoEngine {
     private final byte[] scenePatch = new byte[SceneWatch.PATCH * SceneWatch.PATCH * 4];
     private boolean sceneDrawn = false;
     private boolean patchDrawn = false;
+    private int patchTurn = 0;
     private long lastSceneMs = 0L;
     private int frameTapFbo = 0, frameTapTex = 0;
     private ByteBuffer frameTapBuf;
@@ -953,7 +954,8 @@ public class GlVideoEngine {
 
     /** Receives a tiny copy of the picture and a piece of its middle a few times per second. */
     public interface SceneListener {
-        void onSceneSample(byte[] small, byte[] patch); // the patch only every other time, else null
+        /** @param patch only every other time, else null; {@code place} says where it is from */
+        void onSceneSample(byte[] small, byte[] patch, int place);
     }
 
     public void setSceneListener(SceneListener listener) {
@@ -983,6 +985,8 @@ public class GlVideoEngine {
         if (!patchDrawn) return;
         float[] middle = new float[16];
         Matrix.setIdentityM(middle, 0);
+        patchTurn = (patchTurn + 1) % 4; // the middle twice as often: 0, 1, 0, 2
+        Matrix.translateM(middle, 0, 0f, patchPlace() == 1 ? 0.2f : patchPlace() == 2 ? -0.2f : 0f, 0f);
         Matrix.scaleM(middle, 0, SceneWatch.PATCH / (float) Math.max(1, Math.min(cameraBufW, cameraBufH)),
                 SceneWatch.PATCH / (float) Math.max(1, Math.max(cameraBufW, cameraBufH)), 1f);
         captureLiveFrameToFbo(patchFbo, SceneWatch.PATCH, SceneWatch.PATCH, middle);
@@ -996,7 +1000,11 @@ public class GlVideoEngine {
         eglCore.makeDummyCurrent();
         readFbo(sceneFbo, SceneWatch.SMALL_W, SceneWatch.SMALL_H, sceneBuf, sceneSmall);
         if (patchDrawn) readFbo(patchFbo, SceneWatch.PATCH, SceneWatch.PATCH, sceneBuf, scenePatch);
-        listener.onSceneSample(sceneSmall, patchDrawn ? scenePatch : null);
+        listener.onSceneSample(sceneSmall, patchDrawn ? scenePatch : null, patchPlace());
+    }
+
+    private int patchPlace() {
+        return patchTurn == 1 ? 1 : patchTurn == 3 ? 2 : 0;
     }
 
     private static void readFbo(int fbo, int w, int h, ByteBuffer buffer, byte[] into) {
@@ -1006,6 +1014,11 @@ public class GlVideoEngine {
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
         buffer.position(0);
         buffer.get(into);
+    }
+
+    /** Time a frame usually takes from the sensor to the screen and the recording. */
+    public long frameDelayNs() {
+        return Math.max(0L, usualDelayNs);
     }
 
     /** Reads a small copy of the whole camera stream, as it came. */

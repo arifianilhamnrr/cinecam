@@ -41,6 +41,29 @@ public final class VideoOverlay {
         return new VideoOverlay(drawn, content);
     }
 
+    /**
+     * The frame of a finished photo, scaled down, with a hole where its picture is.
+     *
+     * @param origin top left corner of the picture inside the photo
+     */
+    public static VideoOverlay fromStill(Bitmap still, int[] origin, int pictureW, int pictureH, int width, int height) {
+        float sx = width / (float) still.getWidth();
+        float sy = height / (float) still.getHeight();
+        Bitmap small = Bitmap.createScaledBitmap(still, width, height, true).copy(Bitmap.Config.ARGB_8888, true);
+        small.setHasAlpha(true);
+        Rect hole = new Rect(Math.round(origin[0] * sx), Math.round(origin[1] * sy),
+                Math.round((origin[0] + pictureW) * sx), Math.round((origin[1] + pictureH) * sy));
+        Paint clear = new Paint();
+        clear.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.CLEAR));
+        new Canvas(small).drawRect(hole, clear);
+        return new VideoOverlay(small, hole);
+    }
+
+    /** Nothing on top of the picture. */
+    public static VideoOverlay empty(int width, int height) {
+        return new VideoOverlay(Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888), new Rect(0, 0, width, height));
+    }
+
     /** Scales to sizes video encoders accept (multiples of 16). */
     public VideoOverlay aligned() {
         int w = (bitmap.getWidth() + 8) / 16 * 16;

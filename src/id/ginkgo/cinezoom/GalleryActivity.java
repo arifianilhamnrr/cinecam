@@ -744,8 +744,6 @@ public class GalleryActivity extends Activity {
             }
             videoView.start();
             videoStage.animate().alpha(1f).setDuration(140).start();
-            videoStage.animate().scaleX(1.03f).scaleY(1.03f).setDuration(2200)
-                    .setInterpolator(new DecelerateInterpolator(1.2f)).start();
         });
         videoView.setOnCompletionListener(mp -> {
             if (playingLivePhoto) {

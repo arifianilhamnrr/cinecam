@@ -14,7 +14,9 @@ public final class FocusKeeper {
         /** Start one complete search now, from wherever the lens is. */
         FORCE,
         /** Let the lens follow the scene again. */
-        RELEASE
+        RELEASE,
+        /** The new view is in focus already: leave the lens where it is. */
+        ACCEPT
     }
 
     private enum Phase { FOLLOWING, FINISHING, FORCED, HELD }
@@ -82,14 +84,16 @@ public final class FocusKeeper {
      * @param state    what autofocus reports for this frame
      * @param locked   the user or the mode wants focus fixed
      * @param turned   rotation of the phone since holding began in radians, NaN when unknown
+     * @param panned   the phone itself was turned just now, rather than something in front of it
      * @param light    change of light since then in stops
      * @param scene    what the picture itself says
      */
-    public Action step(int state, boolean locked, float turned, float light, SceneWatch scene, long nowMs) {
+    public Action step(int state, boolean locked, float turned, boolean panned, float light, SceneWatch scene,
+                       long nowMs) {
         long time = nowMs - since;
         switch (phase) {
             case HELD:
-                return held(locked, turned, light, scene, time, nowMs);
+                return held(locked, turned, panned, light, scene, time, nowMs);
             case FINISHING:
                 if (state == LOCKED_SOFT && !forced) return force(nowMs);
                 if (state == LOCKED_SHARP || state == LOCKED_SOFT || time > FINISH_TIMEOUT_MS) {
@@ -108,14 +112,27 @@ public final class FocusKeeper {
         }
     }
 
-    private Action held(boolean locked, float turned, float light, SceneWatch scene, long time, long nowMs) {
+    private Action held(boolean locked, float turned, boolean panned, float light, SceneWatch scene, long time,
+                        long nowMs) {
         if (locked) return Action.NONE;
         boolean other = scene.hasChanged() || turned > TURNED_RADIANS || Math.abs(light) > LIGHT_STOPS;
         if (!other && (sharp || time < TRY_AGAIN_MS)) {
             changedAt = -1L;
             return Action.NONE;
         }
-        if (changedAt < 0L) changedAt = nowMs;
+        if (changedAt < 0L) {
+            changedAt = nowMs;
+            scene.lookAgain(); // what was sharp before does not count
+        }
+        if (panned && sharp) {
+            // Looking around in one room needs no new focus, and every search would be seen
+            Boolean good = scene.looksSharp();
+            if (good == null) return Action.NONE;
+            if (good) {
+                hold(true, scene, nowMs);
+                return Action.ACCEPT;
+            }
+        }
         if (scene.isResting()) return force(nowMs);
         if (nowMs - changedAt < KEEPS_MOVING_MS) return Action.NONE;
         reset(nowMs);

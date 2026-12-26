@@ -31,7 +31,9 @@ import android.util.Range;
 import android.util.Size;
 import android.view.Surface;
 
+import java.io.File;
 import java.nio.ByteBuffer;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -42,6 +44,7 @@ import java.util.function.Supplier;
 
 import id.ginkgo.cinezoom.media.MediaStoreHelper;
 import id.ginkgo.cinezoom.media.PhotoPostProcessor;
+import id.ginkgo.cinezoom.media.SeriesStore;
 import id.ginkgo.cinezoom.model.AppSettings;
 import id.ginkgo.cinezoom.model.CameraProfile;
 import id.ginkgo.cinezoom.model.CoordinateMapper;
@@ -71,6 +74,11 @@ public class Camera2Engine {
         void onPhotoSaved(Uri uri, boolean isRaw);
         /** The shutter was pressed while the camera could not take a photo. */
         void onPhotoSkipped();
+        /** Another photo of a series was taken; {@code count} so far. */
+        void onSeriesShot(int count);
+        /** One photo of a series is in the gallery, or could not be saved. */
+        void onSeriesPhotoDone(Uri uri);
+        void onSeriesEnded(int count);
         void onCameraError(String message);
         /** The camera with this ID could not be opened or configured. */
         void onCameraUnusable(String cameraId);
@@ -90,6 +98,7 @@ public class Camera2Engine {
     private volatile float streamAspect = 9f / 16f;
     /** Set after a configuration was rejected, to retry with a lighter one. */
     private boolean rawUnsupportedInSession = false;
+    private boolean photoStreamUnsupported = false;
     private boolean fourKUnsupportedInSession = false;
 
     private HandlerThread camThread;
@@ -111,6 +120,7 @@ public class Camera2Engine {
     /** Frames of the burst that is being taken; camera thread only. */
     private static final class Burst {
         final List<byte[]> frames = new ArrayList<>();
+        final List<Long> times = new ArrayList<>();
         final PhotoPostProcessor.PhotoMeta meta;
         int expected;
 
@@ -121,6 +131,29 @@ public class Camera2Engine {
     }
 
     private Burst burst;
+
+    /** Photos one after the other while the shutter is held; camera thread only. */
+    private static final class Series {
+        final PhotoPostProcessor.PhotoMeta meta;
+        CaptureRequest request;
+        int taken = 0;
+        int underWay = 0;
+        boolean ending = false;
+
+        Series(PhotoPostProcessor.PhotoMeta meta) {
+            this.meta = meta;
+        }
+    }
+
+    private static final int SERIES_LIMIT = 50;
+    /** One is exposed while the last one is being compressed. */
+    private static final int SERIES_UNDER_WAY = 2;
+    private static final ExecutorService seriesDisk = Executors.newSingleThreadExecutor(
+            work -> new Thread(work, "CineZoomSeriesDisk"));
+    private static boolean rescued = false;
+    private Series series;
+    private volatile boolean seriesWanted = false;
+    private final Runnable seriesTimeout = this::endSeries;
     /** Frames of a burst that was given up; they may still arrive for a while. */
     private int lateFrames = 0;
     private long lateUntilMs = 0L;
@@ -224,6 +257,12 @@ public class Camera2Engine {
     }
 
     public void start() {
+        synchronized (Camera2Engine.class) {
+            if (!rescued) {
+                rescued = true; // before anything new is put there
+                photoWork.execute(() -> SeriesStore.rescue(context));
+            }
+        }
         camThread = new HandlerThread("CineZoomCamera");
         camThread.start();
         camHandler = new Handler(camThread.getLooper());
@@ -602,6 +641,27 @@ public class Camera2Engine {
         }
     }
 
+    // Where the phone pointed during the last second or so
+    private static final long PAN_WINDOW_MS = 1200L;
+    private static final float PAN_RADIANS = 0.03f;
+    private final java.util.ArrayDeque<float[]> pointed = new java.util.ArrayDeque<>();
+
+    /** True when the phone was turned noticeably within the last moments. */
+    private boolean justPanned(long nowMs) {
+        float[] at = motionSource != null ? motionSource.get() : null;
+        if (at == null) return false;
+        float seconds = nowMs % 1_000_000L / 1000f;
+        pointed.addLast(new float[]{at[0], at[1], seconds});
+        while (!pointed.isEmpty() && (seconds - pointed.peekFirst()[2] > PAN_WINDOW_MS / 1000f
+                || seconds < pointed.peekFirst()[2])) {
+            pointed.removeFirst();
+        }
+        for (float[] p : pointed) {
+            if (Math.hypot(at[0] - p[0], at[1] - p[1]) > PAN_RADIANS) return true;
+        }
+        return false;
+    }
+
     /** Rotation of the phone since a moment in radians, NaN without a gyroscope. */
     private float turnedSince(float[] orientation) {
         float[] at = motionSource != null ? motionSource.get() : null;
@@ -612,7 +672,7 @@ public class Camera2Engine {
     /** Lets the {@link FocusKeeper} decide when the lens may move, and carries it out. */
     private void keepFocusSteady(TotalCaptureResult result) {
         if (activeProfile == null || tapActive || manualFocusDiopters != null || activeHighSpeedSession
-                || activeProfile.minFocusDistance <= 0f || burst != null) {
+                || activeProfile.minFocusDistance <= 0f || burst != null || series != null) {
             return;
         }
         Integer mode = result.get(CaptureResult.CONTROL_AF_MODE);
@@ -631,10 +691,15 @@ public class Camera2Engine {
         if (Float.isNaN(holdLight)) holdLight = light;
         boolean wasHolding = focusKeeper.isHolding();
         FocusKeeper.Action action = focusKeeper.step(state, aeAfLocked, turnedSince(holdOrientation),
-                light - holdLight, sceneWatch, now);
+                justPanned(now), light - holdLight, sceneWatch, now);
         if (!wasHolding && focusKeeper.isHolding()) {
             holdOrientation = motionSource != null ? motionSource.get() : null;
             holdLight = light;
+        }
+        if (action == FocusKeeper.Action.ACCEPT) {
+            holdOrientation = motionSource != null ? motionSource.get() : null;
+            holdLight = light;
+            return;
         }
         if (action == FocusKeeper.Action.NONE) return;
         try {
@@ -744,7 +809,7 @@ public class Camera2Engine {
                 if (callback != null) callback.onPhotoSkipped();
                 return; // Precapture already in flight
             }
-            if (burst != null) { // the next photo starts when this one has all its frames
+            if (burst != null || series != null) { // the next photo starts when this one has all its frames
                 camHandler.postDelayed(() -> capturePhoto(deviceRotationDeg, postMeta), 40L);
                 return;
             }
@@ -792,6 +857,144 @@ public class Camera2Engine {
         });
     }
 
+    /** Takes photos as fast as the camera can until {@link #stopSeries}. */
+    public void startSeries(int deviceRotationDeg, PhotoPostProcessor.PhotoMeta meta) {
+        seriesWanted = true;
+        if (camHandler == null) return;
+        camHandler.post(() -> beginSeries(deviceRotationDeg, meta));
+    }
+
+    public void stopSeries() {
+        seriesWanted = false;
+        if (camHandler == null) return;
+        camHandler.post(() -> {
+            if (series == null) return;
+            series.ending = true;
+            if (series.underWay == 0) {
+                endSeries();
+            } else {
+                camHandler.postDelayed(seriesTimeout, 3000L);
+            }
+        });
+    }
+
+    private void beginSeries(int deviceRotationDeg, PhotoPostProcessor.PhotoMeta meta) {
+        if (!seriesWanted || series != null || !photoMode || cameraDevice == null || captureSession == null
+                || jpegReader == null || activeProfile == null) {
+            return;
+        }
+        if (burst != null || captureState != CAPTURE_STATE_IDLE) {
+            camHandler.postDelayed(() -> beginSeries(deviceRotationDeg, meta), 40L);
+            return;
+        }
+        try {
+            meta.focalMm = activeProfile.focalLength;
+            meta.isFront = activeProfile.lensFacing == CameraCharacteristics.LENS_FACING_FRONT;
+            CaptureRequest.Builder still = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+            still.addTarget(jpegReader.getSurface());
+            still.addTarget(previewSurface); // the viewfinder goes on
+            configureBuilder(still, true);
+            setIfSupported(still, CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST,
+                    CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES);
+            setIfSupported(still, CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST,
+                    CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES);
+            Integer aeMode = still.get(CaptureRequest.CONTROL_AE_MODE);
+            if (aeMode != null && aeMode != CameraMetadata.CONTROL_AE_MODE_OFF) {
+                still.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON); // a flash cannot keep up
+                still.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF);
+            }
+            still.set(CaptureRequest.JPEG_ORIENTATION, OrientationMath.jpegOrientation(
+                    activeProfile.sensorOrientation, deviceRotationDeg, isFront(activeProfile), quirks));
+            still.set(CaptureRequest.JPEG_QUALITY, (byte) 95);
+            series = new Series(meta);
+            series.request = still.build();
+            continueSeries();
+        } catch (Exception e) {
+            Log.e(TAG, "Series failed to start", e);
+            endSeries();
+        }
+    }
+
+    private void continueSeries() {
+        while (series != null && !series.ending && series.underWay < SERIES_UNDER_WAY
+                && series.taken + series.underWay < SERIES_LIMIT) {
+            try {
+                series.underWay++;
+                captureSession.capture(series.request, new CameraCaptureSession.CaptureCallback() {
+                    @Override
+                    public void onCaptureFailed(CameraCaptureSession session, CaptureRequest request, CaptureFailure failure) {
+                        if (series == null) return;
+                        series.underWay--;
+                        series.ending = true;
+                        if (series.underWay <= 0) endSeries();
+                    }
+                }, camHandler);
+            } catch (Exception e) {
+                Log.w(TAG, "Series stopped", e);
+                endSeries();
+            }
+        }
+    }
+
+    private void addSeriesShot(byte[] jpeg, long takenNs) {
+        final Series current = series;
+        current.underWay--;
+        final int number = ++current.taken;
+        final PhotoPostProcessor.PhotoMeta meta = current.meta.copy();
+        meta.iso = manualIso != null ? manualIso : lastMeteredIso;
+        meta.exposureNs = manualShutterNs != null ? manualShutterNs : lastMeteredExpNs;
+        meta.apertureF = lastMeteredAperture;
+        meta.pressedMs = System.currentTimeMillis();
+        meta.seriesNumber = number;
+        meta.takenNs = new long[]{takenNs};
+        if (callback != null) callback.onSeriesShot(number);
+        seriesDisk.execute(() -> {
+            try {
+                File file = SeriesStore.put(context, jpeg, meta.pressedMs, number);
+                photoWork.execute(() -> developFromDisk(file, meta));
+            } catch (Exception e) {
+                Log.w(TAG, "No room on disk, keeping the photo in memory", e);
+                photoWork.execute(() -> developSeriesPhoto(jpeg, meta));
+            }
+        });
+        if (current.taken >= SERIES_LIMIT) current.ending = true;
+        if (current.ending && current.underWay <= 0) {
+            endSeries();
+        } else {
+            continueSeries();
+        }
+    }
+
+    private void developFromDisk(File file, PhotoPostProcessor.PhotoMeta meta) {
+        try {
+            developSeriesPhoto(Files.readAllBytes(file.toPath()), meta);
+            Files.deleteIfExists(file.toPath());
+        } catch (Exception e) {
+            Log.e(TAG, "A photo of the series is missing", e);
+            if (callback != null) callback.onSeriesPhotoDone(null);
+        }
+    }
+
+    private void developSeriesPhoto(byte[] jpeg, PhotoPostProcessor.PhotoMeta meta) {
+        Uri uri = null;
+        try {
+            uri = PhotoPostProcessor.processAndSave(context, jpeg, meta);
+        } catch (Throwable e) {
+            Log.e(TAG, "Post-processing a series photo failed", e);
+        }
+        if (callback != null) callback.onSeriesPhotoDone(uri);
+    }
+
+    private void endSeries() {
+        if (camHandler != null) camHandler.removeCallbacks(seriesTimeout);
+        Series done = series;
+        series = null;
+        if (done == null) return;
+        lateFrames = Math.max(0, done.underWay);
+        lateUntilMs = android.os.SystemClock.uptimeMillis() + 3000L;
+        if (callback != null) callback.onSeriesEnded(done.taken);
+    }
+
     /** How many frames to merge into the photo; the darker, the more they help. */
     private int burstLength() {
         if (!pendingPhotoMeta.multiFrame || highRes48Mp || burstsInWork.get() >= MOST_BURSTS_IN_WORK) return 1;
@@ -803,8 +1006,9 @@ public class Camera2Engine {
         return pendingPhotoMeta.iso >= 1600 ? 6 : pendingPhotoMeta.iso >= 400 ? 5 : 4;
     }
 
-    private void addBurstFrame(byte[] jpeg) {
+    private void addBurstFrame(byte[] jpeg, long takenNs) {
         burst.frames.add(jpeg);
+        burst.times.add(takenNs);
         if (burst.frames.size() >= burst.expected) finishBurst();
     }
 
@@ -821,7 +1025,10 @@ public class Camera2Engine {
             return;
         }
         burstsInWork.incrementAndGet();
-        develop(done.frames, done.meta.copy(), burstsInWork::decrementAndGet);
+        PhotoPostProcessor.PhotoMeta meta = done.meta.copy();
+        meta.takenNs = new long[done.times.size()];
+        for (int i = 0; i < meta.takenNs.length; i++) meta.takenNs[i] = done.times.get(i);
+        develop(done.frames, meta, burstsInWork::decrementAndGet);
     }
 
     private void develop(List<byte[]> frames, PhotoPostProcessor.PhotoMeta meta, Runnable done) {
@@ -915,6 +1122,9 @@ public class Camera2Engine {
             still.addTarget(jpegReader.getSurface());
             if (rawEnabled && rawReader != null) {
                 still.addTarget(rawReader.getSurface());
+            }
+            if (frames > 1 || pendingPhotoMeta.livePhotoTicket != null && !didFlashPrecapture) {
+                still.addTarget(previewSurface); // or the viewfinder and the Live Photo stand still meanwhile
             }
             configureBuilder(still, true);
             still.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
@@ -1098,6 +1308,10 @@ public class Camera2Engine {
                 activeCaptureFps = (targetFps == 24 && activeProfile.supports24Fps) ? 24 : 30;
             } else {
                 activeCaptureFps = 30;
+                // The whole sensor like the photo, so that a Live Photo shows the same picture
+                if (activeProfile.bestPhotoStream != null && !photoStreamUnsupported) {
+                    previewSize = activeProfile.bestPhotoStream;
+                }
             }
 
             streamAspect = Math.min(previewSize.getWidth(), previewSize.getHeight())
@@ -1122,8 +1336,12 @@ public class Camera2Engine {
                         ByteBuffer buf = img.getPlanes()[0].getBuffer();
                         byte[] bytes = new byte[buf.remaining()];
                         buf.get(bytes);
+                        if (series != null) {
+                            addSeriesShot(bytes, img.getTimestamp());
+                            return;
+                        }
                         if (burst != null) {
-                            addBurstFrame(bytes);
+                            addBurstFrame(bytes, img.getTimestamp());
                             return;
                         }
                         if (lateFrames > 0 && android.os.SystemClock.uptimeMillis() < lateUntilMs) {
@@ -1133,6 +1351,7 @@ public class Camera2Engine {
                         final PhotoPostProcessor.PhotoMeta metaCopy = pendingPhotoMeta != null
                                 ? pendingPhotoMeta.copy()
                                 : new PhotoPostProcessor.PhotoMeta();
+                        metaCopy.takenNs = new long[]{img.getTimestamp()};
                         develop(Collections.singletonList(bytes), metaCopy, null);
                     } catch (Exception e) {
                         Log.e(TAG, "Failed reading JPEG", e);
@@ -1238,7 +1457,9 @@ public class Camera2Engine {
 
     /** Drops the most demanding stream (RAW, then 4K) after the HAL refused a combination. */
     private boolean retryWithLighterSession() {
-        if (rawReader != null) {
+        if (photoMode && !photoStreamUnsupported && activeProfile.bestPhotoStream != null) {
+            photoStreamUnsupported = true;
+        } else if (rawReader != null) {
             rawUnsupportedInSession = true;
             rawReader.close();
             rawReader = null;
@@ -1601,6 +1822,7 @@ public class Camera2Engine {
 
     private void closeCurrentCameraInternal() {
         finishBurst(); // no more frames will come
+        endSeries();
         lateFrames = 0;
         if (camHandler != null) {
             camHandler.removeCallbacks(precaptureTimeoutRunnable);

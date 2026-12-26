@@ -384,6 +384,7 @@ public final class CameraDiscovery {
         b.evStep = evStep;
         b.minFocusDistance = minFocus;
         b.bestVideo1080p = best1080;
+        b.bestPhotoStream = pickSizeLike(videoSizes, best12Mp);
         b.bestVideo4K = best4K;
         b.bestPhoto12Mp = best12Mp;
         b.bestPhotoHighRes = bestHighRes;
@@ -426,6 +427,19 @@ public final class CameraDiscovery {
             }
         }
         return best != null ? best : new Size(1920, 1080);
+    }
+
+    /** The largest stream up to 1920 pixels long with the shape of the photo. */
+    private static Size pickSizeLike(Size[] sizes, Size photo) {
+        if (sizes == null || photo == null) return null;
+        float shape = photo.getWidth() / (float) photo.getHeight();
+        Size best = null;
+        for (Size s : sizes) {
+            if (s.getWidth() > 1920 || s.getHeight() < 960) continue;
+            if (Math.abs(s.getWidth() / (float) s.getHeight() - shape) > 0.01f) continue;
+            if (best == null || s.getWidth() > best.getWidth()) best = s;
+        }
+        return best;
     }
 
     private static Size pickExactOrNearSize(Size[] sizes, int targetW, int targetH) {

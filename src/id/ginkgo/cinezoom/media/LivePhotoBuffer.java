@@ -34,7 +34,8 @@ import id.ginkgo.cinezoom.model.AppSettings;
  * Rolling Ring-Buffer Live Photo / Android Motion Photo Engine:
  * - Continuously encodes lightweight aspect-matched 30fps H.264 (+ optional AAC audio) into an in-memory
  *   ~2.6s ring buffer while LIVE mode is enabled in Photo/Portrait/Macro modes (zero disk I/O until shutter!).
- * - Matches the user's selected Photo Aspect Ratio: 4:3 (768x1024), 16:9 (720x1280), or 1:1 (768x768).
+ * - Records the bare picture in the selected aspect ratio: 4:3 (1080x1440), 16:9 (1080x1920), or 1:1.
+ *   The frame of a watermark is added afterwards by LiveClipFramer, taken from the finished still.
  * - When shutter fires, waits ~1.1s post-capture, muxes ~1.3s pre-shutter + ~1.1s post-shutter (~2.4s clip)
  *   without re-encoding in <15ms, and embeds it into the final JPEG with standards-compliant
  *   Google Motion Photo v1 + MicroVideo v1 XMP metadata so it plays in Google Photos AND CineZoom Gallery!
@@ -42,13 +43,13 @@ import id.ginkgo.cinezoom.model.AppSettings;
 public class LivePhotoBuffer {
     private static final String TAG = "CineZoom.LivePhoto";
 
-    private static final int TARGET_4_3_W = 768;
-    private static final int TARGET_4_3_H = 1024;
-    private static final int TARGET_16_9_W = 720;
-    private static final int TARGET_16_9_H = 1280;
-    private static final int TARGET_1_1_SIZE = 768;
+    private static final int TARGET_4_3_W = 1080;
+    private static final int TARGET_4_3_H = 1440;
+    private static final int TARGET_16_9_W = 1080;
+    private static final int TARGET_16_9_H = 1920;
+    private static final int TARGET_1_1_SIZE = 1080;
     private static final int TARGET_FPS = 30;
-    private static final int TARGET_BITRATE = 5_500_000;
+    private static final int TARGET_BITRATE = 16_000_000;
     private static final long MAX_BUFFER_SPAN_US = 3_000_000L;
     private static final long PRE_SHUTTER_TARGET_US = 1_300_000L;
     public static final long POST_SHUTTER_MS = 1100L;
@@ -71,8 +72,10 @@ public class LivePhotoBuffer {
     public static class CaptureResultData {
         public final byte[] mp4Bytes;
         public final long presentationTimestampUs;
+        public final long durationUs;
 
-        public CaptureResultData(byte[] mp4Bytes, long presentationTimestampUs) {
+        public CaptureResultData(byte[] mp4Bytes, long presentationTimestampUs, long durationUs) {
+            this.durationUs = durationUs;
             this.mp4Bytes = mp4Bytes;
             this.presentationTimestampUs = presentationTimestampUs;
         }
@@ -81,6 +84,20 @@ public class LivePhotoBuffer {
     public static class CaptureTicket {
         private final CountDownLatch latch = new CountDownLatch(1);
         private volatile CaptureResultData result = null;
+        private final long recordingStartNs;
+        private final long delayNs;
+        volatile long clipStartUs = 0L;
+
+        /** @param delayNs time a frame usually takes from the sensor to the recording */
+        CaptureTicket(long recordingStartNs, long delayNs) {
+            this.recordingStartNs = recordingStartNs;
+            this.delayNs = delayNs;
+        }
+
+        /** Where in the clip a picture was taken, given its time on System.nanoTime's clock. */
+        long momentOf(long takenNs) {
+            return (takenNs + delayNs - recordingStartNs) / 1000L - clipStartUs;
+        }
 
         void complete(CaptureResultData data) {
             this.result = data;
@@ -330,14 +347,14 @@ public class LivePhotoBuffer {
      * Begins a Live Photo capture right at the moment the user taps Shutter.
      * Waits POST_SHUTTER_MS (~1.1s) in background so the clip contains ~1.3s before + ~1.1s after shutter!
      */
-    public CaptureTicket triggerCapture(int deviceRotationDeg) {
-        final CaptureTicket ticket = new CaptureTicket();
+    public CaptureTicket triggerCapture(int deviceRotationDeg, long delayNs) {
+        final CaptureTicket ticket = new CaptureTicket(startEpochNs, delayNs);
         if (!running) {
             ticket.complete(null);
             return ticket;
         }
         final long shutterPtsUs = Math.max(0L, (System.nanoTime() - startEpochNs) / 1000L);
-        final int baseHint = (deviceRotationDeg == 90 || deviceRotationDeg == 270) ? deviceRotationDeg : 0;
+        final int baseHint = ((deviceRotationDeg % 360) + 360) % 360;
         final int orientHint = landscapeRotated ? ((baseHint + 90) % 360) : baseHint;
 
         new Thread(() -> {
@@ -345,14 +362,14 @@ public class LivePhotoBuffer {
                 Thread.sleep(POST_SHUTTER_MS);
             } catch (InterruptedException ignored) {
             }
-            CaptureResultData res = snapshotAndMux(shutterPtsUs, orientHint);
+            CaptureResultData res = snapshotAndMux(shutterPtsUs, orientHint, ticket);
             ticket.complete(res);
         }, "CineZoomLiveMux").start();
 
         return ticket;
     }
 
-    private CaptureResultData snapshotAndMux(long shutterPtsUs, int orientHint) {
+    private CaptureResultData snapshotAndMux(long shutterPtsUs, int orientHint, CaptureTicket ticket) {
         MediaFormat vFmt;
         MediaFormat aFmt;
         List<EncodedSample> vSnap;
@@ -385,6 +402,7 @@ public class LivePhotoBuffer {
 
         long endCutoffUs = shutterPtsUs + (POST_SHUTTER_MS * 1000L) + 120_000L;
         long basePtsUs = vSnap.get(startIdx).ptsUs;
+        ticket.clipStartUs = basePtsUs;
         List<EncodedSample> clipVideo = new ArrayList<>();
         long lastVPts = -1L;
         for (int i = startIdx; i < vSnap.size(); i++) {
@@ -444,7 +462,7 @@ public class LivePhotoBuffer {
             byte[] mp4Bytes = readAllBytes(tmpMp4);
             if (mp4Bytes == null || mp4Bytes.length < 4096) return null;
             long presUs = Math.max(0L, Math.min(lastVPts, shutterPtsUs - basePtsUs));
-            return new CaptureResultData(mp4Bytes, presUs);
+            return new CaptureResultData(mp4Bytes, presUs, lastVPts);
         } catch (Exception e) {
             Log.e(TAG, "snapshotAndMux failed", e);
             return null;

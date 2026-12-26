@@ -5,6 +5,9 @@ import id.ginkgo.cinezoom.lut.LutManager;
 /** Everything the user can ask for on the camera screen. Views report, controllers decide. */
 public interface ScreenActions extends ProDrawerView.Listener {
     void onShutter();
+    /** @return true when holding does something, so that letting go is no tap */
+    boolean onShutterHeld();
+    void onShutterReleased();
     void onFlipCamera();
     void onOpenGallery();
     void onModeSelected(int modeIndex);

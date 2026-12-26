@@ -20,6 +20,7 @@ import android.graphics.Typeface;
 import android.media.ExifInterface;
 import android.net.Uri;
 import android.os.Build;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.io.ByteArrayInputStream;
@@ -27,6 +28,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.nio.file.Files;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.List;
@@ -36,8 +38,13 @@ import id.ginkgo.cinezoom.segmentation.SceneSegmenter;
 import id.ginkgo.cinezoom.segmentation.Segmenters;
 import id.ginkgo.cinezoom.lut.LutManager;
 import id.ginkgo.cinezoom.model.AppSettings;
+import id.ginkgo.cinezoom.model.ClipLayout;
 import id.ginkgo.cinezoom.model.ExposureBlend;
+import id.ginkgo.cinezoom.gl.GyroStabilizer;
+import id.ginkgo.cinezoom.gl.LiveClipFramer;
+import id.ginkgo.cinezoom.media.watermark.VideoOverlay;
 import id.ginkgo.cinezoom.media.watermark.WatermarkInfo;
+import id.ginkgo.cinezoom.media.watermark.WatermarkRenderer;
 import id.ginkgo.cinezoom.media.watermark.Watermarks;
 import id.ginkgo.cinezoom.model.WatermarkStyle;
 import id.ginkgo.cinezoom.util.DeviceName;
@@ -83,6 +90,16 @@ public class PhotoPostProcessor {
         public boolean leicaWatermark = true;
         public int photoAspectRatio = AppSettings.ASPECT_4_3;
         public LivePhotoBuffer.CaptureTicket livePhotoTicket = null;
+        /** The clip arrives unmirrored; turn it over to match a mirrored selfie. */
+        public boolean mirrorClip = false;
+        /** Camera timestamps of the frames. */
+        public long[] takenNs = null;
+        /** Place in a series taken with the shutter held, 0 for a single photo. */
+        public int seriesNumber = 0;
+        /** The frame that became the photo. */
+        int reference = 0;
+        /** When the shutter was pressed. */
+        public long pressedMs = System.currentTimeMillis();
 
         /** Set when this shot is one half of a double exposure. */
         public DoubleExposure doubleExposure = null;
@@ -116,6 +133,10 @@ public class PhotoPostProcessor {
             m.leicaWatermark = this.leicaWatermark;
             m.photoAspectRatio = this.photoAspectRatio;
             m.livePhotoTicket = this.livePhotoTicket;
+            m.mirrorClip = this.mirrorClip;
+            m.seriesNumber = this.seriesNumber;
+            m.takenNs = this.takenNs;
+            m.pressedMs = this.pressedMs;
             m.doubleExposure = this.doubleExposure;
             m.exposureBlend = this.exposureBlend;
             m.exposureTurn = this.exposureTurn;
@@ -134,6 +155,7 @@ public class PhotoPostProcessor {
         boolean burst = frames.size() > 1;
         int reference = burst ? BurstProcessor.sharpest(frames) : 0;
         final byte[] jpegBytes = frames.get(reference);
+        meta.reference = reference;
         boolean needsCrop = meta.photoAspectRatio != AppSettings.ASPECT_4_3;
         boolean needsDigitalZoom = meta.digitalCropZoom > 1.02f;
         boolean hasLut = meta.composedLutRgba != null && meta.composedLutRgba.length >= LutManager.ATLAS_BYTES;
@@ -235,18 +257,27 @@ public class PhotoPostProcessor {
             if (flip) work = mirrored(work);
 
             // 3. Ginkgo Optics Watermark Frame
+            int pictureW = work.getWidth(), pictureH = work.getHeight();
+            boolean framedStill = false;
             if (meta.leicaWatermark) {
                 Bitmap framed = Watermarks.of(meta.watermarkStyle).render(work, captionFor(meta));
                 if (framed != null && framed != work) {
                     work.recycle();
                     work = framed;
+                    framedStill = true;
                 }
             }
 
             // Encode JPEG with embedded EXIF in cache temp file BEFORE committing to MediaStore
             // (eliminates Android 11-16 Scoped Storage ExifInterface post-commit write failures)
             byte[] outBytes = compressWithExif(ctx, work, meta);
-            return finalizeAndSave(ctx, outBytes, meta);
+            VideoOverlay overlay = null;
+            if (meta.livePhotoTicket != null && (meta.leicaWatermark || meta.mirrorClip)) {
+                overlay = overlayFor(work, framedStill, pictureW, pictureH, meta);
+            }
+            work.recycle();
+            work = null; // room for the video encoder
+            return finalizeAndSave(ctx, outBytes, meta, overlay);
         } catch (OutOfMemoryError oom) {
             Log.e(TAG, "OOM during photo post-process, falling back to original JPEG", oom);
             if (work != null && !work.isRecycled()) {
@@ -294,15 +325,64 @@ public class PhotoPostProcessor {
                 MediaStoreHelper.timestampName("PANO", "jpg"), "image/jpeg");
     }
 
+    /** The frame of the finished still in the size of a video, open where the picture goes. */
+    private static VideoOverlay overlayFor(Bitmap still, boolean framed, int pictureW, int pictureH, PhotoMeta meta) {
+        int[] size = ClipLayout.sizeLike(still.getWidth(), still.getHeight());
+        WatermarkRenderer style = Watermarks.of(meta.watermarkStyle);
+        if (framed) return VideoOverlay.fromStill(still, style.photoOrigin(pictureW, pictureH), pictureW, pictureH, size[0], size[1]);
+        if (meta.leicaWatermark) return VideoOverlay.create(style, captionFor(meta), size[0], size[1]);
+        return VideoOverlay.empty(size[0], size[1]);
+    }
+
+    /** Puts the clip into the frame of the still; without success the bare clip has to do. */
+    private static byte[] frameClip(Context ctx, byte[] clip, VideoOverlay overlay, boolean mirror) {
+        File in = null, out = null;
+        try {
+            in = File.createTempFile("live_in_", ".mp4", ctx.getCacheDir());
+            out = File.createTempFile("live_out_", ".mp4", ctx.getCacheDir());
+            Files.write(in.toPath(), clip);
+            long started = System.currentTimeMillis();
+            LiveClipFramer.process(in, overlay.bitmap, overlay.content, mirror, out);
+            Log.i(TAG, "Live Photo framed in " + (System.currentTimeMillis() - started) + " ms");
+            return Files.readAllBytes(out.toPath());
+        } catch (Throwable e) {
+            Log.w(TAG, "Live Photo keeps its bare clip", e);
+            return clip;
+        } finally {
+            //noinspection ResultOfMethodCallIgnored
+            if (in != null) in.delete();
+            //noinspection ResultOfMethodCallIgnored
+            if (out != null) out.delete();
+        }
+    }
+
     private static Uri finalizeAndSave(Context ctx, byte[] finalJpeg, PhotoMeta meta) throws Exception {
+        return finalizeAndSave(ctx, finalJpeg, meta, null);
+    }
+
+    private static Uri finalizeAndSave(Context ctx, byte[] finalJpeg, PhotoMeta meta, VideoOverlay overlay)
+            throws Exception {
         if (meta != null && meta.livePhotoTicket != null) {
             LivePhotoBuffer.CaptureResultData live = meta.livePhotoTicket.await(2600L);
             if (live != null && live.mp4Bytes != null && live.mp4Bytes.length >= 4096) {
-                byte[] motionPhotoBytes = LivePhotoBuffer.packageMotionPhotoJpeg(
-                        finalJpeg, live.mp4Bytes, live.presentationTimestampUs);
+                byte[] clip = overlay == null ? live.mp4Bytes
+                        : frameClip(ctx, live.mp4Bytes, overlay, meta.mirrorClip);
+                long moment = live.presentationTimestampUs;
+                if (meta.takenNs != null && meta.reference < meta.takenNs.length) {
+                    // The clock of the camera may differ from System.nanoTime by the time asleep
+                    long taken = GyroStabilizer.sinceBoot(meta.takenNs[meta.reference])
+                            - (SystemClock.elapsedRealtimeNanos() - System.nanoTime());
+                    moment = Math.max(0L, Math.min(live.durationUs, meta.livePhotoTicket.momentOf(taken)));
+                }
+                byte[] motionPhotoBytes = LivePhotoBuffer.packageMotionPhotoJpeg(finalJpeg, clip, moment);
                 String mvName = MediaStoreHelper.timestampName("MVIMG", "jpg");
                 return MediaStoreHelper.savePhotoBytes(ctx, motionPhotoBytes, mvName, "image/jpeg");
             }
+        }
+        if (meta != null && meta.seriesNumber > 0) {
+            return MediaStoreHelper.savePhotoBytes(ctx, finalJpeg, String.format(Locale.US, "BURST_%s_%02d.jpg",
+                    new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date(meta.pressedMs)),
+                    meta.seriesNumber), "image/jpeg");
         }
         String name = MediaStoreHelper.timestampName(meta == null ? "IMG"
                 : meta.doubleExposure != null ? "DBL" : meta.portraitBokeh ? "PRT" : "IMG", "jpg");
@@ -421,7 +501,7 @@ public class PhotoPostProcessor {
                 exif.setAttribute(ExifInterface.TAG_F_NUMBER, String.format(Locale.US, "%.2f", safeAp));
                 exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, Math.round(safeFocal * 100) + "/100");
                 exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL,
-                        new SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(new Date()));
+                        new SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(new Date(meta.pressedMs)));
                 exif.saveAttributes();
             } catch (Exception e) {
                 Log.w(TAG, "Temp EXIF embed skipped", e);
@@ -752,7 +832,7 @@ public class PhotoPostProcessor {
                 ? Math.round(meta.equivalentFocalMm) : (meta.isFront ? 24 : 26);
         float aperture = meta.portraitBokeh ? meta.portraitFStop : meta.apertureF;
         return new WatermarkInfo(DeviceName.marketing(), focal, aperture, meta.iso,
-                meta.exposureNs, new Date());
+                meta.exposureNs, new Date(meta.pressedMs));
     }
 
     /** Fast O(W*H) separable box blur (2 passes = smooth Gaussian bokeh!) */

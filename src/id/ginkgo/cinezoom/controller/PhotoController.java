@@ -10,6 +10,7 @@ import id.ginkgo.cinezoom.media.PhotoPostProcessor;
 import id.ginkgo.cinezoom.model.AppSettings;
 import id.ginkgo.cinezoom.model.CameraProfile;
 import id.ginkgo.cinezoom.model.CameraState;
+import id.ginkgo.cinezoom.model.CaptureMode;
 import id.ginkgo.cinezoom.model.LensRole;
 import id.ginkgo.cinezoom.model.OrientationMath;
 import id.ginkgo.cinezoom.model.SubjectState;
@@ -43,6 +44,9 @@ public final class PhotoController {
     };
 
     private int pendingFinishing = 0;
+    /** Photos of a series that are taken but not finished. */
+    private int pendingSeries = 0;
+    private boolean seriesRunning = false;
     private boolean screenFlashActive = false;
     private float previousBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
     private final Runnable endFlashRunnable = this::endScreenFlash;
@@ -95,7 +99,7 @@ public final class PhotoController {
 
     /** A processed photo reached the gallery. */
     public void onPhotoSaved() {
-        if (pendingFinishing > 0 && --pendingFinishing == 0) view.hideProgress();
+        if (pendingFinishing > 0 && --pendingFinishing == 0 && pendingSeries == 0) view.hideProgress();
     }
 
     /** Capture or processing failed: nothing more will arrive. */
@@ -105,8 +109,52 @@ public final class PhotoController {
 
     /** Photos in work are still finished, just without showing it. */
     public void stopWaiting() {
-        if (pendingFinishing > 0) view.hideProgress();
+        if (pendingFinishing > 0 || pendingSeries > 0) view.hideProgress();
         pendingFinishing = 0;
+        pendingSeries = 0;
+        seriesRunning = false;
+    }
+
+    /** @return true when photos are now taken until {@link #stopSeries} */
+    public boolean startSeries() {
+        Camera2Engine camera = session.camera();
+        boolean possible = state.mode() == CaptureMode.PHOTO || state.mode() == CaptureMode.MACRO;
+        if (!possible || camera == null || view.isCountdownVisible()) return false;
+        PhotoPostProcessor.PhotoMeta meta = buildMeta();
+        meta.multiFrame = false; // speed is what counts here
+        seriesRunning = true;
+        camera.startSeries(state.deviceRotation(), meta);
+        return true;
+    }
+
+    public void stopSeries() {
+        if (session.camera() != null) session.camera().stopSeries();
+    }
+
+    public void onSeriesShot(int count) {
+        pendingSeries++;
+        view.tickShutter();
+        view.showProgress("Beruntun · " + count);
+    }
+
+    public void onSeriesEnded() {
+        seriesRunning = false;
+        showSeriesProgress();
+    }
+
+    public void onSeriesPhotoDone() {
+        if (pendingSeries > 0) {
+            pendingSeries--;
+            if (!seriesRunning) showSeriesProgress();
+        }
+    }
+
+    private void showSeriesProgress() {
+        if (pendingSeries > 0) {
+            view.showProgress("Menyimpan " + pendingSeries + " foto…");
+        } else if (pendingFinishing == 0) {
+            view.hideProgress();
+        }
     }
 
     private void startScreenFlash() {
@@ -159,6 +207,7 @@ public final class PhotoController {
                 && state.mode() != id.ginkgo.cinezoom.model.CaptureMode.DOUBLE_EXPOSURE
                 && settings.getFlashMode() != AppSettings.FLASH_ON;
         meta.flipFront = OrientationMath.needsMirrorFlip(settings.isMirrorFrontPhotoEnabled(), session.quirks());
+        meta.mirrorClip = state.isFront() && settings.isMirrorFrontPhotoEnabled();
         meta.photoAspectRatio = settings.getPhotoAspectRatio();
         return meta;
     }

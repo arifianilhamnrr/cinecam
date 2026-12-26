@@ -9,12 +9,20 @@ public final class SceneWatch {
     public static final int SMALL_H = 64;
     public static final int PATCH = 256;
 
+    /** Patches are taken in turns from the middle, above it and below it. */
+    public static final int PLACES = 3;
+    /** Detail that only a focused picture has. */
+    private static final float CLEARLY_SHARP = 0.10f;
+    /** A focused picture may lose this much detail by showing something else. */
+    private static final float STILL_SHARP = 0.45f;
+
     private static final int COLUMNS = 6;
     private static final int ROWS = 8;
     /** Average change per area, as a part of the brightness, that counts as another scene. */
     private static final float OTHER_SCENE = 0.16f;
     /** One area alone changing this much, like someone stepping in. */
     private static final float OTHER_AREA = 0.45f;
+    private static final float DRIFT = 0.03f;
     private static final float SOFT = 0.4f;
     /** What plain noise adds to the detail of a patch. */
     private static final double NOISE = 90;
@@ -33,6 +41,8 @@ public final class SceneWatch {
     private float changeX = 0.5f;
     private float changeY = 0.5f;
     private float sharpness;
+    private final float[] details = {-1f, -1f, -1f};
+    private float detailWhenHeld = -1f;
     private int samples = 0;
     private int differentInRow = 0;
     private int softInRow = 0;
@@ -41,6 +51,7 @@ public final class SceneWatch {
 
     /** Takes the coming pictures as the scene to compare with. */
     public synchronized void begin() {
+        detailWhenHeld = -1f;
         areas = null;
         samples = 0;
         differentInRow = 0;
@@ -52,11 +63,21 @@ public final class SceneWatch {
     /**
      * @param small RGBA, {@link #SMALL_W} x {@link #SMALL_H}
      * @param patch RGBA, {@link #PATCH} squared, in the resolution of the camera; null when left out
+     * @param place 0 for the middle, 1 above, 2 below
      * @param still false while the phone moves so fast that everything is blurred
      */
-    public synchronized void add(byte[] small, byte[] patch, boolean still) {
+    public synchronized void add(byte[] small, byte[] patch, int place, boolean still) {
         float[] now = areasOf(small);
-        float sharp = patch != null ? sharpnessOf(patch) : -1f;
+        float any = patch != null ? sharpnessOf(patch) : -1f;
+        if (!still) {
+            java.util.Arrays.fill(details, -1f); // blurred by movement, says nothing about focus
+        } else if (patch != null) {
+            details[place] = any;
+        }
+        float most = most(details);
+        if (samples >= LEARNING_SAMPLES && detailWhenHeld < 0f && most >= 0f) detailWhenHeld = most;
+        if (place != 0) patch = null; // softness is judged by the middle alone
+        float sharp = patch != null ? any : -1f;
         if (previous != null) {
             boolean moving = average(now, previous) > MOVING_SCENE || most(now, previous) > MOVING_AREA;
             settledInRow = moving ? 0 : settledInRow + 1;
@@ -71,10 +92,40 @@ public final class SceneWatch {
         }
         boolean different = average(now, areas) > OTHER_SCENE || most(now, areas) > OTHER_AREA;
         differentInRow = different ? differentInRow + 1 : 0;
-        if (different) locateChange(now);
+        if (different) {
+            locateChange(now);
+        } else if (!changed) {
+            // Hands drift slowly over many seconds; things that come in are quick
+            for (int i = 0; i < now.length; i++) areas[i] += (now[i] - areas[i]) * DRIFT;
+        }
         if (still && patch != null) softInRow = sharpness > PLAIN && sharp < sharpness * SOFT ? softInRow + 1 : 0;
         if (differentInRow >= 2) changed = true;
         if (softInRow >= SOFT_SAMPLES) soft = true;
+    }
+
+    /** The best of all places, or -1 until every one of them has been seen. */
+    private static float most(float[] values) {
+        float most = 0f;
+        for (float v : values) {
+            if (v < 0f) return -1f;
+            most = Math.max(most, v);
+        }
+        return most;
+    }
+
+    /**
+     * Whether the picture is in focus somewhere, for when the phone was turned to something
+     * else at about the same distance. Null while that cannot be told.
+     */
+    public synchronized Boolean looksSharp() {
+        float now = most(details);
+        if (now < 0f) return null;
+        return now >= CLEARLY_SHARP || detailWhenHeld > PLAIN && now >= detailWhenHeld * STILL_SHARP;
+    }
+
+    /** Forgets what was seen of the detail so far, because the phone moved on. */
+    public synchronized void lookAgain() {
+        java.util.Arrays.fill(details, -1f);
     }
 
     private static float average(float[] a, float[] b) {
@@ -144,11 +195,11 @@ public final class SceneWatch {
 
     /**
      * Detail a few pixels wide compared with the contrast of the whole patch; falls when the
-     * lens is out of focus. Pairs of pixels are averaged and the usual noise taken off, because
-     * noise looks like perfect detail.
+     * lens is out of focus. Pairs of pixels are averaged and the noise taken off, because noise
+     * looks like perfect detail. It is measured from pixel to pixel, finer than a lens can draw.
      */
     static float sharpnessOf(byte[] patch) {
-        double detail = 0, sum = 0, square = 0;
+        double detail = 0, grain = 0, sum = 0, square = 0;
         int count = 0;
         for (int y = 0; y < PATCH; y += 2) {
             int row = y * PATCH * 4 + 1;
@@ -159,12 +210,14 @@ public final class SceneWatch {
                 int right = (patch[p + 16] & 0xFF) + (patch[p + 20] & 0xFF);
                 int d = 2 * middle - left - right;
                 detail += d * d;
+                int g = 2 * (patch[p] & 0xFF) - (patch[p - 4] & 0xFF) - (patch[p + 4] & 0xFF);
+                grain += g * g;
                 sum += middle;
                 square += middle * middle;
                 count++;
             }
         }
         double spread = square / count - sum / count * sum / count;
-        return (float) (Math.max(0, detail / count - NOISE) / (spread + 200));
+        return (float) (Math.max(0, detail / count - Math.max(NOISE, 2 * grain / count)) / (spread + 200));
     }
 }

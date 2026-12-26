@@ -25,6 +25,7 @@ public class MainActivity extends Activity {
 
     private AppSettings settings;
     private ScreenController screen;
+    private boolean holdingVolume = false;
     private OrientationController orientation;
 
     @Override
@@ -75,9 +76,20 @@ public class MainActivity extends Activity {
         if ((keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
                 && settings.isVolumeShutterEnabled() && !screen.view().isSettingsOpen()) {
             if (event.getRepeatCount() == 0) screen.onShutter();
+            if (event.getRepeatCount() == 1) holdingVolume = screen.onShutterHeld();
             return true;
         }
         return super.onKeyDown(keyCode, event);
+    }
+
+    @Override
+    public boolean onKeyUp(int keyCode, KeyEvent event) {
+        if (holdingVolume && (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
+            holdingVolume = false;
+            screen.onShutterReleased();
+            return true;
+        }
+        return super.onKeyUp(keyCode, event);
     }
 
     @Override

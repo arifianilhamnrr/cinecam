@@ -198,6 +198,34 @@ public final class ScreenController implements ScreenActions, CameraSession.List
     }
 
     @Override
+    public boolean onShutterHeld() {
+        if (view.isDialogOpen() || view.isSettingsOpen() || state.isRecording()) return false;
+        view.closePanels();
+        return photo.startSeries();
+    }
+
+    @Override
+    public void onShutterReleased() {
+        photo.stopSeries();
+    }
+
+    @Override
+    public void onSeriesShot(int count) {
+        photo.onSeriesShot(count);
+    }
+
+    @Override
+    public void onSeriesEnded() {
+        photo.onSeriesEnded();
+    }
+
+    @Override
+    public void onSeriesPhotoDone() {
+        photo.onSeriesPhotoDone();
+        refreshThumbnail();
+    }
+
+    @Override
     public void onPhotoSkipped() {
         photo.onPhotoSaved(); // nothing more to wait for
         doubleExposure.onFailure();

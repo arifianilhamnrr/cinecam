@@ -315,7 +315,7 @@ public final class VideoFinisher {
         }
     }
 
-    private static MediaFormat select(MediaExtractor extractor, String prefix) {
+    static MediaFormat select(MediaExtractor extractor, String prefix) {
         for (int i = 0; i < extractor.getTrackCount(); i++) {
             MediaFormat format = extractor.getTrackFormat(i);
             String mime = format.getString(MediaFormat.KEY_MIME);
@@ -327,7 +327,7 @@ public final class VideoFinisher {
         return null;
     }
 
-    private static boolean feed(MediaExtractor video, MediaCodec decoder) {
+    static boolean feed(MediaExtractor video, MediaCodec decoder) {
         int index = decoder.dequeueInputBuffer(TIMEOUT_US);
         if (index < 0) return false;
         ByteBuffer buffer = decoder.getInputBuffer(index);
@@ -400,7 +400,7 @@ public final class VideoFinisher {
         target(blurBFbo, blurBTex, w, h);
     }
 
-    private static void parameters(int kind) {
+    static void parameters(int kind) {
         GLES20.glTexParameteri(kind, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
         GLES20.glTexParameteri(kind, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
         GLES20.glTexParameteri(kind, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
@@ -545,7 +545,7 @@ public final class VideoFinisher {
         GLES20.glDisable(GLES20.GL_BLEND);
     }
 
-    private static void closeQuietly(MediaCodec codec) {
+    static void closeQuietly(MediaCodec codec) {
         if (codec == null) return;
         try {
             codec.stop();
@@ -558,7 +558,7 @@ public final class VideoFinisher {
     }
 
     /** Writes the encoded video and then the untouched audio into the muxer. */
-    private static final class Tracks {
+    static final class Tracks {
         private final MediaMuxer muxer;
         private final MediaFormat audioFormat;
         private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();

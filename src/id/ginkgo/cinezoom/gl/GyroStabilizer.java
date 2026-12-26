@@ -205,7 +205,7 @@ public class GyroStabilizer implements SensorEventListener {
      * Sensors and cameras count either all time since boot or only the time awake, depending on
      * the phone. Whichever clock was at this value a moment ago is the right one.
      */
-    static long sinceBoot(long timestampNs) {
+    public static long sinceBoot(long timestampNs) {
         long boot = SystemClock.elapsedRealtimeNanos();
         long awake = System.nanoTime();
         boolean isAwakeTime = Math.abs(awake - timestampNs) < Math.abs(boot - timestampNs);

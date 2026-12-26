@@ -5,6 +5,7 @@ import com.google.zxing.common.BitMatrix;
 import id.ginkgo.cinezoom.gl.VideoStabilizer;
 import id.ginkgo.cinezoom.gl.GyroCalibrator;
 import id.ginkgo.cinezoom.media.burst.BurstMerger;
+import id.ginkgo.cinezoom.model.ClipLayout;
 import id.ginkgo.cinezoom.model.FocusKeeper;
 import id.ginkgo.cinezoom.model.SceneWatch;
 import id.ginkgo.cinezoom.media.burst.Picture;
@@ -48,6 +49,7 @@ public final class LogicTests {
         videoIsSteadied();
         gyroIsCalibrated();
         burstIsMerged();
+        clipHasTheShapeOfItsStill();
         codesAreRead();
         codesAreUnderstood();
 
@@ -475,9 +477,9 @@ public final class LogicTests {
                     hand[0] = true;
                 }
                 double wobble = t >= 10_000 && t < 10_300 ? (10_300 - t) / 30.0 : 0;
-                if (t / 33 % 2 == 0) scene.add(smallPicture(hand[0], wobble), t / 33 % 4 == 0 ? patch : null, true);
+                if (t / 33 % 2 == 0) scene.add(smallPicture(hand[0], wobble), t / 33 % 4 == 0 ? patch : null, (int) (t / 132 % 3), true);
                 lens.frame(t);
-                lens.obey(keeper.step(lens.state, false, 0.02f, 0.1f, scene, t), t);
+                lens.obey(keeper.step(lens.state, false, 0.02f, false, 0.1f, scene, t), t);
                 if (hand[0] && arrived < 0 && keeper.isHolding() && Math.abs(lens.at - 3.5) < 0.2) {
                     arrived = t;
                     still[0] = lens.travelled;
@@ -490,26 +492,47 @@ public final class LogicTests {
         }
 
         SceneWatch scene = new SceneWatch();
-        for (int i = 0; i < 5; i++) scene.add(smallPicture(false, 0), patch, true);
+        for (int i = 0; i < 5; i++) scene.add(smallPicture(false, 0), patch, i % 3, true);
         check("a quiet scene is settled", scene.isSettled() && !scene.hasChanged());
         scene.begin();
-        for (int i = 0; i < 4; i++) scene.add(smallPicture(false, 0), patch, true);
-        for (int i = 0; i < 2; i++) scene.add(smallPicture(true, 0), patch, true);
+        for (int i = 0; i < 4; i++) scene.add(smallPicture(false, 0), patch, i % 3, true);
+        for (int i = 0; i < 2; i++) scene.add(smallPicture(true, 0), patch, i % 3, true);
         float[] place = scene.placeOfChange();
         check("knows where something came in: " + place[0] + ", " + place[1], scene.hasPlaceOfChange()
                 && Math.abs(place[0] - 0.4f) < 0.1f && Math.abs(place[1] - 0.6f) < 0.1f);
 
+        // Turning the phone to something else in focus must not move the lens; to something soft it must
+        for (boolean soft : new boolean[]{false, true}) {
+            byte[] other = new byte[patch.length];
+            for (int i = 0; i < other.length; i++) other[i] = (byte) (125 + 60 * Math.sin(i / 4 % 256 * 0.06));
+            byte[] sharpOne = new byte[patch.length];
+            for (int i = 0; i < sharpOne.length; i++) sharpOne[i] = (byte) (i / 4 % 256 / 12 % 2 == 0 ? 60 : 190);
+            if (!soft) other = sharpOne;
+            SceneWatch room = new SceneWatch();
+            FocusKeeper steady = new FocusKeeper();
+            steady.step(FocusKeeper.FOCUSED, true, 0f, false, 0f, room, 0);
+            steady.step(FocusKeeper.LOCKED_SHARP, false, 0f, false, 0f, room, 33);
+            for (int i = 0; i < 8; i++) room.add(smallPicture(false, 0), sharpOne, i % 3, true);
+            FocusKeeper.Action last = FocusKeeper.Action.NONE;
+            for (int i = 0; i < 8 && last == FocusKeeper.Action.NONE; i++) {
+                room.add(smallPicture(true, 0), other, i % 3, true);
+                last = steady.step(FocusKeeper.LOCKED_SHARP, false, 0.1f, true, 0f, room, 1000 + i * 66);
+            }
+            check((soft ? "searches after turning to something soft: " : "leaves the lens alone while looking around: ") + last,
+                    last == (soft ? FocusKeeper.Action.FORCE : FocusKeeper.Action.ACCEPT));
+        }
+
         FocusKeeper keeper = new FocusKeeper();
-        check("a lock waits for the search", keeper.step(FocusKeeper.SEARCHING, true, 0f, 0f, new SceneWatch(), 100)
+        check("a lock waits for the search", keeper.step(FocusKeeper.SEARCHING, true, 0f, false, 0f, new SceneWatch(), 100)
                 == FocusKeeper.Action.NONE);
-        check("and then holds", keeper.step(FocusKeeper.FOCUSED, true, 0f, 0f, new SceneWatch(), 200)
+        check("and then holds", keeper.step(FocusKeeper.FOCUSED, true, 0f, false, 0f, new SceneWatch(), 200)
                 == FocusKeeper.Action.FINISH);
-        keeper.step(FocusKeeper.LOCKED_SHARP, true, 0f, 0f, new SceneWatch(), 233);
-        check("a lock ignores movement", keeper.isHolding() && keeper.step(4, true, 2f, 3f, scene, 9_000)
+        keeper.step(FocusKeeper.LOCKED_SHARP, true, 0f, false, 0f, new SceneWatch(), 233);
+        check("a lock ignores movement", keeper.isHolding() && keeper.step(4, true, 2f, true, 3f, scene, 9_000)
                 == FocusKeeper.Action.NONE);
-        check("waits a moment for movement to end", keeper.step(4, false, 0.4f, 0f, new SceneWatch(), 9_100)
+        check("waits a moment for movement to end", keeper.step(4, false, 0.4f, false, 0f, new SceneWatch(), 9_100)
                 == FocusKeeper.Action.NONE);
-        check("then follows it", keeper.step(4, false, 0.4f, 0f, new SceneWatch(), 9_800) == FocusKeeper.Action.RELEASE);
+        check("then follows it", keeper.step(4, false, 0.4f, false, 0f, new SceneWatch(), 9_800) == FocusKeeper.Action.RELEASE);
     }
 
     /** Soft random blobs, detailed enough to recognise movement in. */
@@ -607,6 +630,23 @@ public final class LogicTests {
             }
             return Math.sqrt(square / n - sum / n * sum / n);
         }
+    }
+
+    private static void clipHasTheShapeOfItsStill() {
+        int[][] stills = {{3000, 4380}, {4000, 3380}, {3000, 4000}, {2250, 4000}, {3000, 3000}, {3120, 4300}, {3000, 3380},
+                {4000, 2630}, {4608, 3456}, {1800, 7000}};
+        for (int[] still : stills) {
+            int[] clip = ClipLayout.sizeLike(still[0], still[1]);
+            double off = Math.abs(clip[0] / (double) clip[1] * still[1] / still[0] - 1);
+            String name = still[0] + "x" + still[1] + " -> " + clip[0] + "x" + clip[1];
+            check(name + " has the same shape", off < (still[1] > 2 * still[0] ? 0.03 : 0.0012));
+            check(name + " can be encoded", Math.min(clip[0], clip[1]) % 16 == 0 && Math.max(clip[0], clip[1]) % 2 == 0
+                    && Math.max(clip[0], clip[1]) <= 1920);
+        }
+        check("picture above the bar", java.util.Arrays.equals(ClipLayout.viewport(0, 0, 1080, 1440, 1576, false),
+                new int[]{0, 136, 1080, 1440}));
+        check("stored sideways", java.util.Arrays.equals(ClipLayout.viewport(20, 30, 1040, 1400, 1576, true),
+                new int[]{30, 20, 1400, 1040}));
     }
 
     private static void burstIsMerged() {

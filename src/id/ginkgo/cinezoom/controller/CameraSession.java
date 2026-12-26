@@ -45,6 +45,9 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         void onFailure(String message);
         void onPhotoSaved(boolean isRaw);
         void onPhotoSkipped();
+        void onSeriesShot(int count);
+        void onSeriesPhotoDone();
+        void onSeriesEnded();
     }
 
     private final Activity activity;
@@ -202,7 +205,7 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         gl.setFrontPreviewMirror(settings.isMirrorFrontPhotoEnabled());
         gl.setFaceListener(bokeh::onDetectedFace);
         final SceneWatch scene = camera.sceneWatch();
-        gl.setSceneListener((small, patch) -> scene.add(small, patch, gyro.isCalm()));
+        gl.setSceneListener((small, patch, place) -> scene.add(small, patch, place, gyro.isCalm()));
         gl.start((st, surface) -> {
             cameraSurface = surface;
             if (camera != null) camera.setPreviewSurface(surface);
@@ -425,6 +428,21 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
     @Override
     public void onPhotoSaved(Uri uri, boolean isRaw) {
         mainHandler.post(() -> listener.onPhotoSaved(isRaw));
+    }
+
+    @Override
+    public void onSeriesShot(int count) {
+        mainHandler.post(() -> listener.onSeriesShot(count));
+    }
+
+    @Override
+    public void onSeriesPhotoDone(Uri uri) {
+        mainHandler.post(listener::onSeriesPhotoDone);
+    }
+
+    @Override
+    public void onSeriesEnded(int count) {
+        mainHandler.post(listener::onSeriesEnded);
     }
 
     @Override
