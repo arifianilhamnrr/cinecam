@@ -48,7 +48,7 @@ public final class CameraDiscovery {
     }
 
     public static DeviceQuirks currentQuirks() {
-        return DeviceQuirks.forDevice(Build.MANUFACTURER, Build.DEVICE);
+        return DeviceQuirks.forDevice(Build.MANUFACTURER, Build.BRAND, Build.DEVICE);
     }
 
     /** Listed IDs first, then hidden numeric IDs that answer. */
@@ -76,24 +76,45 @@ public final class CameraDiscovery {
     public DeviceCameras discover() {
         Set<String> listed = new LinkedHashSet<>();
         Map<String, Candidate> found = new LinkedHashMap<>();
-        for (String id : probeIds(listed)) {
-            try {
-                Candidate c = read(id, manager.getCameraCharacteristics(id));
-                if (c == null) continue;
-                c.listed = listed.contains(id);
-                c.usable = (c.listed || quirks.trustedHiddenIds.contains(id) || health.hasPassed(id))
-                        && !health.hasFailed(id);
-                found.put(id, c);
-            } catch (Exception ignored) {
-                // No such camera, or not accessible on this ROM
+        Set<String> initialIds = probeIds(listed);
+        Set<String> extraPhysicalIds = new LinkedHashSet<>();
+        for (String id : initialIds) {
+            Candidate c = probeOne(id, listed);
+            if (c == null) continue;
+            found.put(id, c);
+            for (String phys : c.physicalIds) {
+                if (!initialIds.contains(phys)) extraPhysicalIds.add(phys);
+            }
+        }
+        for (String id : extraPhysicalIds) {
+            if (found.containsKey(id)) continue;
+            Candidate c = probeOne(id, listed);
+            if (c != null) found.put(id, c);
+        }
+
+        List<LensSpec> listedUsable = new ArrayList<>();
+        List<LensSpec> hiddenUsable = new ArrayList<>();
+        Set<String> verifiedHidden = new LinkedHashSet<>();
+        for (Candidate c : found.values()) {
+            if (!c.usable) continue;
+            if (c.listed) {
+                listedUsable.add(c.spec);
+            } else {
+                hiddenUsable.add(c.spec);
+                if (quirks.trustedHiddenIds.contains(c.spec.id) || health.hasPassed(c.spec.id)) {
+                    verifiedHidden.add(c.spec.id);
+                }
             }
         }
 
-        List<LensSpec> usable = new ArrayList<>();
-        for (Candidate c : found.values()) {
-            if (c.usable) usable.add(c.spec);
-        }
-        LensClassifier.Result roles = LensClassifier.classify(usable, quirks);
+        LensClassifier.Result prelim = LensClassifier.classify(listedUsable, quirks);
+        Candidate listedMain = prelim.main != null ? found.get(prelim.main.id) : null;
+        boolean mainCoversUw = listedMain != null && listedMain.profile.minZoomRatio < 0.95f;
+        Set<String> mainPhysical = listedMain != null
+                ? new LinkedHashSet<>(listedMain.physicalIds) : Collections.<String>emptySet();
+
+        LensClassifier.Result roles = LensClassifier.classifyWithHidden(
+                listedUsable, hiddenUsable, mainCoversUw, mainPhysical, verifiedHidden, quirks);
         if (roles.main == null && roles.front != null) {
             // Phones and tablets with only a front camera still get a working viewfinder.
             roles.main = roles.front;
@@ -116,10 +137,25 @@ public final class CameraDiscovery {
                 get(built, roles.main), get(built, roles.ultrawide), get(built, roles.tele),
                 get(built, roles.macro), get(built, roles.front),
                 roles.ultrawideZoom, roles.teleZoom, entries);
-        Log.i(TAG, "Discovered " + entries.size() + " cameras: "
+        Log.i(TAG, "Discovered " + entries.size() + " cameras (listed=" + listed.size() + "): "
                 + id(result.main) + "/uw=" + id(result.ultrawide) + "/tele=" + id(result.tele)
                 + "/macro=" + id(result.macro) + "/front=" + id(result.front));
         return result;
+    }
+
+    private Candidate probeOne(String id, Set<String> listed) {
+        try {
+            Candidate c = read(id, manager.getCameraCharacteristics(id));
+            if (c == null) return null;
+            c.listed = listed.contains(id);
+            boolean trustedHidden = quirks.trustedHiddenIds.contains(id) || health.hasPassed(id);
+            boolean physicalHidden = !c.listed && c.spec.backwardCompatible && !c.profile.logicalMultiCamera;
+            c.usable = (c.listed || trustedHidden || physicalHidden) && !health.hasFailed(id);
+            return c;
+        } catch (Exception ignored) {
+            // No such camera, or not accessible on this ROM
+            return null;
+        }
     }
 
     private static CameraProfile get(Map<String, CameraProfile> map, LensSpec spec) {

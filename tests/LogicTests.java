@@ -16,7 +16,9 @@ import android.util.Size;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import id.ginkgo.cinezoom.media.pano.PanoramaStitcher;
 import id.ginkgo.cinezoom.model.*;
@@ -29,6 +31,8 @@ public final class LogicTests {
 
     public static void main(String[] args) throws Exception {
         ginkgoKeepsItsLenses();
+        pocoX3NfcFindsHiddenUltrawide();
+        hiddenLensesRespectListedAndLogicalMain();
         flagshipWithSeparateLenses();
         logicalMultiCameraZoomsWithoutSwapping();
         depthSensorIsNotAMacro();
@@ -92,6 +96,49 @@ public final class LogicTests {
         ZoomPlan plan = ZoomPlan.rear(1f, 8f, r.ultrawideZoom, 0f, 0f, 0f);
         check("ginkgo presets unchanged", Arrays.equals(plan.presets(), new float[]{0.6f, 1f, 2f}));
         check("ginkgo zoom range unchanged", near(plan.min, 0.6f) && near(plan.max, 8f));
+    }
+
+    // Poco X3 NFC (surya): listed 0/1, hidden 20 (13MP ultrawide), 21 (2MP macro), 22 (2MP depth)
+    private static void pocoX3NfcFindsHiddenUltrawide() {
+        DeviceQuirks quirks = DeviceQuirks.forDevice("Xiaomi", "POCO", "surya");
+        check("surya trusts hidden ID 20", quirks.trustedHiddenIds.contains("20"));
+        List<LensSpec> listed = Arrays.asList(
+                back("0", 5.43f, 7.68f, 5.76f, 64f, 10f), front("1"));
+        List<LensSpec> hidden = Arrays.asList(
+                back("20", 1.95f, 4.7f, 3.5f, 13f, 0f),
+                back("21", 1.77f, 2.8f, 2.1f, 2f, 25f),
+                back("22", 1.77f, 2.8f, 2.1f, 2f, 0f));
+        LensClassifier.Result r = LensClassifier.classifyWithHidden(
+                listed, hidden, false, Collections.<String>emptySet(), quirks.trustedHiddenIds, quirks);
+        check("surya finds ultrawide on ID 20", id(r.main).equals("0") && id(r.ultrawide).equals("20")
+                && id(r.macro).equals("21") && id(r.front).equals("1"));
+        check("surya ultrawide zoom is 0.6x", near(r.ultrawideZoom, 0.6f));
+    }
+
+    private static void hiddenLensesRespectListedAndLogicalMain() {
+        DeviceQuirks generic = DeviceQuirks.forDevice("Samsung", "samsung", "a54x");
+        // Non-Xiaomi phone with hidden physical UW and no native logical wide zoom
+        List<LensSpec> listed = Arrays.asList(
+                back("0", 5.4f, 7.6f, 5.7f, 50f, 10f), front("1"));
+        List<LensSpec> hidden = Collections.singletonList(
+                back("2", 1.9f, 4.6f, 3.4f, 12f, 0f));
+        LensClassifier.Result openHidden = LensClassifier.classifyWithHidden(
+                listed, hidden, false, Collections.<String>emptySet(), Collections.<String>emptySet(), generic);
+        check("non-Xiaomi hidden physical UW detected", id(openHidden.ultrawide).equals("2"));
+
+        // Logical multi-camera main already covers <1x natively: do not swap to its hidden child
+        Set<String> phys = new HashSet<>(Collections.singletonList("2"));
+        LensClassifier.Result logicalMain = LensClassifier.classifyWithHidden(
+                listed, hidden, true, phys, Collections.<String>emptySet(), generic);
+        check("logical main keeps native wide zoom over hidden child", logicalMain.ultrawide == null);
+
+        // Listed ultrawide always beats a hidden ultrawide
+        List<LensSpec> listedWithUw = Arrays.asList(
+                back("0", 5.4f, 7.6f, 5.7f, 50f, 10f), front("1"),
+                back("3", 2.1f, 4.6f, 3.4f, 12f, 0f));
+        LensClassifier.Result preferListed = LensClassifier.classifyWithHidden(
+                listedWithUw, hidden, false, Collections.<String>emptySet(), Collections.<String>emptySet(), generic);
+        check("listed UW beats hidden UW", id(preferListed.ultrawide).equals("3"));
     }
 
     private static void flagshipWithSeparateLenses() {

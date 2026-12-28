@@ -1,6 +1,8 @@
 package id.ginkgo.cinezoom.model;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 /** Decides which camera is main, ultrawide, telephoto, macro and front on any phone. */
 public final class LensClassifier {
@@ -81,15 +83,66 @@ public final class LensClassifier {
         }
 
         if (r.ultrawide != null) {
-            float z = quirks.ultrawideLabelOverride > 0f
-                    ? quirks.ultrawideLabelOverride
-                    : roundToTenth(ratioToMain(r.ultrawide, r.main, mainEq));
-            r.ultrawideZoom = Math.max(0.4f, Math.min(0.8f, z));
+            r.ultrawideZoom = ultrawideZoomFor(r.ultrawide, r.main, mainEq, quirks);
         }
         if (r.tele != null) {
             r.teleZoom = roundToTenth(ratioToMain(r.tele, r.main, mainEq));
         }
         return r;
+    }
+
+    /**
+     * Classifies listed cameras first so they always keep priority, then fills missing
+     * auxiliary roles (ultrawide, telephoto, macro) from hidden cameras.
+     *
+     * @param mainCoversUltrawide true when the main camera already zooms below 1x natively
+     * @param mainPhysicalIds     physical IDs backing the main camera (may be empty)
+     * @param verifiedHiddenIds   hidden IDs explicitly trusted or verified by self-test
+     */
+    public static Result classifyWithHidden(List<LensSpec> listed, List<LensSpec> hidden,
+                                            boolean mainCoversUltrawide,
+                                            Set<String> mainPhysicalIds,
+                                            Set<String> verifiedHiddenIds,
+                                            DeviceQuirks quirks) {
+        Result fromListed = classify(listed, quirks);
+        if (hidden == null || hidden.isEmpty()) return fromListed;
+
+        List<LensSpec> all = new ArrayList<>(listed.size() + hidden.size());
+        all.addAll(listed);
+        all.addAll(hidden);
+        Result fromAll = classify(all, quirks);
+
+        Result merged = new Result();
+        merged.main = fromListed.main != null ? fromListed.main : fromAll.main;
+        merged.front = fromListed.front != null ? fromListed.front : fromAll.front;
+        if (merged.main == null) return merged;
+
+        merged.ultrawide = fromListed.ultrawide;
+        if (merged.ultrawide == null && fromAll.ultrawide != null) {
+            String uwId = fromAll.ultrawide.id;
+            boolean redundantChild = mainCoversUltrawide
+                    && mainPhysicalIds != null && mainPhysicalIds.contains(uwId)
+                    && (verifiedHiddenIds == null || !verifiedHiddenIds.contains(uwId));
+            if (!redundantChild) merged.ultrawide = fromAll.ultrawide;
+        }
+        merged.tele = fromListed.tele != null ? fromListed.tele : fromAll.tele;
+        merged.macro = fromListed.macro != null ? fromListed.macro : fromAll.macro;
+
+        float mainEq = merged.main.equivalentFocalMm();
+        if (merged.ultrawide != null) {
+            merged.ultrawideZoom = ultrawideZoomFor(merged.ultrawide, merged.main, mainEq, quirks);
+        }
+        if (merged.tele != null) {
+            merged.teleZoom = roundToTenth(ratioToMain(merged.tele, merged.main, mainEq));
+        }
+        return merged;
+    }
+
+    private static float ultrawideZoomFor(LensSpec uw, LensSpec main, float mainEq, DeviceQuirks quirks) {
+        float z = quirks.ultrawideLabelOverride > 0f
+                ? quirks.ultrawideLabelOverride
+                : roundToTenth(ratioToMain(uw, main, mainEq));
+        return Math.max(0.4f, Math.min(0.8f, z));
     }
 
     private static boolean isExtraBackCamera(LensSpec c, Result r, DeviceQuirks quirks) {

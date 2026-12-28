@@ -38,16 +38,24 @@ public final class DeviceQuirks {
     }
 
     public static DeviceQuirks forDevice(String manufacturer, String device) {
+        return forDevice(manufacturer, "", device);
+    }
+
+    public static DeviceQuirks forDevice(String manufacturer, String brand, String device) {
         String dev = device == null ? "" : device.toLowerCase(Locale.US);
         String maker = manufacturer == null ? "" : manufacturer.toLowerCase(Locale.US);
+        String br = brand == null ? "" : brand.toLowerCase(Locale.US);
 
         // Redmi Note 8 / 8T: values verified on real hardware.
         if (dev.equals("ginkgo") || dev.equals("willow")) {
             return new DeviceQuirks(true, true, set("21", "22"), "22", set("20"), 0.6f, true);
         }
-        // Other Xiaomi phones commonly keep their auxiliary cameras on IDs 20-22.
-        Set<String> hidden = (maker.equals("xiaomi") || maker.equals("redmi") || maker.equals("poco"))
-                ? set("21", "22") : Collections.<String>emptySet();
+        // Other Xiaomi/Redmi/POCO phones commonly hide auxiliary lenses on IDs 2-4 and 20-23
+        // (e.g. Poco X3 NFC uses ID 20 for ultrawide, 21 for macro, 22 for depth).
+        boolean xiaomiFamily = maker.equals("xiaomi") || maker.equals("redmi") || maker.equals("poco")
+                || br.equals("xiaomi") || br.equals("redmi") || br.equals("poco");
+        Set<String> hidden = xiaomiFamily
+                ? set("2", "3", "4", "20", "21", "22", "23") : Collections.<String>emptySet();
         return new DeviceQuirks(false, false, hidden, null, Collections.<String>emptySet(), 0f, false);
     }
 

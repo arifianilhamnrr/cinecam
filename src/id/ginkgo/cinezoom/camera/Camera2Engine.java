@@ -1250,7 +1250,11 @@ public class Camera2Engine {
                     swapping = false;
                     if (callback != null) {
                         callback.onCameraError("Camera error code " + error);
-                        if (error == ERROR_CAMERA_DEVICE) callback.onCameraUnusable(camera.getId());
+                        if (error == ERROR_CAMERA_DEVICE
+                                || error == ERROR_CAMERA_DISABLED
+                                || error == ERROR_CAMERA_SERVICE) {
+                            callback.onCameraUnusable(camera.getId());
+                        }
                     }
                 }
             }, camHandler);
@@ -1259,9 +1263,19 @@ public class Camera2Engine {
             Log.e(TAG, "openCameraInternal failed", e);
             if (callback != null) {
                 callback.onCameraError("Gagal membuka kamera " + profile.cameraId);
-                if (e instanceof IllegalArgumentException) callback.onCameraUnusable(profile.cameraId);
+                if (isUnusableException(e)) callback.onCameraUnusable(profile.cameraId);
             }
         }
+    }
+
+    private static boolean isUnusableException(Exception e) {
+        if (e instanceof IllegalArgumentException || e instanceof SecurityException) return true;
+        if (e instanceof CameraAccessException) {
+            int reason = ((CameraAccessException) e).getReason();
+            return reason == CameraAccessException.CAMERA_DISABLED
+                    || reason == CameraAccessException.CAMERA_ERROR;
+        }
+        return false;
     }
 
     private void createSessionInternal() {

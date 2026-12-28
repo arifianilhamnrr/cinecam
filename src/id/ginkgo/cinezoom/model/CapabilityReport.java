@@ -39,6 +39,11 @@ public final class CapabilityReport {
             }
             out.append('\n');
         }
+        boolean zoomWide = cameras.main != null && cameras.main.minZoomRatio < 0.95f;
+        if (cameras.ultrawide == null && !zoomWide && cameras.entries.size() <= 2) {
+            out.append("\nCatatan: ROM ini hanya mengekspos ").append(cameras.entries.size())
+                    .append(" kamera ke aplikasi pihak ketiga, sehingga lensa ultrawide tidak bisa diakses lewat Camera2 API.\n");
+        }
         return out.toString();
     }
 
