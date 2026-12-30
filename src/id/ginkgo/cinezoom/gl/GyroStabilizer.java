@@ -1,42 +1,65 @@
 package id.ginkgo.cinezoom.gl;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.Process;
+import android.os.SystemClock;
+import android.util.Log;
 
 /**
- * Lightweight high-pass gyroscope stabilizer (for GPU crop EIS when hardware EIS is unavailable)
- * plus horizon leveler tilt angle.
+ * Feeds the motion sensors to the {@link VideoStabilizer} and brings sensor and camera times
+ * together. Also knows the horizon tilt and the light direction for the glass.
  */
 public class GyroStabilizer implements SensorEventListener {
-    private static final float MAX_SHIFT = 0.065f; // max UV shift within ~10-12% crop margin
-    private static final float MAX_ROLL_RAD = (float) Math.toRadians(3.5);
-    private static final float GAIN_XY = 0.38f;
-    private static final float GAIN_ROLL = 0.45f;
-    private static final float DECAY_TAU_SEC = 0.16f; // fast settle so panning feels natural
+    private static final String TAG = "CineZoom.Gyro";
+    private static final int GYRO_PERIOD_US = 5000; // the fastest allowed without a permission
+    /** Used when the camera does not say how long it takes to read all rows. */
+    private static final long TYPICAL_READOUT_NS = 20_000_000L;
 
     private final SensorManager sensorManager;
     private final Sensor gyroSensor;
     private final Sensor accelSensor;
+    private final VideoStabilizer stabilizer = new VideoStabilizer();
+    private final VideoStabilizer.Optics optics = new VideoStabilizer.Optics(); // GL thread only
 
-    private boolean registered = false;
+    /** Tries per lens and app start; a scene full of movement cannot be used. */
+    private static final int CALIBRATION_TRIES = 5;
+
+    private final SharedPreferences found;
+    // GL thread only
+    private String lensKey = "";
+    private GyroCalibrator calibrator;
+    private int triesLeft = 0;
+    private long middleNs = 0L;
+    private long offsetNs = 0L;
+    private volatile String solved;
+
+    private HandlerThread thread;
+    private Handler handler;
     private volatile boolean eisActive = false;
+    private volatile float[] affine = VideoStabilizer.identity();
 
-    private long lastGyroTs = 0L;
-    private float hpPitch = 0f; // vertical shake
-    private float hpYaw = 0f;   // horizontal shake
-    private float hpRoll = 0f;  // rotational shake
+    private volatile long exposureNs = 10_000_000L;
+    private volatile long readoutNs = TYPICAL_READOUT_NS;
+    private volatile float equivalentFocalMm = 26f;
+    private volatile float cameraZoom = 1f;
 
-    private volatile float shiftX = 0f;
-    private volatile float shiftY = 0f;
-    private volatile float rollRad = 0f;
+    private long lastTurnTs = 0L;
+    private volatile float turnX = 0f;
+    private volatile float turnY = 0f;
+    private volatile float turnSpeed = 0f;
     private volatile float horizonDegrees = 0f;
     private volatile float lightDirX = -0.58f;
     private volatile float lightDirY = -0.81f;
 
     public GyroStabilizer(Context context) {
+        found = context.getSharedPreferences("gyro_calibration", Context.MODE_PRIVATE);
         sensorManager = (SensorManager) context.getSystemService(Context.SENSOR_SERVICE);
         gyroSensor = sensorManager != null ? sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE) : null;
         accelSensor = sensorManager != null ? sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) : null;
@@ -46,60 +69,147 @@ public class GyroStabilizer implements SensorEventListener {
         return gyroSensor != null;
     }
 
+    /** Rotation about the phone's x and y axes in radians since some fixed moment. */
+    public float[] turned() {
+        return new float[]{turnX, turnY};
+    }
+
+    /** False while the phone moves so fast that the picture blurs. */
+    public boolean isCalm() {
+        return turnSpeed < 0.25f;
+    }
+
     public void start() {
-        if (registered || sensorManager == null) return;
-        lastGyroTs = 0L;
+        if (thread != null || sensorManager == null) return;
         reset();
-        if (gyroSensor != null) {
-            sensorManager.registerListener(this, gyroSensor, SensorManager.SENSOR_DELAY_FASTEST);
-        }
+        // A thread of its own, so that a busy screen never delays the readings
+        thread = new HandlerThread("CineZoomSensors", Process.THREAD_PRIORITY_DISPLAY);
+        thread.start();
+        handler = new Handler(thread.getLooper());
+        if (gyroSensor != null) sensorManager.registerListener(this, gyroSensor, GYRO_PERIOD_US, handler);
         if (accelSensor != null) {
-            sensorManager.registerListener(this, accelSensor, SensorManager.SENSOR_DELAY_UI);
+            sensorManager.registerListener(this, accelSensor, SensorManager.SENSOR_DELAY_UI, handler);
         }
-        registered = true;
     }
 
     public void stop() {
-        if (!registered || sensorManager == null) return;
+        if (thread == null) return;
         sensorManager.unregisterListener(this);
-        registered = false;
+        thread.quitSafely();
+        thread = null;
         reset();
     }
 
     public void setEisActive(boolean active) {
-        this.eisActive = active && hasGyroscope();
-        if (!this.eisActive) {
-            reset();
-        }
+        boolean next = active && hasGyroscope();
+        if (next == eisActive) return;
+        eisActive = next;
+        reset();
     }
 
     public boolean isEisActive() {
         return eisActive;
     }
 
-    public void reset() {
-        hpPitch = 0f;
-        hpYaw = 0f;
-        hpRoll = 0f;
-        shiftX = 0f;
-        shiftY = 0f;
-        rollRad = 0f;
+    private void reset() {
+        stabilizer.reset();
+        affine = VideoStabilizer.identity();
     }
 
-    public float getShiftX() {
-        return eisActive ? shiftX : 0f;
+    /**
+     * What the camera reports with every frame.
+     *
+     * @param readoutNs time to read the whole sensor, 0 when unknown
+     * @param focalMm   35 mm equivalent of the lens
+     * @param zoom      magnification by the camera itself
+     */
+    public void setCameraTiming(long exposureNs, long readoutNs, float focalMm, float zoom) {
+        this.exposureNs = exposureNs;
+        this.readoutNs = readoutNs > 0L ? readoutNs : TYPICAL_READOUT_NS;
+        this.equivalentFocalMm = focalMm;
+        this.cameraZoom = zoom;
     }
 
-    public float getShiftY() {
-        return eisActive ? shiftY : 0f;
+    /** Works out the correction for the camera frame that is about to be drawn; GL thread. */
+    void onFrame(long timestampNs, float[] textureMatrix, boolean front, int streamW, int streamH, float gpuZoom) {
+        if (!eisActive) return;
+        if (solved != null) { // take over what the calibration found
+            if (solved.equals(lensKey)) {
+                useCalibrationOf(lensKey);
+                triesLeft = 0;
+            }
+            solved = null;
+        }
+        float tall = Math.max(streamW, streamH) / (float) Math.max(1, Math.min(streamW, streamH));
+        String key = (front ? "front " : "rear ") + Math.round(equivalentFocalMm) + "mm " + streamW + "x" + streamH;
+        if (!key.equals(lensKey)) useCalibrationOf(key);
+        optics.setLens((equivalentFocalMm > 5f ? equivalentFocalMm : 26f) * cameraZoom, tall);
+        optics.setTextureMatrix(textureMatrix, front);
+        optics.gpuZoom = gpuZoom;
+        // A wide stream leaves out rows above and below, which are still read
+        optics.readoutSec = readoutNs * 1e-9f * Math.min(1f, (4f / 3f) / tall);
+        middleNs = sinceBoot(timestampNs) + (exposureNs + readoutNs) / 2;
+        affine = stabilizer.frame(middleNs + offsetNs, optics);
     }
 
-    public float getRollRad() {
-        return eisActive ? rollRad : 0f;
+    // ---- calibration, GL thread ----
+
+    private void useCalibrationOf(String key) {
+        lensKey = key;
+        calibrator = null;
+        triesLeft = CALIBRATION_TRIES;
+        offsetNs = found.getLong(key + " offset", 0L);
+        optics.scaleX = found.getFloat(key + " x", 1f);
+        optics.scaleY = found.getFloat(key + " y", 1f);
+    }
+
+    /** True when a small copy of the current frame would help to match picture and gyroscope. */
+    boolean wantsSample() {
+        return eisActive && triesLeft > 0 && stabilizer.isMoving(middleNs);
+    }
+
+    /** @param rgba the whole stream, {@link GyroCalibrator#WIDTH} x {@link GyroCalibrator#HEIGHT}, bottom up */
+    void onSample(byte[] rgba) {
+        if (calibrator == null) calibrator = new GyroCalibrator();
+        calibrator.add(rgba, middleNs);
+        if (!calibrator.isReady()) return;
+        triesLeft--;
+        final GyroCalibrator full = calibrator;
+        calibrator = null;
+        final String key = lensKey;
+        final VideoStabilizer.History history = stabilizer.copyHistory();
+        final VideoStabilizer.Optics plain = optics.uncorrected();
+        Handler worker = handler;
+        if (worker == null) return;
+        worker.post(() -> {
+            GyroCalibrator.Result result = full.solve(history, plain);
+            Log.i(TAG, key + ": " + (result == null ? "no clear match" : "offset " + result.offsetNs / 1000
+                    + " us, scale " + result.scaleX + " / " + result.scaleY));
+            if (result == null) return;
+            found.edit().putLong(key + " offset", result.offsetNs)
+                    .putFloat(key + " x", result.scaleX).putFloat(key + " y", result.scaleY).apply();
+            solved = key;
+        });
+    }
+
+    /** See {@link VideoStabilizer#frame}; no change while stabilization is off. */
+    float[] affine() {
+        return eisActive ? affine : VideoStabilizer.identity();
     }
 
     public float getCropScale() {
-        return eisActive ? 1.14f : 1.0f;
+        return eisActive ? VideoStabilizer.CROP : 1.0f;
+    }
+
+    /**
+     * Sensors and cameras count either all time since boot or only the time awake, depending on
+     * the phone. Whichever clock was at this value a moment ago is the right one.
+     */
+    public static long sinceBoot(long timestampNs) {
+        long boot = SystemClock.elapsedRealtimeNanos();
+        long awake = System.nanoTime();
+        boolean isAwakeTime = Math.abs(awake - timestampNs) < Math.abs(boot - timestampNs);
+        return isAwakeTime ? timestampNs + (boot - awake) : timestampNs;
     }
 
     /** Horizon tilt in degrees relative to nearest 90-degree orientation */
@@ -119,23 +229,16 @@ public class GyroStabilizer implements SensorEventListener {
     @Override
     public void onSensorChanged(SensorEvent event) {
         if (event.sensor.getType() == Sensor.TYPE_GYROSCOPE) {
-            if (!eisActive) return;
-            if (lastGyroTs == 0L) {
-                lastGyroTs = event.timestamp;
-                return;
+            if (lastTurnTs != 0L && event.timestamp - lastTurnTs < 100_000_000L) {
+                float step = (event.timestamp - lastTurnTs) * 1e-9f;
+                turnX += event.values[0] * step;
+                turnY += event.values[1] * step;
             }
-            float dt = (event.timestamp - lastGyroTs) * 1e-9f;
-            lastGyroTs = event.timestamp;
-            if (dt <= 0f || dt > 0.1f) return;
-
-            float decay = (float) Math.exp(-dt / DECAY_TAU_SEC);
-            hpPitch = (hpPitch + event.values[0] * dt) * decay;
-            hpYaw = (hpYaw + event.values[1] * dt) * decay;
-            hpRoll = (hpRoll + event.values[2] * dt) * decay;
-
-            shiftX = clamp(-hpYaw * GAIN_XY, -MAX_SHIFT, MAX_SHIFT);
-            shiftY = clamp(hpPitch * GAIN_XY, -MAX_SHIFT, MAX_SHIFT);
-            rollRad = clamp(-hpRoll * GAIN_ROLL, -MAX_ROLL_RAD, MAX_ROLL_RAD);
+            lastTurnTs = event.timestamp;
+            turnSpeed = turnSpeed * 0.9f + 0.1f * (float) Math.hypot(event.values[0], event.values[1]);
+            if (eisActive) {
+                stabilizer.addGyro(sinceBoot(event.timestamp), event.values[0], event.values[1], event.values[2]);
+            }
         } else if (event.sensor.getType() == Sensor.TYPE_ACCELEROMETER) {
             float ax = event.values[0];
             float ay = event.values[1];

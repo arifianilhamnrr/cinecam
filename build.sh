@@ -24,6 +24,10 @@ if [ ! -f "$KEYSTORE" ]; then
         -dname "CN=CineZoom Debug,O=Ginkgo,C=ID"
 fi
 
+"$PROJECT_DIR/scripts/fetch-deps.sh"
+LIB_JARS=("$PROJECT_DIR"/libs/*.jar)
+CLASSPATH_LIBS="$(IFS=:; echo "${LIB_JARS[*]}")"
+
 rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR/res_compiled" "$BUILD_DIR/gen" "$BUILD_DIR/classes" "$BUILD_DIR/dex"
 
@@ -39,6 +43,7 @@ aapt2 link \
     --min-sdk-version 30 \
     --target-sdk-version 34 \
     --auto-add-overlay \
+    -A "$PROJECT_DIR/assets" \
     "$BUILD_DIR/res_compiled/resources.zip"
 
 echo "[3/5] Compiling Java sources..."
@@ -48,17 +53,19 @@ javac \
     -encoding UTF-8 \
     -Xlint:deprecation \
     -Xlint:-options \
-    -cp "$ANDROID_JAR" \
+    -cp "$ANDROID_JAR:$CLASSPATH_LIBS" \
     -d "$BUILD_DIR/classes" \
     "${JAVA_FILES[@]}"
 
 echo "[4/5] Converting bytecode to DEX (d8)..."
 mapfile -t CLASS_FILES < <(find "$BUILD_DIR/classes" -name "*.class" | sort)
-d8 --min-api 30 --lib "$ANDROID_JAR" --output "$BUILD_DIR/dex" "${CLASS_FILES[@]}"
+d8 --min-api 30 --lib "$ANDROID_JAR" --output "$BUILD_DIR/dex" "${CLASS_FILES[@]}" "${LIB_JARS[@]}"
 
 echo "[5/5] Packaging & signing APK..."
 cp "$BUILD_DIR/unaligned.apk" "$BUILD_DIR/unsigned.apk"
 (cd "$BUILD_DIR/dex" && zip -q -j "$BUILD_DIR/unsigned.apk" classes*.dex)
+mkdir -p "$BUILD_DIR/native/lib" && cp -r "$PROJECT_DIR"/libs/jni/. "$BUILD_DIR/native/lib/"
+(cd "$BUILD_DIR/native" && zip -q -r "$BUILD_DIR/unsigned.apk" lib)
 
 # Align APK on 4-byte boundaries using Python (standard zipalign equivalent)
 python3 - "$BUILD_DIR/unsigned.apk" "$BUILD_DIR/aligned.apk" <<'PY'
@@ -69,13 +76,14 @@ with zipfile.ZipFile(src, 'r') as zin, zipfile.ZipFile(dst, 'w') as zout:
     for info in zin.infolist():
         data = zin.read(info.filename)
         compress = info.compress_type
-        if info.filename.endswith(('.arsc', '.so')):
+        # Native libraries stay compressed: Android extracts them on install (smaller download)
+        if info.filename.endswith('.arsc'):
             compress = zipfile.ZIP_STORED
         new_info = zipfile.ZipInfo(info.filename, info.date_time)
         new_info.compress_type = compress
         new_info.external_attr = info.external_attr
         if compress == zipfile.ZIP_STORED:
-            align = 4096 if info.filename.endswith('.so') else 4
+            align = 4
             # Compute header length: 30 + len(name) + len(extra)
             base_offset = zout.fp.tell() + 30 + len(info.filename.encode('utf-8'))
             pad = (align - (base_offset % align)) % align
@@ -97,6 +105,13 @@ apksigner sign \
 
 apksigner verify --verbose "$APK_OUT" | grep -E "Verifies|Verified using"
 ls -lh "$APK_OUT"
+
+# Keep the app under 20 MB
+APK_BYTES=$(wc -c < "$APK_OUT")
+if [ "$APK_BYTES" -ge 20000000 ]; then
+    echo "ERROR: APK is $APK_BYTES bytes, over the 20 MB limit" >&2
+    exit 1
+fi
 
 if [ "${1:-}" = "--install" ]; then
     echo "[INSTALL] Installing to connected device via termux-adb..."

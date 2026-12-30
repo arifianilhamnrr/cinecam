@@ -57,8 +57,9 @@ import id.ginkgo.cinezoom.media.LivePhotoBuffer;
 import id.ginkgo.cinezoom.media.MediaStoreHelper;
 import id.ginkgo.cinezoom.model.AppSettings;
 import id.ginkgo.cinezoom.model.MediaItem;
-import id.ginkgo.cinezoom.ui.LiquidGlassDrawable;
-import id.ginkgo.cinezoom.ui.ZoomableImageView;
+import id.ginkgo.cinezoom.util.DeviceName;
+import id.ginkgo.cinezoom.view.LiquidGlassDrawable;
+import id.ginkgo.cinezoom.view.ZoomableImageView;
 
 /**
  * iOS 27 Liquid Glass Gallery & Media Viewer for DCIM/CineZoom:
@@ -743,8 +744,6 @@ public class GalleryActivity extends Activity {
             }
             videoView.start();
             videoStage.animate().alpha(1f).setDuration(140).start();
-            videoStage.animate().scaleX(1.03f).scaleY(1.03f).setDuration(2200)
-                    .setInterpolator(new DecelerateInterpolator(1.2f)).start();
         });
         videoView.setOnCompletionListener(mp -> {
             if (playingLivePhoto) {
@@ -1451,7 +1450,7 @@ public class GalleryActivity extends Activity {
         sheet.addView(techCard, tcLp);
 
         TextView tvCamHeader = new TextView(this);
-        tvCamHeader.setText(item.isVideo ? "CineZoom Video · MP4" : "Redmi Note 8 (ginkgo)");
+        tvCamHeader.setText(item.isVideo ? "CineZoom Video · MP4" : DeviceName.marketing());
         tvCamHeader.setTextColor(0xFFFFD60A);
         tvCamHeader.setTextSize(12.5f);
         tvCamHeader.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
@@ -1637,8 +1636,8 @@ public class GalleryActivity extends Activity {
             boolean isLivePhoto = (currentLiveMp4File != null)
                     || (item.displayName != null && item.displayName.startsWith("MVIMG_"));
             spec.cameraTitle = isLivePhoto
-                    ? "◉ LIVE PHOTO · Redmi Note 8 (ginkgo)"
-                    : "Xiaomi Redmi Note 8 (ginkgo)";
+                    ? "◉ LIVE PHOTO · " + DeviceName.marketing()
+                    : DeviceName.marketing();
             spec.chipLabels = new String[]{"ISO", "SHUTTER", "APERTURE", "FOCAL"};
             spec.chipValues = new String[]{"Auto", "Auto", "f/1.8", "26 mm"};
 

@@ -7,3 +7,5 @@ build/
 *.jks
 .DS_Store
 *.log
+libs/
+build-cache/
