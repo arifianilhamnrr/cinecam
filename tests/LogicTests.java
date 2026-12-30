@@ -56,6 +56,7 @@ public final class LogicTests {
         clipHasTheShapeOfItsStill();
         codesAreRead();
         codesAreUnderstood();
+        dualLensCapabilityIsReported();
 
         System.out.println(checks + " checks, " + failures.size() + " failed");
         for (String f : failures) System.out.println("  FAIL " + f);
@@ -883,5 +884,19 @@ public final class LogicTests {
         track.add(2_000_000L, subject);
         check("before the tap", !track.at(1_000_000L).tapped);
         check("after the tap", track.at(3_000_000L).tapped && near(track.at(3_000_000L).x, 0.2f));
+    }
+
+    private static void dualLensCapabilityIsReported() {
+        CameraProfile main = profile("0", true, true, 8f);
+        CameraProfile uw = profile("21", false, false, 4f);
+        List<DeviceCameras.Entry> entries = Arrays.asList(
+                new DeviceCameras.Entry(main, LensRole.MAIN, true, true, Collections.<String>emptyList()),
+                new DeviceCameras.Entry(uw, LensRole.ULTRAWIDE, false, true, Collections.<String>emptyList()));
+        DeviceCameras cams = new DeviceCameras(main, uw, null, null, null, 0.6f, 0f, entries, true);
+        check("halConcurrentMainUw stored", cams.halConcurrentMainUw);
+        check("live dual-lens reported", CapabilityReport.describe(cams, "Redmi Note 8", 1, true).contains("Aktif bersamaan (live)"));
+        check("tested dual-lens reported", CapabilityReport.describe(cams, "Redmi Note 8", 1, false).contains("Didukung HAL (teruji)"));
+        check("rejected dual-lens reported", CapabilityReport.describe(cams, "Redmi Note 8", 2, false).contains("Ditolak HAL"));
+        check("hal advertised dual-lens reported", CapabilityReport.describe(cams, "Redmi Note 8", 0, false).contains("Dilaporkan HAL"));
     }
 }

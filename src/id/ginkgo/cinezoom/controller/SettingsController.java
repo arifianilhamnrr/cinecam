@@ -89,6 +89,12 @@ public final class SettingsController implements SettingsGlassSheet.Callbacks {
     }
 
     @Override
+    public void onDualLensToggled(boolean enabled) {
+        if (enabled) session.resetDualLens();
+        if (!state.isRecording()) session.reopen();
+    }
+
+    @Override
     public void onWatermarkToggled(boolean enabled) {
         presenter.topBarAndControls();
     }
@@ -122,7 +128,11 @@ public final class SettingsController implements SettingsGlassSheet.Callbacks {
 
     @Override
     public void onCameraReportRequested() {
-        String report = CapabilityReport.describe(state.cameras(), DeviceName.marketing());
+        String report = CapabilityReport.describe(
+                state.cameras(),
+                DeviceName.marketing(),
+                session.health().getDualLensStatus(),
+                session.isDualLensLive());
         view.dialog("Kamera HP Ini")
                 .message(report)
                 .button("Tutup", GlassDialog.Style.PRIMARY, null)
@@ -145,10 +155,12 @@ public final class SettingsController implements SettingsGlassSheet.Callbacks {
         testing = true;
         final List<String> ids = new ArrayList<>();
         for (DeviceCameras.Entry e : cameras.entries) ids.add(e.profile.cameraId);
+        final String mainId = cameras.main != null ? cameras.main.cameraId : null;
+        final String uwId = cameras.ultrawide != null ? cameras.ultrawide.cameraId : null;
         Toast.makeText(activity, "Mengetes " + ids.size() + " kamera...", Toast.LENGTH_SHORT).show();
         session.closeCamera();
         new Thread(() -> {
-            CameraSelfTest.Result result = new CameraSelfTest(activity).run(ids);
+            CameraSelfTest.Result result = new CameraSelfTest(activity).run(ids, mainId, uwId);
             activity.runOnUiThread(() -> {
                 testing = false;
                 // The app left the foreground or nothing opened at all: keep what was known before.
@@ -158,9 +170,20 @@ public final class SettingsController implements SettingsGlassSheet.Callbacks {
                     return;
                 }
                 session.health().saveTestResults(result.passed, result.failed);
+                session.health().setDualLensStatus(result.dualMainUwStatus);
+                if (result.dualMainUwStatus == id.ginkgo.cinezoom.camera.CameraHealthStore.DUAL_PASSED
+                        && session.camera() != null) {
+                    session.camera().resetDualLensRejection();
+                }
                 session.rediscover();
+                String dualNote = "";
+                if (result.dualMainUwStatus == id.ginkgo.cinezoom.camera.CameraHealthStore.DUAL_PASSED) {
+                    dualNote = " · Dual-Lens OK";
+                } else if (result.dualMainUwStatus == id.ginkgo.cinezoom.camera.CameraHealthStore.DUAL_FAILED) {
+                    dualNote = " · Dual-Lens ditolak HAL";
+                }
                 Toast.makeText(activity, result.passed.size() + " kamera berfungsi, "
-                        + result.failed.size() + " gagal", Toast.LENGTH_LONG).show();
+                        + result.failed.size() + " gagal" + dualNote, Toast.LENGTH_LONG).show();
                 onCameraReportRequested();
             });
         }, "CineZoomSelfTest").start();

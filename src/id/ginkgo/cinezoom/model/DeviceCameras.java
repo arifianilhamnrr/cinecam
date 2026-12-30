@@ -34,10 +34,18 @@ public final class DeviceCameras {
     public final float ultrawideZoom;     // 0 when there is no separate ultrawide
     public final float teleZoom;          // 0 when there is no separate telephoto
     public final List<Entry> entries;
+    /** True if CameraManager.getConcurrentCameraIds() explicitly lists main + ultrawide together. */
+    public final boolean halConcurrentMainUw;
 
     public DeviceCameras(CameraProfile main, CameraProfile ultrawide, CameraProfile tele,
                          CameraProfile macro, CameraProfile front, float ultrawideZoom,
                          float teleZoom, List<Entry> entries) {
+        this(main, ultrawide, tele, macro, front, ultrawideZoom, teleZoom, entries, false);
+    }
+
+    public DeviceCameras(CameraProfile main, CameraProfile ultrawide, CameraProfile tele,
+                         CameraProfile macro, CameraProfile front, float ultrawideZoom,
+                         float teleZoom, List<Entry> entries, boolean halConcurrentMainUw) {
         this.main = main;
         this.ultrawide = ultrawide;
         this.tele = tele;
@@ -46,10 +54,11 @@ public final class DeviceCameras {
         this.ultrawideZoom = ultrawide != null ? ultrawideZoom : 0f;
         this.teleZoom = tele != null ? teleZoom : 0f;
         this.entries = entries != null ? entries : Collections.<Entry>emptyList();
+        this.halConcurrentMainUw = halConcurrentMainUw;
     }
 
     public static DeviceCameras none() {
-        return new DeviceCameras(null, null, null, null, null, 0f, 0f, null);
+        return new DeviceCameras(null, null, null, null, null, 0f, 0f, null, false);
     }
 
     /**

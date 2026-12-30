@@ -396,6 +396,23 @@ public class GlVideoEngine {
     private Surface cameraSurface;
     private boolean hasFrame = false;
 
+    // Dual-lens concurrent input slots (slot 0 + slot 1) for zero-delay live 0.6x <-> 1x switch
+    private final int[] oesTexIds = new int[2];
+    private final SurfaceTexture[] slotSurfaceTextures = new SurfaceTexture[2];
+    private final Surface[] slotSurfaces = new Surface[2];
+    private final float[][] slotStMatrices = { new float[16], new float[16] };
+    private final int[] slotBufW = { 1920, 1920 };
+    private final int[] slotBufH = { 1080, 1080 };
+    private final boolean[] slotHasFrame = { false, false };
+    private int activeSlot = 0;
+    private int outgoingSlot = 0;
+    private int outgoingBufW = 1920;
+    private int outgoingBufH = 1080;
+    private boolean liveCrossfade = false;
+    private boolean outgoingWasAux = false;
+    private boolean outgoingGpuMain = false;
+    private float outgoingBaseZoom = 0.6f;
+
     // FBOs:
     // 1. frozenTex (lens-swap crossfade)
     // 2. sharpBackdropTex (display-aligned sharp preview backdrop for blur & Liquid Glass refraction)
@@ -419,7 +436,7 @@ public class GlVideoEngine {
     private int liquidGlassProgram = 0;
     private FloatBuffer quadBuf;
 
-    private final float[] stMatrix = new float[16];
+    private float[] stMatrix = slotStMatrices[0];
     private final float[] liveMatrix = new float[16];
     private final float[] frozenMatrix = new float[16];
     private final float[] identityMatrix = new float[16];
@@ -431,6 +448,8 @@ public class GlVideoEngine {
     private boolean crossfading = false;
     private long crossfadeStartMs = 0L;
     private static final long CROSSFADE_DURATION_MS = 220L;
+    private static final long LIVE_CROSSFADE_DURATION_MS = 140L;
+    private long activeCrossfadeDurationMs = CROSSFADE_DURATION_MS;
     private float frozenBaseGlobalZoom = 1.0f;
     private float frozenSourceScale = 1.0f;
     private volatile float liveGlobalZoom = 1.0f;
@@ -549,7 +568,9 @@ public class GlVideoEngine {
     public GlVideoEngine(GyroStabilizer gyroStabilizer, Supplier<SceneSegmenter> segmenterSource) {
         this.gyroStabilizer = gyroStabilizer;
         this.segmenterSource = segmenterSource;
-        Matrix.setIdentityM(stMatrix, 0);
+        Matrix.setIdentityM(slotStMatrices[0], 0);
+        Matrix.setIdentityM(slotStMatrices[1], 0);
+        stMatrix = slotStMatrices[0];
         Matrix.setIdentityM(identityMatrix, 0);
         quadBuf = ByteBuffer.allocateDirect(FULL_QUAD.length * 4)
                 .order(ByteOrder.nativeOrder())
@@ -567,6 +588,11 @@ public class GlVideoEngine {
         this.subjectListener = listener;
     }
 
+    /** Secondary OES input surface (slot 1) for concurrent dual-lens live switching. */
+    public Surface getSecondaryCameraSurface() {
+        return slotSurfaces[1];
+    }
+
     public void start(SurfaceReadyCallback callback) {
         segThread = new HandlerThread("CineZoomSeg");
         segThread.start();
@@ -578,10 +604,18 @@ public class GlVideoEngine {
         glHandler.post(() -> {
             eglCore = new EglCore();
             initGlResources();
-            cameraSurfaceTexture = new SurfaceTexture(oesTexId);
-            cameraSurfaceTexture.setDefaultBufferSize(cameraBufW, cameraBufH);
-            cameraSurfaceTexture.setOnFrameAvailableListener(st -> onCameraFrameAvailable(), glHandler);
-            cameraSurface = new Surface(cameraSurfaceTexture);
+            for (int i = 0; i < 2; i++) {
+                final int slot = i;
+                slotSurfaceTextures[i] = new SurfaceTexture(oesTexIds[i]);
+                slotSurfaceTextures[i].setDefaultBufferSize(slotBufW[i], slotBufH[i]);
+                slotSurfaceTextures[i].setOnFrameAvailableListener(st -> onSlotFrameAvailable(slot), glHandler);
+                slotSurfaces[i] = new Surface(slotSurfaceTextures[i]);
+            }
+            activeSlot = 0;
+            oesTexId = oesTexIds[0];
+            stMatrix = slotStMatrices[0];
+            cameraSurfaceTexture = slotSurfaceTextures[0];
+            cameraSurface = slotSurfaces[0];
             if (callback != null) {
                 callback.onCameraSurfaceReady(cameraSurfaceTexture, cameraSurface);
             }
@@ -632,11 +666,16 @@ public class GlVideoEngine {
     }
 
     public void updateCameraGeometry(int bufWidth, int bufHeight, boolean isFront) {
+        updateSlotGeometry(activeSlot, bufWidth, bufHeight, isFront);
+    }
+
+    public void updateSlotGeometry(int slot, int bufWidth, int bufHeight, boolean isFront) {
+        final int idx = (slot == 1) ? 1 : 0;
         int safeW = Math.max(1, bufWidth);
         int safeH = Math.max(1, bufHeight);
         // Set default buffer size immediately (SurfaceTexture.setDefaultBufferSize is thread-safe)
         // so CameraConstrainedHighSpeedCaptureSession sees exact 1280x720 before createCaptureSession!
-        SurfaceTexture st = cameraSurfaceTexture;
+        SurfaceTexture st = slotSurfaceTextures[idx];
         if (st != null) {
             try {
                 st.setDefaultBufferSize(safeW, safeH);
@@ -645,12 +684,16 @@ public class GlVideoEngine {
         }
         if (glHandler == null) return;
         glHandler.post(() -> {
-            cameraBufW = safeW;
-            cameraBufH = safeH;
-            frontMirrored = isFront;
-            resetSegmenter = true; // another lens or format: forget the old scene
-            if (cameraSurfaceTexture != null) {
-                cameraSurfaceTexture.setDefaultBufferSize(cameraBufW, cameraBufH);
+            slotBufW[idx] = safeW;
+            slotBufH[idx] = safeH;
+            if (slotSurfaceTextures[idx] != null) {
+                slotSurfaceTextures[idx].setDefaultBufferSize(safeW, safeH);
+            }
+            if (idx == activeSlot) {
+                cameraBufW = safeW;
+                cameraBufH = safeH;
+                frontMirrored = isFront;
+                resetSegmenter = true; // another lens or format: forget the old scene
             }
         });
     }
@@ -783,6 +826,11 @@ public class GlVideoEngine {
             if (hasFrame) {
                 captureLiveFrameToFbo(fboFrozenId, FROZEN_W, FROZEN_H, identityMatrix);
             }
+            outgoingSlot = activeSlot;
+            outgoingBufW = cameraBufW;
+            outgoingBufH = cameraBufH;
+            liveCrossfade = false;
+            activeCrossfadeDurationMs = CROSSFADE_DURATION_MS;
             frozenBaseGlobalZoom = Math.max(0.4f, currentGlobalZoom);
             frozenSourceScale = fromAux
                     ? Math.max(1.0f, Math.min(4.0f, frozenBaseGlobalZoom / Math.max(0.4f, fromBase)))
@@ -796,6 +844,114 @@ public class GlVideoEngine {
                 bridgeTickerRunning = true;
                 glHandler.post(bridgeTickRunnable);
             }
+        });
+    }
+
+    /**
+     * Switches immediately to an already-streaming secondary OES slot (0 or 1), running a
+     * zero-freeze live-to-live crossfade where both layers remain live video.
+     */
+    public void switchActiveSlot(int newSlot, float currentGlobalZoom, boolean fromAux, float fromBase,
+                                 boolean toAux, float toBase) {
+        if (glHandler == null) return;
+        final int target = (newSlot == 1) ? 1 : 0;
+        final float safeFromBase = Math.max(0.4f, fromBase);
+        final float safeToBase = Math.max(0.4f, toBase);
+        glHandler.post(() -> {
+            int prev = activeSlot;
+            if (target == prev) {
+                auxLensActive = toAux;
+                auxLensBaseZoom = safeToBase;
+                return;
+            }
+            outgoingSlot = prev;
+            outgoingBufW = slotBufW[prev];
+            outgoingBufH = slotBufH[prev];
+            outgoingWasAux = fromAux;
+            outgoingGpuMain = gpuZoomForMain;
+            outgoingBaseZoom = safeFromBase;
+
+            activeSlot = target;
+            oesTexId = oesTexIds[target];
+            stMatrix = slotStMatrices[target];
+            cameraBufW = slotBufW[target];
+            cameraBufH = slotBufH[target];
+            cameraSurfaceTexture = slotSurfaceTextures[target];
+            cameraSurface = slotSurfaces[target];
+            hasFrame = slotHasFrame[target];
+            auxLensActive = toAux;
+            auxLensBaseZoom = safeToBase;
+            resetSegmenter = true;
+
+            frozenBaseGlobalZoom = Math.max(0.4f, currentGlobalZoom);
+            frozenSourceScale = fromAux
+                    ? Math.max(1.0f, Math.min(4.0f, frozenBaseGlobalZoom / safeFromBase))
+                    : (outgoingGpuMain ? Math.max(1.0f, Math.min(8.0f, frozenBaseGlobalZoom)) : 1.0f);
+            liveGlobalZoom = frozenBaseGlobalZoom;
+
+            if (slotHasFrame[target]) {
+                // Both cameras are live: zero freeze, immediate live-to-live optical crossfade!
+                waitingForNewLensFrame = false;
+                newLensSignaled = false;
+                bridgeTickerRunning = false;
+                liveCrossfade = slotHasFrame[prev];
+                crossfading = slotHasFrame[prev];
+                crossfadeStartMs = SystemClock.uptimeMillis();
+                activeCrossfadeDurationMs = LIVE_CROSSFADE_DURATION_MS;
+                renderAllOutputs(System.nanoTime());
+            } else {
+                // Target slot hasn't delivered its first frame yet; freeze prev until it arrives
+                if (slotHasFrame[prev]) {
+                    captureSlotFrameToFbo(prev, fboFrozenId, FROZEN_W, FROZEN_H, identityMatrix);
+                }
+                liveCrossfade = false;
+                activeCrossfadeDurationMs = CROSSFADE_DURATION_MS;
+                waitingForNewLensFrame = true;
+                newLensSignaled = true;
+                settleFramesRemaining = 1;
+                crossfading = false;
+                if (!bridgeTickerRunning) {
+                    bridgeTickerRunning = true;
+                    glHandler.post(bridgeTickRunnable);
+                }
+            }
+        });
+    }
+
+    /** Resets GL input to a single slot (e.g. when reopening in single-camera mode). */
+    public void resetActiveSlot(int slot) {
+        if (glHandler == null) return;
+        final int target = (slot == 1) ? 1 : 0;
+        glHandler.post(() -> {
+            activeSlot = target;
+            outgoingSlot = target;
+            oesTexId = oesTexIds[target];
+            stMatrix = slotStMatrices[target];
+            cameraBufW = slotBufW[target];
+            cameraBufH = slotBufH[target];
+            cameraSurfaceTexture = slotSurfaceTextures[target];
+            cameraSurface = slotSurfaces[target];
+            slotHasFrame[1 - target] = false;
+            hasFrame = slotHasFrame[target];
+            liveCrossfade = false;
+        });
+    }
+
+    /** Aligns activeSlot with the slot Camera2Engine actually opened, preserving frozen crossfade state. */
+    public void ensureActiveSlot(int slot) {
+        if (glHandler == null) return;
+        final int target = (slot == 1) ? 1 : 0;
+        glHandler.post(() -> {
+            if (activeSlot == target) return;
+            activeSlot = target;
+            oesTexId = oesTexIds[target];
+            stMatrix = slotStMatrices[target];
+            cameraBufW = slotBufW[target];
+            cameraBufH = slotBufH[target];
+            cameraSurfaceTexture = slotSurfaceTextures[target];
+            cameraSurface = slotSurfaces[target];
+            hasFrame = slotHasFrame[target];
+            liveCrossfade = false;
         });
     }
 
@@ -887,14 +1043,20 @@ public class GlVideoEngine {
                 eglCore.destroySurface(previewEglSurface);
                 previewEglSurface = null;
             }
-            if (cameraSurface != null) {
-                cameraSurface.release();
-                cameraSurface = null;
+            for (int i = 0; i < 2; i++) {
+                if (slotSurfaces[i] != null) {
+                    slotSurfaces[i].release();
+                    slotSurfaces[i] = null;
+                }
+                if (slotSurfaceTextures[i] != null) {
+                    slotSurfaceTextures[i].release();
+                    slotSurfaceTextures[i] = null;
+                }
+                slotHasFrame[i] = false;
             }
-            if (cameraSurfaceTexture != null) {
-                cameraSurfaceTexture.release();
-                cameraSurfaceTexture = null;
-            }
+            cameraSurface = null;
+            cameraSurfaceTexture = null;
+            hasFrame = false;
             if (eglCore != null) {
                 eglCore.release();
                 eglCore = null;
@@ -919,18 +1081,24 @@ public class GlVideoEngine {
         }
     }
 
-    private void onCameraFrameAvailable() {
-        if (cameraSurfaceTexture == null || eglCore == null) return;
+    private void onSlotFrameAvailable(int slot) {
+        SurfaceTexture st = slotSurfaceTextures[slot];
+        if (st == null || eglCore == null) return;
         eglCore.makeDummyCurrent();
         try {
-            cameraSurfaceTexture.updateTexImage();
-            cameraSurfaceTexture.getTransformMatrix(stMatrix);
-            hasFrame = true;
+            st.updateTexImage();
+            st.getTransformMatrix(slotStMatrices[slot]);
+            slotHasFrame[slot] = true;
         } catch (Exception e) {
-            Log.w(TAG, "updateTexImage failed", e);
+            Log.w(TAG, "updateTexImage failed on slot " + slot, e);
             return;
         }
-        long timestampNs = cameraSurfaceTexture.getTimestamp();
+        if (slot != activeSlot) {
+            // Standby lens stays hot and drained without triggering extra renders
+            return;
+        }
+        hasFrame = true;
+        long timestampNs = st.getTimestamp();
         // Drawn with the last frame and finished by now, so reading does not hold anything up
         readSceneSample();
         readFrameForTap();
@@ -1217,11 +1385,13 @@ public class GlVideoEngine {
             return 1.0f;
         } else if (crossfading) {
             long elapsed = SystemClock.uptimeMillis() - crossfadeStartMs;
-            if (elapsed >= CROSSFADE_DURATION_MS) {
+            long dur = Math.max(40L, activeCrossfadeDurationMs);
+            if (elapsed >= dur) {
                 crossfading = false;
+                liveCrossfade = false;
                 return 0f;
             }
-            float p = Math.max(0f, Math.min(1f, elapsed / (float) CROSSFADE_DURATION_MS));
+            float p = Math.max(0f, Math.min(1f, elapsed / (float) dur));
             // Smooth cubic S-curve optical crossfade (zero harsh snap)
             float smooth = p * p * (3f - 2f * p);
             return 1f - smooth;
@@ -1390,6 +1560,9 @@ public class GlVideoEngine {
         uploadPendingLutIfNeeded();
 
         float frozenMix = computeFrozenMix();
+        if (liveCrossfade && frozenMix > 0.001f && slotHasFrame[outgoingSlot]) {
+            captureSlotFrameToFbo(outgoingSlot, fboFrozenId, FROZEN_W, FROZEN_H, identityMatrix);
+        }
         GlassShape[] activeGlass = glassShapes;
         boolean needGlass = (previewEglSurface != null && activeGlass != null && activeGlass.length > 0);
 
@@ -1535,25 +1708,41 @@ public class GlVideoEngine {
     }
 
     private void buildMatrices(int outW, int outH, boolean mirrorX, boolean rotateLandscape90) {
-        buildSingleMatrix(liveMatrix, outW, outH, mirrorX, computeLiveMicroZoomScale(), rotateLandscape90);
+        buildSingleMatrix(liveMatrix, outW, outH, cameraBufW, cameraBufH, mirrorX, computeLiveMicroZoomScale(), rotateLandscape90);
         float frozenScale = 1.0f;
-        if ((waitingForNewLensFrame || crossfading) && frozenBaseGlobalZoom > 0.4f) {
+        int fBufW = (waitingForNewLensFrame || crossfading) ? outgoingBufW : cameraBufW;
+        int fBufH = (waitingForNewLensFrame || crossfading) ? outgoingBufH : cameraBufH;
+        if (liveCrossfade && crossfading) {
+            if (outgoingWasAux) {
+                frozenScale = Math.max(1.0f, Math.min(4.0f, liveGlobalZoom / Math.max(0.4f, outgoingBaseZoom)));
+            } else if (outgoingGpuMain) {
+                frozenScale = Math.max(0.95f, Math.min(8.0f, liveGlobalZoom));
+            } else {
+                float ratio = liveGlobalZoom / Math.max(0.4f, frozenBaseGlobalZoom);
+                frozenScale = Math.max(0.95f, Math.min(4.0f, ratio));
+            }
+        } else if ((waitingForNewLensFrame || crossfading) && frozenBaseGlobalZoom > 0.4f) {
             float rawFrozen = frozenSourceScale * (liveGlobalZoom / frozenBaseGlobalZoom);
             // Never shrink the frozen 1x Main frame down tiny before UW arrives!
             float minFrozen = (frozenSourceScale <= 1.02f) ? 0.94f : 0.60f;
             frozenScale = Math.max(minFrozen, Math.min(4.0f, rawFrozen));
         }
-        buildSingleMatrix(frozenMatrix, outW, outH, mirrorX, frozenScale, rotateLandscape90);
+        buildSingleMatrix(frozenMatrix, outW, outH, fBufW, fBufH, mirrorX, frozenScale, rotateLandscape90);
     }
 
     private void buildSingleMatrix(float[] outMat, int outW, int outH, boolean mirrorX,
                                    float extraScale, boolean rotateLandscape90) {
+        buildSingleMatrix(outMat, outW, outH, cameraBufW, cameraBufH, mirrorX, extraScale, rotateLandscape90);
+    }
+
+    private void buildSingleMatrix(float[] outMat, int outW, int outH, int bufW, int bufH,
+                                   boolean mirrorX, float extraScale, boolean rotateLandscape90) {
         Matrix.setIdentityM(outMat, 0);
 
         int effW = rotateLandscape90 ? outH : outW;
         int effH = rotateLandscape90 ? outW : outH;
-        float camW = (effH >= effW) ? Math.min(cameraBufW, cameraBufH) : Math.max(cameraBufW, cameraBufH);
-        float camH = (effH >= effW) ? Math.max(cameraBufW, cameraBufH) : Math.min(cameraBufW, cameraBufH);
+        float camW = (effH >= effW) ? Math.min(bufW, bufH) : Math.max(bufW, bufH);
+        float camH = (effH >= effW) ? Math.max(bufW, bufH) : Math.min(bufW, bufH);
         float camAspect = camW / Math.max(1f, camH);
         float outAspect = effW / (float) Math.max(1, effH);
 
@@ -1587,6 +1776,11 @@ public class GlVideoEngine {
     }
 
     private void captureLiveFrameToFbo(int targetFbo, int w, int h, float[] userMat) {
+        captureSlotFrameToFbo(activeSlot, targetFbo, w, h, userMat);
+    }
+
+    private void captureSlotFrameToFbo(int slot, int targetFbo, int w, int h, float[] userMat) {
+        int idx = (slot == 1) ? 1 : 0;
         eglCore.makeDummyCurrent();
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, targetFbo);
         GLES20.glViewport(0, 0, w, h);
@@ -1599,12 +1793,12 @@ public class GlVideoEngine {
         int uFrzM = GLES20.glGetUniformLocation(fboProgram, "uFrozenMatrix");
         int uLive = GLES20.glGetUniformLocation(fboProgram, "uLiveTex");
 
-        GLES20.glUniformMatrix4fv(uTexM, 1, false, stMatrix, 0);
+        GLES20.glUniformMatrix4fv(uTexM, 1, false, slotStMatrices[idx], 0);
         GLES20.glUniformMatrix4fv(uLiveM, 1, false, userMat, 0);
         if (uFrzM >= 0) GLES20.glUniformMatrix4fv(uFrzM, 1, false, identityMatrix, 0);
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
-        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId);
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexIds[idx]);
         GLES20.glUniform1i(uLive, 0);
 
         bindQuad(aPos, aTex);
@@ -1810,9 +2004,11 @@ public class GlVideoEngine {
         blurProgram = createProgram(VERTEX_SHADER, FRAGMENT_SHADER_SEPARABLE_BLUR);
         liquidGlassProgram = createProgram(VERTEX_SHADER, FRAGMENT_SHADER_LIQUID_GLASS);
 
-        int[] tex = new int[8];
-        GLES20.glGenTextures(8, tex, 0);
-        oesTexId = tex[0];
+        int[] tex = new int[9];
+        GLES20.glGenTextures(9, tex, 0);
+        oesTexIds[0] = tex[0];
+        oesTexIds[1] = tex[8];
+        oesTexId = oesTexIds[0];
         frozenTexId = tex[1];
         sharpTexId = tex[2];
         blurTexAId = tex[3];
@@ -1821,11 +2017,13 @@ public class GlVideoEngine {
         maskTexId = tex[6];
         lutTexId = tex[7];
 
-        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId);
-        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
-        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
-        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
-        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+        for (int i = 0; i < 2; i++) {
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexIds[i]);
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+        }
 
         int[] fbos = new int[5];
         GLES20.glGenFramebuffers(5, fbos, 0);

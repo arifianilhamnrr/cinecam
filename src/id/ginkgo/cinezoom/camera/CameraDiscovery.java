@@ -133,14 +133,34 @@ public final class CameraDiscovery {
             entries.add(new DeviceCameras.Entry(profile, role, c.listed, c.usable, c.physicalIds));
         }
 
+        CameraProfile mainProf = get(built, roles.main);
+        CameraProfile uwProf = get(built, roles.ultrawide);
+        boolean halConcurrent = supportsConcurrentPair(
+                mainProf != null ? mainProf.cameraId : null,
+                uwProf != null ? uwProf.cameraId : null);
+
         DeviceCameras result = new DeviceCameras(
-                get(built, roles.main), get(built, roles.ultrawide), get(built, roles.tele),
+                mainProf, uwProf, get(built, roles.tele),
                 get(built, roles.macro), get(built, roles.front),
-                roles.ultrawideZoom, roles.teleZoom, entries);
-        Log.i(TAG, "Discovered " + entries.size() + " cameras (listed=" + listed.size() + "): "
+                roles.ultrawideZoom, roles.teleZoom, entries, halConcurrent);
+        Log.i(TAG, "Discovered " + entries.size() + " cameras (listed=" + listed.size()
+                + ", halConcurrentMainUw=" + halConcurrent + "): "
                 + id(result.main) + "/uw=" + id(result.ultrawide) + "/tele=" + id(result.tele)
                 + "/macro=" + id(result.macro) + "/front=" + id(result.front));
         return result;
+    }
+
+    private boolean supportsConcurrentPair(String idA, String idB) {
+        if (idA == null || idB == null || idA.equals(idB)) return false;
+        try {
+            Set<Set<String>> sets = manager.getConcurrentCameraIds();
+            if (sets == null) return false;
+            for (Set<String> s : sets) {
+                if (s != null && s.contains(idA) && s.contains(idB)) return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     private Candidate probeOne(String id, Set<String> listed) {

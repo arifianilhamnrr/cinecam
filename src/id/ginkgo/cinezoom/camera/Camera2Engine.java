@@ -4,6 +4,7 @@ import android.annotation.SuppressLint;
 import android.content.Context;
 import android.graphics.ImageFormat;
 import android.graphics.Rect;
+import android.graphics.SurfaceTexture;
 import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCaptureSession;
 import android.hardware.camera2.CameraCharacteristics;
@@ -21,6 +22,7 @@ import android.hardware.camera2.params.MeteringRectangle;
 import android.hardware.camera2.params.OutputConfiguration;
 import android.hardware.camera2.params.RggbChannelVector;
 import android.hardware.camera2.params.SessionConfiguration;
+import android.hardware.camera2.params.StreamConfigurationMap;
 import android.media.Image;
 import android.media.ImageReader;
 import android.net.Uri;
@@ -82,6 +84,26 @@ public class Camera2Engine {
         void onCameraError(String message);
         /** The camera with this ID could not be opened or configured. */
         void onCameraUnusable(String cameraId);
+        /** Called when the standby companion camera has chosen its preview size on {@code glSlot}. */
+        default void onSecondaryCameraOpened(CameraProfile profile, Size previewSize, int glSlot) {}
+        /** Called when concurrent dual-lens becomes active or drops back to single-lens. */
+        default void onDualLensStateChanged(boolean active, String standbyCameraId, String failureReason) {}
+        /** Called after an instant 0ms pointer swap between two concurrently streaming lenses. */
+        default void onInstantSwapCompleted(CameraProfile profile, int glSlot, Size previewSize, float appliedLocalZoom) {}
+    }
+
+    private static final class StandbySlot {
+        CameraProfile profile;
+        CameraCharacteristics chars;
+        CameraDevice device;
+        CameraCaptureSession session;
+        CaptureRequest.Builder builder;
+        ImageReader jpegReader;
+        Surface surface;
+        Size previewSize;
+        int glSlot;
+        boolean opening;
+        boolean ready;
     }
 
     private static final int CAPTURE_STATE_IDLE = 0;
@@ -104,12 +126,23 @@ public class Camera2Engine {
     private HandlerThread camThread;
     private Handler camHandler;
 
+    private final Surface[] glSurfaces = new Surface[2];
+    private volatile int activeGlSlot = 0;
+    private Size activePreviewSize;
     private Surface previewSurface;
     private CameraProfile activeProfile;
     private CameraCharacteristics activeChars;
     private CameraDevice cameraDevice;
     private CameraCaptureSession captureSession;
     private CaptureRequest.Builder previewBuilder;
+
+    // Concurrent dual-lens standby camera (for zero-delay 0.6x <-> 1x switching on AOSP)
+    private CameraProfile companionProfile;
+    private StandbySlot standby;
+    private volatile String standbyReadyCameraId;
+    private volatile int standbyReadyGlSlot = -1;
+    private boolean dualLensRejectedByHal = false;
+    private final Runnable openStandbyRunnable = this::openStandbyInternal;
 
     /** Photos are finished one after the other; two at once could run out of memory. */
     private static final ExecutorService photoWork = Executors.newSingleThreadExecutor(
@@ -323,7 +356,58 @@ public class Camera2Engine {
 
     public void setPreviewSurface(Surface surface) {
         if (camHandler == null) return;
-        camHandler.post(() -> this.previewSurface = surface);
+        camHandler.post(() -> {
+            this.glSurfaces[0] = surface;
+            if (activeGlSlot == 0) this.previewSurface = surface;
+        });
+    }
+
+    public void setSecondaryPreviewSurface(Surface surface) {
+        if (camHandler == null) return;
+        camHandler.post(() -> {
+            this.glSurfaces[1] = surface;
+            if (activeGlSlot == 1) this.previewSurface = surface;
+        });
+    }
+
+    /** Sets the rear companion lens to keep warm in background (null disables concurrent standby). */
+    public void setDualLensCompanion(CameraProfile companion) {
+        if (camHandler == null) return;
+        camHandler.post(() -> {
+            this.companionProfile = companion;
+            if (companion == null) {
+                closeStandbyInternal(false, null);
+            } else if (standby != null && standby.profile != null
+                    && !standby.profile.cameraId.equals(companion.cameraId)) {
+                closeStandbyInternal(false, null);
+                scheduleOpenStandby();
+            } else if (standby == null && !expectingFirstFrame && cameraDevice != null && captureSession != null) {
+                scheduleOpenStandby();
+            }
+        });
+    }
+
+    /** Clears a session HAL rejection flag so the user can retry dual-lens after toggling or testing. */
+    public void resetDualLensRejection() {
+        if (camHandler == null) return;
+        camHandler.post(() -> dualLensRejectedByHal = false);
+    }
+
+    /** Returns the GL slot (0 or 1) if {@code cameraId} is already streaming in standby, else -1. */
+    public int getStandbyGlSlot(String cameraId) {
+        if (cameraId != null && cameraId.equals(standbyReadyCameraId)) {
+            return standbyReadyGlSlot;
+        }
+        return -1;
+    }
+
+    /** True while a companion lens is concurrently streaming and ready for 0ms handoff. */
+    public boolean isDualLensReady() {
+        return standbyReadyCameraId != null && standbyReadyGlSlot >= 0;
+    }
+
+    public int getActiveGlSlot() {
+        return activeGlSlot;
     }
 
     public void openCamera(CameraProfile profile, boolean isPhotoMode, float initialZoom,
@@ -350,6 +434,8 @@ public class Camera2Engine {
             this.flashMode = flash;
             this.torchOn = !isPhotoMode && (flash == AppSettings.FLASH_ON);
             this.expectingFirstFrame = true;
+            this.activeGlSlot = 0;
+            this.previewSurface = glSurfaces[0];
             openCameraInternal(profile);
         });
     }
@@ -371,13 +457,19 @@ public class Camera2Engine {
         return activeHighSpeedSession;
     }
 
-    /** Fast lens swap during active preview or active recording */
+    /** Fast lens swap during active preview or active recording (0ms when standby lens is live!) */
     public void swapLens(CameraProfile newProfile, float initialZoom) {
         if (camHandler == null || newProfile == null) return;
         camHandler.post(() -> {
             if (activeProfile != null && activeProfile.cameraId.equals(newProfile.cameraId) && !swapping) {
                 setZoomRatio(initialZoom);
                 if (callback != null) callback.onFirstFrameAfterSwap(currentZoomRatio);
+                return;
+            }
+            if (!swapping && standby != null && standby.ready
+                    && standby.device != null && standby.session != null
+                    && standby.profile != null && standby.profile.cameraId.equals(newProfile.cameraId)) {
+                promoteStandbyInternal(initialZoom);
                 return;
             }
             if (swapping) {
@@ -1239,7 +1331,22 @@ public class Camera2Engine {
                 @Override
                 public void onDisconnected(CameraDevice camera) {
                     try { camera.close(); } catch (Exception ignored) {}
-                    if (cameraDevice == camera) cameraDevice = null;
+                    if (cameraDevice == camera) {
+                        cameraDevice = null;
+                        if (standby != null) {
+                            // Some HALs evict the first rear camera when a second one is opened.
+                            Log.w(TAG, "Primary camera evicted while standby was active; falling back to single-lens");
+                            closeStandbyInternal(true, "HAL memutus kamera utama saat 2 lensa aktif");
+                            final CameraProfile recover = activeProfile;
+                            if (recover != null && camHandler != null) {
+                                camHandler.postDelayed(() -> {
+                                    if (cameraDevice == null && activeProfile == recover) {
+                                        openCameraInternal(recover);
+                                    }
+                                }, 150L);
+                            }
+                        }
+                    }
                     swapping = false;
                 }
 
@@ -1328,6 +1435,7 @@ public class Camera2Engine {
                 }
             }
 
+            activePreviewSize = previewSize;
             streamAspect = Math.min(previewSize.getWidth(), previewSize.getHeight())
                     / (float) Math.max(previewSize.getWidth(), previewSize.getHeight());
             if (callback != null) {
@@ -1342,37 +1450,7 @@ public class Camera2Engine {
                         ? activeProfile.bestPhotoHighRes
                         : activeProfile.bestPhoto12Mp;
                 jpegReader = ImageReader.newInstance(jpegSize.getWidth(), jpegSize.getHeight(), ImageFormat.JPEG, 4);
-                jpegReader.setOnImageAvailableListener(reader -> {
-                    Image img = null;
-                    try {
-                        img = reader.acquireNextImage(); // every frame of a burst counts
-                        if (img == null) return;
-                        ByteBuffer buf = img.getPlanes()[0].getBuffer();
-                        byte[] bytes = new byte[buf.remaining()];
-                        buf.get(bytes);
-                        if (series != null) {
-                            addSeriesShot(bytes, img.getTimestamp());
-                            return;
-                        }
-                        if (burst != null) {
-                            addBurstFrame(bytes, img.getTimestamp());
-                            return;
-                        }
-                        if (lateFrames > 0 && android.os.SystemClock.uptimeMillis() < lateUntilMs) {
-                            lateFrames--;
-                            return;
-                        }
-                        final PhotoPostProcessor.PhotoMeta metaCopy = pendingPhotoMeta != null
-                                ? pendingPhotoMeta.copy()
-                                : new PhotoPostProcessor.PhotoMeta();
-                        metaCopy.takenNs = new long[]{img.getTimestamp()};
-                        develop(Collections.singletonList(bytes), metaCopy, null);
-                    } catch (Exception e) {
-                        Log.e(TAG, "Failed reading JPEG", e);
-                    } finally {
-                        if (img != null) img.close();
-                    }
-                }, camHandler);
+                jpegReader.setOnImageAvailableListener(this::handleJpegAvailable, camHandler);
                 targets.add(jpegReader.getSurface());
 
                 if (rawEnabled && !rawUnsupportedInSession
@@ -1614,11 +1692,13 @@ public class Camera2Engine {
     private final CameraCaptureSession.CaptureCallback repeatingCallback = new CameraCaptureSession.CaptureCallback() {
         @Override
         public void onCaptureProgressed(CameraCaptureSession session, CaptureRequest request, CaptureResult partialResult) {
+            if (session != captureSession) return;
             processPrecaptureResult(partialResult);
         }
 
         @Override
         public void onCaptureCompleted(CameraCaptureSession session, CaptureRequest request, TotalCaptureResult result) {
+            if (session != captureSession) return;
             processPrecaptureResult(result);
 
             Integer aeState = result.get(CaptureResult.CONTROL_AE_STATE);
@@ -1646,6 +1726,7 @@ public class Camera2Engine {
                 if (callback != null && activeProfile != null) {
                     callback.onFirstFrameAfterSwap(clampZoomForProfile(activeProfile, currentZoomRatio));
                 }
+                scheduleOpenStandby();
             }
             if (cinematicMode && callback != null && activeChars != null && activeProfile != null) {
                 dispatchFaceTracking(result);
@@ -1834,7 +1915,359 @@ public class Camera2Engine {
         if (hasRegions(CameraCharacteristics.CONTROL_MAX_REGIONS_AE)) b.set(CaptureRequest.CONTROL_AE_REGIONS, regions);
     }
 
+    private void handleJpegAvailable(ImageReader reader) {
+        Image img = null;
+        try {
+            img = reader.acquireNextImage(); // every frame of a burst counts
+            if (img == null) return;
+            if (reader != jpegReader) return; // ignore standby or stale reader
+            ByteBuffer buf = img.getPlanes()[0].getBuffer();
+            byte[] bytes = new byte[buf.remaining()];
+            buf.get(bytes);
+            if (series != null) {
+                addSeriesShot(bytes, img.getTimestamp());
+                return;
+            }
+            if (burst != null) {
+                addBurstFrame(bytes, img.getTimestamp());
+                return;
+            }
+            if (lateFrames > 0 && android.os.SystemClock.uptimeMillis() < lateUntilMs) {
+                lateFrames--;
+                return;
+            }
+            final PhotoPostProcessor.PhotoMeta metaCopy = pendingPhotoMeta != null
+                    ? pendingPhotoMeta.copy()
+                    : new PhotoPostProcessor.PhotoMeta();
+            metaCopy.takenNs = new long[]{img.getTimestamp()};
+            develop(Collections.singletonList(bytes), metaCopy, null);
+        } catch (Exception e) {
+            Log.e(TAG, "Failed reading JPEG", e);
+        } finally {
+            if (img != null) img.close();
+        }
+    }
+
+    // ==================== Concurrent Dual-Lens Standby Engine ====================
+
+    private void scheduleOpenStandby() {
+        if (camHandler == null) return;
+        camHandler.removeCallbacks(openStandbyRunnable);
+        if (companionProfile == null || dualLensRejectedByHal || standby != null) return;
+        // Brief 120ms grace period so primary lens settles first with zero startup contention
+        camHandler.postDelayed(openStandbyRunnable, 120L);
+    }
+
+    @SuppressLint("MissingPermission")
+    private void openStandbyInternal() {
+        if (camHandler == null || companionProfile == null || dualLensRejectedByHal) return;
+        if (standby != null || cameraDevice == null || captureSession == null || activeProfile == null) return;
+        if (companionProfile.cameraId.equals(activeProfile.cameraId)) return;
+        if (activeHighSpeedSession || want4K() || rawEnabled || highRes48Mp || targetFps > 30) return;
+
+        int standbySlotIdx = 1 - activeGlSlot;
+        Surface secSurface = glSurfaces[standbySlotIdx];
+        if (secSurface == null || !secSurface.isValid()) return;
+
+        final StandbySlot slot = new StandbySlot();
+        slot.profile = companionProfile;
+        slot.glSlot = standbySlotIdx;
+        slot.surface = secSurface;
+        slot.opening = true;
+        standby = slot;
+
+        try {
+            slot.chars = cameraManager.getCameraCharacteristics(slot.profile.cameraId);
+            Log.i(TAG, "Opening concurrent standby camera " + slot.profile.cameraId
+                    + " on GL slot " + slot.glSlot + " alongside " + activeProfile.cameraId);
+            cameraManager.openCamera(slot.profile.cameraId, new CameraDevice.StateCallback() {
+                @Override
+                public void onOpened(CameraDevice camera) {
+                    if (standby != slot || camHandler == null) {
+                        try { camera.close(); } catch (Exception ignored) {}
+                        return;
+                    }
+                    slot.device = camera;
+                    createStandbySessionInternal(slot, photoMode, false);
+                }
+
+                @Override
+                public void onDisconnected(CameraDevice camera) {
+                    try { camera.close(); } catch (Exception ignored) {}
+                    if (standby == slot) {
+                        closeStandbyInternal(true, "Kamera kedua diputus oleh HAL");
+                    }
+                }
+
+                @Override
+                public void onError(CameraDevice camera, int error) {
+                    try { camera.close(); } catch (Exception ignored) {}
+                    if (standby == slot) {
+                        closeStandbyInternal(true, "HAL menolak 2 lensa bersamaan (code " + error + ")");
+                    }
+                }
+            }, camHandler);
+        } catch (Exception e) {
+            Log.w(TAG, "Concurrent standby open failed for cam " + slot.profile.cameraId + ": " + e.getMessage());
+            closeStandbyInternal(true, "HAL menolak 2 lensa bersamaan");
+        }
+    }
+
+    private void createStandbySessionInternal(StandbySlot slot, boolean attachJpeg, boolean downscalePreview) {
+        if (standby != slot || slot.device == null || slot.surface == null || !slot.surface.isValid() || camHandler == null) {
+            return;
+        }
+        try {
+            if (slot.jpegReader != null) {
+                try { slot.jpegReader.close(); } catch (Exception ignored) {}
+                slot.jpegReader = null;
+            }
+            Size previewSize = pickStandbyPreviewSize(slot.profile, slot.chars, photoMode, downscalePreview);
+            slot.previewSize = previewSize;
+            if (callback != null) {
+                callback.onSecondaryCameraOpened(slot.profile, previewSize, slot.glSlot);
+            }
+
+            List<Surface> targets = new ArrayList<>();
+            targets.add(slot.surface);
+            if (attachJpeg && photoMode && slot.profile.bestPhoto12Mp != null) {
+                Size jpegSize = slot.profile.bestPhoto12Mp;
+                slot.jpegReader = ImageReader.newInstance(jpegSize.getWidth(), jpegSize.getHeight(), ImageFormat.JPEG, 2);
+                slot.jpegReader.setOnImageAvailableListener(this::handleJpegAvailable, camHandler);
+                targets.add(slot.jpegReader.getSurface());
+            }
+
+            int template = photoMode ? CameraDevice.TEMPLATE_PREVIEW : CameraDevice.TEMPLATE_RECORD;
+            slot.builder = slot.device.createCaptureRequest(template);
+            slot.builder.addTarget(slot.surface);
+            configureStandbyBuilder(slot);
+
+            List<OutputConfiguration> outputs = new ArrayList<>();
+            for (Surface s : targets) outputs.add(new OutputConfiguration(s));
+
+            SessionConfiguration cfg = new SessionConfiguration(
+                    SessionConfiguration.SESSION_REGULAR,
+                    outputs,
+                    cmd -> {
+                        Handler h = camHandler;
+                        if (h != null) h.post(cmd);
+                    },
+                    new CameraCaptureSession.StateCallback() {
+                        @Override
+                        public void onConfigured(CameraCaptureSession session) {
+                            if (standby != slot || slot.device == null || session.getDevice() != slot.device || camHandler == null) {
+                                try { session.close(); } catch (Exception ignored) {}
+                                return;
+                            }
+                            slot.session = session;
+                            try {
+                                session.setRepeatingRequest(slot.builder.build(), new CameraCaptureSession.CaptureCallback() {
+                                    @Override
+                                    public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest r, TotalCaptureResult res) {
+                                        if (standby == slot && !slot.ready) {
+                                            slot.opening = false;
+                                            slot.ready = true;
+                                            standbyReadyCameraId = slot.profile.cameraId;
+                                            standbyReadyGlSlot = slot.glSlot;
+                                            Log.i(TAG, "Concurrent standby camera " + slot.profile.cameraId
+                                                    + " READY on slot " + slot.glSlot + " (" + previewSize + ")");
+                                            if (callback != null) {
+                                                callback.onDualLensStateChanged(true, slot.profile.cameraId, null);
+                                            }
+                                        }
+                                    }
+                                }, camHandler);
+                            } catch (Exception e) {
+                                Log.w(TAG, "Standby repeating request failed", e);
+                                closeStandbyInternal(true, "Streaming kamera kedua gagal");
+                            }
+                        }
+
+                        @Override
+                        public void onConfigureFailed(CameraCaptureSession session) {
+                            if (standby != slot) return;
+                            if (attachJpeg) {
+                                Log.w(TAG, "Standby JPEG+preview failed on cam " + slot.profile.cameraId + ", retrying preview-only");
+                                createStandbySessionInternal(slot, false, downscalePreview);
+                            } else if (!downscalePreview) {
+                                Log.w(TAG, "Standby full preview failed on cam " + slot.profile.cameraId + ", retrying lighter size");
+                                createStandbySessionInternal(slot, false, true);
+                            } else {
+                                closeStandbyInternal(true, "HAL menolak konfigurasi dual-lensa");
+                            }
+                        }
+                    });
+            slot.device.createCaptureSession(cfg);
+        } catch (Exception e) {
+            Log.w(TAG, "createStandbySessionInternal failed", e);
+            closeStandbyInternal(true, "Konfigurasi dual-lensa gagal");
+        }
+    }
+
+    private void configureStandbyBuilder(StandbySlot slot) {
+        CaptureRequest.Builder b = slot.builder;
+        if (b == null || slot.profile == null) return;
+        b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO);
+        b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON);
+        b.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO);
+        b.set(CaptureRequest.CONTROL_AF_MODE, photoMode
+                ? CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                : CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
+        b.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF);
+        b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
+        b.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF);
+        if (slot.chars != null) {
+            Range<Float> zr = slot.chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+            if (zr != null) {
+                b.set(CaptureRequest.CONTROL_ZOOM_RATIO, Math.max(zr.getLower(), Math.min(zr.getUpper(), 1.0f)));
+            } else {
+                Rect active = slot.chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+                if (active != null) b.set(CaptureRequest.SCALER_CROP_REGION, active);
+            }
+            if (!photoMode) {
+                int wantFps = (targetFps == 24 && slot.profile.supports24Fps) ? 24 : 30;
+                Range<Integer>[] ranges = slot.chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+                if (ranges != null) {
+                    Range<Integer> best = null;
+                    for (Range<Integer> r : ranges) {
+                        if (r.getUpper() == wantFps && (best == null || r.getLower() > best.getLower())) {
+                            best = r;
+                        }
+                    }
+                    if (best != null) b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, best);
+                }
+            }
+        }
+    }
+
+    private static Size pickStandbyPreviewSize(CameraProfile p, CameraCharacteristics cc,
+                                               boolean isPhoto, boolean downscale) {
+        Size fallback = isPhoto
+                ? (p.bestPhotoStream != null ? p.bestPhotoStream : p.bestVideo1080p)
+                : p.bestVideo1080p;
+        if (!downscale || cc == null) return fallback;
+        StreamConfigurationMap map = cc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+        if (map == null) return fallback;
+        Size[] sizes = map.getOutputSizes(SurfaceTexture.class);
+        if (sizes == null || sizes.length == 0) return fallback;
+        float targetAspect = isPhoto ? (4f / 3f) : (16f / 9f);
+        int maxW = isPhoto ? 1280 : 1280;
+        Size best = null;
+        long bestArea = 0L;
+        for (Size s : sizes) {
+            int w = Math.max(s.getWidth(), s.getHeight());
+            int h = Math.min(s.getWidth(), s.getHeight());
+            if (w > maxW || w < 640) continue;
+            float asp = w / (float) Math.max(1, h);
+            if (Math.abs(asp - targetAspect) > 0.12f) continue;
+            long area = (long) w * h;
+            if (area > bestArea) {
+                bestArea = area;
+                best = s;
+            }
+        }
+        return best != null ? best : fallback;
+    }
+
+    /** Promotes the already-streaming standby camera to active in <1ms, keeping the old camera warm. */
+    private void promoteStandbyInternal(float initialZoom) {
+        StandbySlot incoming = standby;
+        if (incoming == null || !incoming.ready || incoming.device == null || incoming.session == null) return;
+
+        // Demote current active camera into the new standby slot (stays open & streaming!)
+        StandbySlot outgoing = new StandbySlot();
+        outgoing.profile = activeProfile;
+        outgoing.chars = activeChars;
+        outgoing.device = cameraDevice;
+        outgoing.session = captureSession;
+        outgoing.builder = previewBuilder;
+        outgoing.jpegReader = jpegReader;
+        outgoing.surface = previewSurface;
+        outgoing.previewSize = activePreviewSize;
+        outgoing.glSlot = activeGlSlot;
+        outgoing.opening = false;
+        outgoing.ready = (outgoing.device != null && outgoing.session != null && outgoing.profile != null);
+
+        // Promote incoming standby to active
+        activeProfile = incoming.profile;
+        activeChars = incoming.chars;
+        cameraDevice = incoming.device;
+        captureSession = incoming.session;
+        previewBuilder = incoming.builder;
+        jpegReader = incoming.jpegReader;
+        previewSurface = incoming.surface;
+        activePreviewSize = incoming.previewSize;
+        activeGlSlot = incoming.glSlot;
+        if (activePreviewSize != null) {
+            streamAspect = Math.min(activePreviewSize.getWidth(), activePreviewSize.getHeight())
+                    / (float) Math.max(activePreviewSize.getWidth(), activePreviewSize.getHeight());
+        }
+
+        // Install demoted lens as the new standby so swapping back is also 0ms!
+        if (outgoing.ready) {
+            standby = outgoing;
+            companionProfile = outgoing.profile;
+            standbyReadyCameraId = outgoing.profile.cameraId;
+            standbyReadyGlSlot = outgoing.glSlot;
+            try {
+                configureStandbyBuilder(outgoing);
+                outgoing.session.setRepeatingRequest(outgoing.builder.build(), null, camHandler);
+            } catch (Exception e) {
+                Log.w(TAG, "Failed keeping demoted lens in standby", e);
+                closeStandbyInternal(false, null);
+            }
+        } else {
+            standby = null;
+            standbyReadyCameraId = null;
+            standbyReadyGlSlot = -1;
+        }
+
+        forgetTapFocus();
+        currentZoomRatio = clampZoomForProfile(activeProfile, initialZoom);
+        expectingFirstFrame = false;
+        if (previewBuilder != null) {
+            configureBuilder(previewBuilder, false);
+        }
+        applyRepeatingNow();
+
+        Log.i(TAG, "Instant dual-lens swap -> cam " + activeProfile.cameraId + " (GL slot " + activeGlSlot + ")");
+        if (callback != null) {
+            callback.onInstantSwapCompleted(activeProfile, activeGlSlot, activePreviewSize,
+                    clampZoomForProfile(activeProfile, currentZoomRatio));
+        }
+
+        // If HAL rejected dual JPEG earlier, silently upgrade this now-active photo session for still capture
+        if (photoMode && jpegReader == null && cameraDevice != null) {
+            Log.i(TAG, "Upgrading promoted preview-only photo lens " + activeProfile.cameraId + " to attach JPEG");
+            closeStandbyInternal(false, null);
+            createSessionInternal();
+        }
+    }
+
+    private void closeStandbyInternal(boolean markRejected, String reason) {
+        if (camHandler != null) {
+            camHandler.removeCallbacks(openStandbyRunnable);
+        }
+        boolean wasReady = (standbyReadyCameraId != null);
+        standbyReadyCameraId = null;
+        standbyReadyGlSlot = -1;
+        if (markRejected) {
+            dualLensRejectedByHal = true;
+        }
+        StandbySlot s = standby;
+        standby = null;
+        if (s != null) {
+            try { if (s.session != null) s.session.close(); } catch (Exception ignored) {}
+            try { if (s.device != null) s.device.close(); } catch (Exception ignored) {}
+            try { if (s.jpegReader != null) s.jpegReader.close(); } catch (Exception ignored) {}
+        }
+        if ((wasReady || markRejected) && callback != null) {
+            callback.onDualLensStateChanged(false, null, reason);
+        }
+    }
+
     private void closeCurrentCameraInternal() {
+        closeStandbyInternal(false, null);
         finishBurst(); // no more frames will come
         endSeries();
         lateFrames = 0;

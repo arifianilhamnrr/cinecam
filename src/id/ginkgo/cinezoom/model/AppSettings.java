@@ -349,4 +349,13 @@ public class AppSettings implements VideoPreferences {
     public void setLivePhotoEnabled(boolean enabled) {
         prefs.edit().putBoolean("live_photo_enabled", enabled).apply();
     }
+
+    /** Keep Main + Ultrawide streaming concurrently for zero-delay 0.6x <-> 1x switch (auto-fallback if HAL rejects). */
+    public boolean isDualLensSmoothEnabled() {
+        return prefs.getBoolean("dual_lens_smooth", true);
+    }
+
+    public void setDualLensSmoothEnabled(boolean enabled) {
+        prefs.edit().putBoolean("dual_lens_smooth", enabled).apply();
+    }
 }

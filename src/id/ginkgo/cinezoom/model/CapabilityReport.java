@@ -7,11 +7,35 @@ public final class CapabilityReport {
     private CapabilityReport() {}
 
     public static String describe(DeviceCameras cameras, String deviceName) {
+        return describe(cameras, deviceName, 0, false);
+    }
+
+    /**
+     * @param dualTestStatus 0 = untested, 1 = passed concurrent self-test, 2 = rejected by HAL
+     * @param dualLiveNow    true if two rear lenses are streaming concurrently right now
+     */
+    public static String describe(DeviceCameras cameras, String deviceName,
+                                  int dualTestStatus, boolean dualLiveNow) {
         StringBuilder out = new StringBuilder(deviceName).append('\n');
         if (cameras == null || cameras.entries.isEmpty()) {
             return out.append("Kamera belum terdeteksi.").toString();
         }
         out.append(summary(cameras)).append('\n');
+        if (cameras.main != null && cameras.ultrawide != null) {
+            out.append("Dual-Lens 0.6x↔1x: ");
+            if (dualLiveNow) {
+                out.append("Aktif bersamaan (live)");
+            } else if (dualTestStatus == 1) {
+                out.append("Didukung HAL (teruji)");
+            } else if (dualTestStatus == 2) {
+                out.append("Ditolak HAL (otomatis fallback 1 lensa)");
+            } else if (cameras.halConcurrentMainUw) {
+                out.append("Dilaporkan HAL (siap dicoba)");
+            } else {
+                out.append("Belum diuji (coba Tes Kamera)");
+            }
+            out.append('\n');
+        }
         for (DeviceCameras.Entry e : cameras.entries) {
             CameraProfile p = e.profile;
             out.append("\nID ").append(p.cameraId).append(" · ").append(e.role.label());

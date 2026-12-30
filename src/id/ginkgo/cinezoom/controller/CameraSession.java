@@ -67,8 +67,9 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
 
     private GlVideoEngine gl;
     private Camera2Engine camera;
-    /** The GL engine's input surface, kept so a new camera engine can attach to it. */
+    /** The GL engine's input surfaces, kept so a new camera engine can attach to them. */
     private volatile Surface cameraSurface;
+    private volatile Surface secondaryCameraSurface;
     private boolean surfaceReady = false;
     private float viewAspect = 9f / 16f;
 
@@ -101,6 +102,11 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
     public DeviceQuirks quirks() { return quirks; }
     public CameraHealthStore health() { return health; }
     public boolean isSurfaceReady() { return surfaceReady; }
+    public boolean isDualLensLive() { return camera != null && camera.isDualLensReady(); }
+    public void resetDualLens() {
+        health.setDualLensStatus(CameraHealthStore.DUAL_UNKNOWN);
+        if (camera != null) camera.resetDualLensRejection();
+    }
     /** Switches the gyroscope stabilizer to what the mode and the settings ask for. */
     public void applyGyroEis() {
         boolean active = !state.isStillMode() && !state.isPanorama() && state.mode() != CaptureMode.SLOMO
@@ -165,6 +171,7 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
 
     public void pause() {
         zoom.stop();
+        zoom.setInstantUwSwapReady(false);
         gyro.stop();
         if (camera != null) {
             camera.stop();
@@ -175,6 +182,7 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
             gl = null;
             surfaceReady = false;
             cameraSurface = null;
+            secondaryCameraSurface = null;
         }
     }
 
@@ -208,7 +216,11 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         gl.setSceneListener((small, patch, place) -> scene.add(small, patch, place, gyro.isCalm()));
         gl.start((st, surface) -> {
             cameraSurface = surface;
-            if (camera != null) camera.setPreviewSurface(surface);
+            secondaryCameraSurface = gl != null ? gl.getSecondaryCameraSurface() : null;
+            if (camera != null) {
+                camera.setPreviewSurface(surface);
+                camera.setSecondaryPreviewSurface(secondaryCameraSurface);
+            }
             surfaceReady = true;
             mainHandler.post(() -> {
                 SurfaceView surfaceView = view.viewfinder();
@@ -243,6 +255,7 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         if (gyro.hasGyroscope()) engine.setMotionSource(gyro::turned);
         engine.setFrameTimingListener(gyro::setCameraTiming);
         if (cameraSurface != null) engine.setPreviewSurface(cameraSurface);
+        if (secondaryCameraSurface != null) engine.setSecondaryPreviewSurface(secondaryCameraSurface);
         return engine;
     }
 
@@ -322,16 +335,32 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         // Open a real 4K stream when 4K is active and the current lens supports it
         boolean use4K = state.isEffective4K() && p.supports4KVideo && !auxLens;
         boolean plainLens = !macroLens;
+        boolean wantRaw = plainLens && settings.isRawPhotoEnabled();
+        boolean want48 = plainLens && settings.isHighRes48MpEnabled();
+        int effFps = state.effectiveVideoFps();
+        CameraProfile companion = null;
+        boolean dualAllowed = !front && !macro && !pano && !slowMo && !use4K
+                && effFps <= 30 && !wantRaw && !want48
+                && settings.isDualLensSmoothEnabled()
+                && cameras.main != null && cameras.ultrawide != null
+                && health.getDualLensStatus() != CameraHealthStore.DUAL_FAILED
+                && (lens == LensRole.MAIN || lens == LensRole.ULTRAWIDE);
+        if (dualAllowed) {
+            companion = (lens == LensRole.ULTRAWIDE) ? cameras.main : cameras.ultrawide;
+        }
+        zoom.setInstantUwSwapReady(false);
+        gl.resetActiveSlot(0);
+        camera.setDualLensCompanion(companion);
         camera.openCamera(
                 p,
                 still,
                 localZoom,
-                state.effectiveVideoFps(),
+                effFps,
                 use4K,
                 slowMo,
                 hwEis,
-                plainLens && settings.isRawPhotoEnabled(),
-                plainLens && settings.isHighRes48MpEnabled(),
+                wantRaw,
+                want48,
                 pano ? AppSettings.FLASH_OFF : settings.getFlashMode()
         );
         view.renderFraming(state);
@@ -355,13 +384,21 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         }
 
         if (state.mode() != CaptureMode.MACRO && lens != state.lens()) {
-            boolean wasAux = state.lens() != LensRole.MAIN;
+            LensRole prevLens = state.lens();
+            boolean wasAux = prevLens != LensRole.MAIN;
             boolean aux = lens != LensRole.MAIN;
             state.setLens(lens);
             CameraProfile target = cameras.profileFor(lens);
+            int standbySlot = target != null ? camera.getStandbyGlSlot(target.cameraId) : -1;
             if (gl != null) {
-                gl.beginLensTransition(globalZoom, wasAux);
-                gl.setAuxLensZoomState(aux, state.zoomPlan().baseZoom(lens));
+                if (standbySlot >= 0) {
+                    gl.switchActiveSlot(standbySlot, globalZoom,
+                            wasAux, state.zoomPlan().baseZoom(prevLens),
+                            aux, state.zoomPlan().baseZoom(lens));
+                } else {
+                    gl.beginLensTransition(globalZoom, wasAux);
+                    gl.setAuxLensZoomState(aux, state.zoomPlan().baseZoom(lens));
+                }
             }
             // Keep auxiliary (and 4K main) lenses at 1.0x so the GPU zooms without ISP stutter
             camera.swapLens(target, (aux || gpuMain) ? 1.0f : lensZoomRatio);
@@ -376,7 +413,9 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
     @Override
     public void onCameraOpened(CameraProfile profile, Size previewSize) {
         if (gl != null) {
-            gl.updateCameraGeometry(
+            int slot = camera != null ? camera.getActiveGlSlot() : 0;
+            gl.ensureActiveSlot(slot);
+            gl.updateSlotGeometry(slot,
                     previewSize.getWidth(),
                     previewSize.getHeight(),
                     profile.lensFacing == CameraCharacteristics.LENS_FACING_FRONT);
@@ -384,6 +423,33 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         mainHandler.post(() -> {
             view.pro().configureFromProfile(profile);
             listener.onCameraReconfigured();
+        });
+    }
+
+    @Override
+    public void onSecondaryCameraOpened(CameraProfile profile, Size previewSize, int glSlot) {
+        if (gl != null && previewSize != null) {
+            gl.updateSlotGeometry(glSlot, previewSize.getWidth(), previewSize.getHeight(), false);
+        }
+    }
+
+    @Override
+    public void onDualLensStateChanged(boolean active, String standbyCameraId, String failureReason) {
+        if (active) {
+            health.setDualLensStatus(CameraHealthStore.DUAL_PASSED);
+        }
+        mainHandler.post(() -> zoom.setInstantUwSwapReady(active));
+    }
+
+    @Override
+    public void onInstantSwapCompleted(CameraProfile profile, int glSlot, Size previewSize, float appliedLocalZoom) {
+        if (gl != null && profile != null) {
+            gl.setAppliedIspGlobalZoom(appliedLocalZoom * baseZoomOf(profile));
+        }
+        mainHandler.post(() -> {
+            if (profile != null) view.pro().configureFromProfile(profile);
+            listener.onCameraReconfigured();
+            zoom.notifyLensSwapSettled();
         });
     }
 

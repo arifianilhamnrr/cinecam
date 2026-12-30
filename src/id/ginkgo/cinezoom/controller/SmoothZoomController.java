@@ -35,6 +35,7 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
 
     private float presetStiffness = 165.0f; // Smooth iPhone-like progressive preset ramp (0.6->0.7->0.8->0.9->1.0)
     private boolean userDragging = false;
+    private boolean instantUwSwapReady = false;
     private boolean awaitingUwSwap = false;
     private long uwSwapHoldStartMs = 0L;
     private long lastFrameNs = 0L;
@@ -42,6 +43,14 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
 
     public SmoothZoomController(Listener listener) {
         this.listener = listener;
+    }
+
+    /** When true, the companion lens is already streaming live so 1x -> 0.6x never pauses to wait. */
+    public void setInstantUwSwapReady(boolean ready) {
+        this.instantUwSwapReady = ready;
+        if (ready) {
+            this.awaitingUwSwap = false;
+        }
     }
 
     public void notifyLensSwapSettled() {
@@ -219,8 +228,9 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
         LensRole previous = activeLens;
         LensRole lens = selectLens(gZoom);
         if (previous != LensRole.ULTRAWIDE && lens == LensRole.ULTRAWIDE && !lockedToSingleLens
+                && !instantUwSwapReady
                 && getTargetGlobalZoom() < 0.94f) {
-            // Crossing 1.0x -> Ultrawide: snap handoff point to 0.95x and wait for live UW frame
+            // Crossing 1.0x -> Ultrawide (single-camera mode): snap handoff point to 0.95x and wait for live UW frame
             // so the 1x frame never shrinks down; once UW arrives, it glides 0.95 -> 0.9 -> 0.8 -> 0.7 -> 0.6!
             gZoom = Math.max(plan.ultrawideZoom, 0.95f);
             currentLogZoom = Math.log(gZoom);

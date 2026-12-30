@@ -42,6 +42,7 @@ public class SettingsGlassSheet extends FrameLayout {
         void onLevelerToggled(boolean enabled);
         void onWatermarkToggled(boolean enabled);
         void onMirrorFrontToggled(boolean enabled);
+        void onDualLensToggled(boolean enabled);
         void onRawPhotoToggled(boolean enabled);
         void onHighRes48Toggled(boolean enabled);
         void onCrashLogRequested();
@@ -299,6 +300,13 @@ public class SettingsGlassSheet extends FrameLayout {
                 "Transisi halus antar lensa dalam 1 file MP4 (OFF = kunci 1 lensa)",
                 settings.isAutoSwitchLensWhileRecording(),
                 checked -> settings.setAutoSwitchLensWhileRecording(checked), true);
+        addSwitchRow(vidGroup, "Dual-Lens Instan (0.6x ↔ 1x)",
+                "Nyalakan Utama & Ultrawide bersamaan agar pindah lensa tanpa jeda (fallback otomatis jika ditolak HAL)",
+                settings.isDualLensSmoothEnabled(),
+                checked -> {
+                    settings.setDualLensSmoothEnabled(checked);
+                    if (callbacks != null) callbacks.onDualLensToggled(checked);
+                }, true);
         addSwitchRow(vidGroup, "Codec Video HEVC (H.265)",
                 "File lebih hemat ruang (OFF = H.264 paling kompatibel)",
                 settings.getVideoCodec() == AppSettings.CODEC_HEVC,
