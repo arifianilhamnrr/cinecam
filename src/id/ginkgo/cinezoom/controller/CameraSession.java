@@ -467,6 +467,12 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         });
     }
 
+    @Override
+    public void onFrameIspZoomDelivered(CameraProfile profile, long sensorTimestampNs, float actualLocalZoom) {
+        if (gl == null || profile == null) return;
+        gl.recordFrameIspZoom(sensorTimestampNs, actualLocalZoom * baseZoomOf(profile));
+    }
+
     private float baseZoomOf(CameraProfile profile) {
         DeviceCameras cameras = state.cameras();
         if (cameras == null || profile == null) return 1.0f;

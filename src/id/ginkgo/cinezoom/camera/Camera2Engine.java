@@ -90,6 +90,8 @@ public class Camera2Engine {
         default void onDualLensStateChanged(boolean active, String standbyCameraId, String failureReason) {}
         /** Called after an instant 0ms pointer swap between two concurrently streaming lenses. */
         default void onInstantSwapCompleted(CameraProfile profile, int glSlot, Size previewSize, float appliedLocalZoom) {}
+        /** Called with the exact SENSOR_TIMESTAMP and applied local zoom of a completed frame. */
+        default void onFrameIspZoomDelivered(CameraProfile profile, long sensorTimestampNs, float actualLocalZoom) {}
     }
 
     private static final class StandbySlot {
@@ -1702,6 +1704,12 @@ public class Camera2Engine {
 
     private final CameraCaptureSession.CaptureCallback repeatingCallback = new CameraCaptureSession.CaptureCallback() {
         @Override
+        public void onCaptureStarted(CameraCaptureSession session, CaptureRequest request, long timestamp, long frameNumber) {
+            if (session != captureSession || callback == null || activeProfile == null || timestamp <= 0L) return;
+            callback.onFrameIspZoomDelivered(activeProfile, timestamp, readRequestZoom(request));
+        }
+
+        @Override
         public void onCaptureProgressed(CameraCaptureSession session, CaptureRequest request, CaptureResult partialResult) {
             if (session != captureSession) return;
             processPrecaptureResult(partialResult);
@@ -1732,6 +1740,13 @@ public class Camera2Engine {
                         Math.max(1f, clampZoomForProfile(activeProfile, currentZoomRatio)));
             }
 
+            if (callback != null && activeProfile != null) {
+                Long ts = result.get(CaptureResult.SENSOR_TIMESTAMP);
+                if (ts != null && ts > 0L) {
+                    callback.onFrameIspZoomDelivered(activeProfile, ts, readResultZoom(result));
+                }
+            }
+
             if (expectingFirstFrame) {
                 expectingFirstFrame = false;
                 if (callback != null && activeProfile != null) {
@@ -1744,6 +1759,34 @@ public class Camera2Engine {
             }
         }
     };
+
+    private float readRequestZoom(CaptureRequest request) {
+        if (request == null) return 1.0f;
+        Float zr = request.get(CaptureRequest.CONTROL_ZOOM_RATIO);
+        if (zr != null && zr >= 0.4f) return zr;
+        if (activeChars != null) {
+            Rect active = activeChars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+            Rect crop = request.get(CaptureRequest.SCALER_CROP_REGION);
+            if (active != null && crop != null && crop.width() > 0) {
+                return Math.max(0.4f, active.width() / (float) crop.width());
+            }
+        }
+        return 1.0f;
+    }
+
+    private float readResultZoom(TotalCaptureResult result) {
+        if (result == null) return 1.0f;
+        Float zr = result.get(CaptureResult.CONTROL_ZOOM_RATIO);
+        if (zr != null && zr >= 0.4f) return zr;
+        if (activeChars != null) {
+            Rect active = activeChars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+            Rect crop = result.get(CaptureResult.SCALER_CROP_REGION);
+            if (active != null && crop != null && crop.width() > 0) {
+                return Math.max(0.4f, active.width() / (float) crop.width());
+            }
+        }
+        return 1.0f;
+    }
 
     private void dispatchFaceTracking(TotalCaptureResult result) {
         Face[] faces = result.get(CaptureResult.STATISTICS_FACES);

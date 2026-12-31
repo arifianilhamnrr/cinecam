@@ -500,6 +500,16 @@ public class GlVideoEngine {
     private volatile boolean gpuZoomForMain = false;
     private volatile float auxLensBaseZoom = 0.6f;
 
+    // Timestamp-matched per-frame ISP zoom ring buffer (bridges Camera2 pipeline lag on Main cleanly!)
+    private static final int ISP_ZOOM_RING = 24;
+    private final Object ispZoomLock = new Object();
+    private final long[] ispZoomTs = new long[ISP_ZOOM_RING];
+    private final float[] ispZoomVal = new float[ISP_ZOOM_RING];
+    private int ispZoomWriteIdx = 0;
+    private volatile float latestDeliveredIspZoom = 1.0f;
+    private volatile float currentFrameIspZoom = 1.0f;
+    private long currentFrameTs = 0L;
+
     // Focus peaking, Leica real-time color grading, 3D Cinema LUT & iOS 27 Liquid Glass transparency slider
     private volatile boolean focusPeakingActive = false;
     private volatile int leicaFilterMode = 0;
@@ -581,7 +591,7 @@ public class GlVideoEngine {
     private long recordingStartNs = 0L;
     private long lastEncoderWallNs = 0L;
     private long lastEncoderPtsNs = -1L;
-    private long lastPreviewRenderNs = 0L;
+    private volatile long lastPreviewRenderNs = 0L;
     private int targetEncoderFps = 30;
     private int timeLapseStride = 1;       // >1 for Time-Lapse (capture 1 of every N frames)
     private int timeLapseFrameCounter = 0;
@@ -593,6 +603,16 @@ public class GlVideoEngine {
     private int slowMoIncomingCounter = 0;
     private boolean encoderRotateLandscape90 = false;
     private boolean bridgeTickerRunning = false;
+    private volatile boolean zoomPreviewPending = false;
+
+    private final Runnable zoomPreviewTickRunnable = new Runnable() {
+        @Override
+        public void run() {
+            zoomPreviewPending = false;
+            if (!hasFrame || eglCore == null || previewEglSurface == null) return;
+            renderPreviewOnly(System.nanoTime());
+        }
+    };
 
     private final Runnable bridgeTickRunnable = new Runnable() {
         @Override
@@ -600,7 +620,7 @@ public class GlVideoEngine {
             if (!bridgeTickerRunning) return;
             if (waitingForNewLensFrame) {
                 renderAllOutputs(System.nanoTime());
-                glHandler.postDelayed(this, 33L);
+                glHandler.postDelayed(this, 16L);
             } else {
                 bridgeTickerRunning = false;
             }
@@ -859,12 +879,99 @@ public class GlVideoEngine {
         onEncoderFrameRendered = null;
     }
 
+    private void scheduleZoomPreviewRedraw() {
+        Handler h = glHandler;
+        if (h == null || zoomPreviewPending) return;
+        zoomPreviewPending = true;
+        long nowNs = System.nanoTime();
+        long elapsedNs = nowNs - lastPreviewRenderNs;
+        long delayMs = (elapsedNs >= 12_000_000L) ? 0L : Math.max(1L, (14_000_000L - elapsedNs) / 1_000_000L);
+        if (delayMs == 0L) {
+            h.post(zoomPreviewTickRunnable);
+        } else {
+            h.postDelayed(zoomPreviewTickRunnable, delayMs);
+        }
+    }
+
     public void setLiveGlobalZoom(float globalZoom) {
-        this.liveGlobalZoom = Math.max(0.4f, globalZoom);
+        float clamped = Math.max(0.4f, globalZoom);
+        float prev = this.liveGlobalZoom;
+        this.liveGlobalZoom = clamped;
+        if (Math.abs(clamped - prev) > 0.0005f) {
+            scheduleZoomPreviewRedraw();
+        }
     }
 
     public void setAppliedIspGlobalZoom(float appliedGlobalZoom) {
         this.appliedIspGlobalZoom = Math.max(0.4f, appliedGlobalZoom);
+    }
+
+    /** Records the exact global ISP zoom for a specific Camera2 SENSOR_TIMESTAMP. */
+    public void recordFrameIspZoom(long sensorTimestampNs, float globalIspZoom) {
+        float safe = Math.max(0.4f, globalIspZoom);
+        boolean matchesCurrent = false;
+        synchronized (ispZoomLock) {
+            int existing = -1;
+            if (sensorTimestampNs > 0L) {
+                for (int i = 0; i < ISP_ZOOM_RING; i++) {
+                    if (ispZoomTs[i] == sensorTimestampNs) {
+                        existing = i;
+                        break;
+                    }
+                }
+            }
+            if (existing >= 0) {
+                ispZoomVal[existing] = safe;
+            } else {
+                ispZoomTs[ispZoomWriteIdx] = sensorTimestampNs;
+                ispZoomVal[ispZoomWriteIdx] = safe;
+                ispZoomWriteIdx = (ispZoomWriteIdx + 1) % ISP_ZOOM_RING;
+            }
+            latestDeliveredIspZoom = safe;
+            if (sensorTimestampNs > 0L && sensorTimestampNs == currentFrameTs
+                    && Math.abs(currentFrameIspZoom - safe) > 0.004f) {
+                currentFrameIspZoom = safe;
+                matchesCurrent = true;
+            }
+        }
+        if (matchesCurrent) {
+            scheduleZoomPreviewRedraw();
+        }
+    }
+
+    private float lookupFrameIspZoom(long tsNs) {
+        synchronized (ispZoomLock) {
+            if (tsNs > 0L) {
+                long bestDiff = 5_000_000L; // 5ms tolerance
+                float bestVal = -1f;
+                for (int i = 0; i < ISP_ZOOM_RING; i++) {
+                    long t = ispZoomTs[i];
+                    if (t <= 0L) continue;
+                    long diff = Math.abs(t - tsNs);
+                    if (diff == 0L) {
+                        return ispZoomVal[i];
+                    }
+                    if (diff < bestDiff) {
+                        bestDiff = diff;
+                        bestVal = ispZoomVal[i];
+                    }
+                }
+                if (bestVal > 0f) return bestVal;
+            }
+            return latestDeliveredIspZoom;
+        }
+    }
+
+    private void resetIspZoomHistory(float seedGlobalZoom) {
+        float safe = Math.max(0.4f, seedGlobalZoom);
+        synchronized (ispZoomLock) {
+            for (int i = 0; i < ISP_ZOOM_RING; i++) {
+                ispZoomTs[i] = 0L;
+            }
+            currentFrameTs = 0L;
+            latestDeliveredIspZoom = safe;
+            currentFrameIspZoom = safe;
+        }
     }
 
     /**
@@ -954,6 +1061,8 @@ public class GlVideoEngine {
             auxLensActive = toAux;
             auxLensBaseZoom = safeToBase;
             resetSegmenter = true;
+            // Standby lens always streams at native 1.0x local zoom before promotion
+            resetIspZoomHistory(toAux ? safeToBase : 1.0f);
 
             frozenBaseGlobalZoom = Math.max(0.4f, currentGlobalZoom);
             frozenSourceScale = fromAux
@@ -1006,6 +1115,7 @@ public class GlVideoEngine {
             slotHasFrame[1 - target] = false;
             hasFrame = slotHasFrame[target];
             liveCrossfade = false;
+            resetIspZoomHistory(appliedIspGlobalZoom);
         });
     }
 
@@ -1171,6 +1281,10 @@ public class GlVideoEngine {
         }
         hasFrame = true;
         long timestampNs = st.getTimestamp();
+        synchronized (ispZoomLock) {
+            currentFrameTs = timestampNs;
+            currentFrameIspZoom = lookupFrameIspZoom(timestampNs);
+        }
         // Drawn with the last frame and finished by now, so reading does not hold anything up
         readSceneSample();
         readFrameForTap();
@@ -1702,6 +1816,44 @@ public class GlVideoEngine {
                 GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, lutUploadBuf);
     }
 
+    /** Lightweight preview-only redraw at 60fps during zoom/crossfade without touching encoder or segmentation. */
+    private void renderPreviewOnly(long nowNs) {
+        if (!hasFrame || eglCore == null || previewEglSurface == null) return;
+        uploadPendingLutIfNeeded();
+
+        float frozenMix = computeFrozenMix();
+        if (liveCrossfade && frozenMix > 0.001f && slotHasFrame[outgoingSlot]) {
+            captureSlotFrameToFbo(outgoingSlot, fboFrozenId, FROZEN_W, FROZEN_H, identityMatrix);
+        }
+        GlassShape[] activeGlass = glassShapes;
+        boolean needGlass = (activeGlass != null && activeGlass.length > 0);
+        int pw = activePreviewW();
+        int ph = activePreviewH();
+
+        lastPreviewRenderNs = nowNs;
+        eglCore.makeCurrent(previewEglSurface);
+        GLES20.glViewport(0, 0, previewW, previewH);
+        GLES20.glClearColor(0f, 0f, 0f, 1f);
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+
+        int glX = (vpW > 0 && vpH > 0) ? vpLeft : 0;
+        int glY = (vpW > 0 && vpH > 0) ? Math.max(0, previewH - (vpTop + vpH)) : 0;
+        GLES20.glViewport(glX, glY, pw, ph);
+        buildMatrices(pw, ph, frontMirrored && frontPreviewMirror, false);
+        drawMainPass(frozenMix, focusPeakingActive, pw, ph, true, false, true);
+
+        if (needGlass) {
+            GLES20.glViewport(0, 0, previewW, previewH);
+            drawLiquidGlassPass(activeGlass);
+        }
+        eglCore.swapBuffers(previewEglSurface);
+
+        if (crossfading && !waitingForNewLensFrame && !zoomPreviewPending && glHandler != null) {
+            zoomPreviewPending = true;
+            glHandler.postDelayed(zoomPreviewTickRunnable, 16L);
+        }
+    }
+
     private void renderAllOutputs(long nowNs) {
         if (!hasFrame || eglCore == null) return;
         uploadPendingLutIfNeeded();
@@ -1852,7 +2004,9 @@ public class GlVideoEngine {
      *   while Camera2 UW stays at native 1.0x -> smooth gradual 0.6 -> 0.7 -> 0.8 -> 0.9 -> 1.0.
      * - In 4K UHD video mode (gpuZoomForMain): drive exact 60fps floating-point GPU zoom (1.0x..8.0x)
      *   on the full 3840x2160 OES stream while keeping SD665 4K ISP steady at 1.0x -> zero stutter/twitch!
-     * - On 1080p / Photo Main/Front: keep at 1.0x so native Camera2 CONTROL_ZOOM_RATIO handles ISP zoom cleanly.
+     * - On 1080p / Photo Main: hybrid GPU bridge (liveGlobalZoom / currentFrameIspZoom) so preview and
+     *   recording never pause at 1.0x waiting for Camera2 ISP zoom latency, then settle cleanly back
+     *   to 1.0x (native ISP sharpness) once the exact SENSOR_TIMESTAMP frame catches up.
      */
     private float computeLiveMicroZoomScale() {
         if (auxLensActive) {
@@ -1861,7 +2015,14 @@ public class GlVideoEngine {
         if (gpuZoomForMain) {
             return Math.max(1.0f, Math.min(8.0f, liveGlobalZoom));
         }
-        return 1.0f;
+        if (frontMirrored) {
+            return 1.0f;
+        }
+        float bridge = liveGlobalZoom / Math.max(0.4f, currentFrameIspZoom);
+        if (Math.abs(bridge - 1.0f) < 0.006f) {
+            return 1.0f;
+        }
+        return Math.max(1.0f, Math.min(3.0f, bridge));
     }
 
     private void buildMatrices(int outW, int outH, boolean mirrorX, boolean rotateLandscape90) {
@@ -1871,11 +2032,9 @@ public class GlVideoEngine {
         int fBufH = (waitingForNewLensFrame || crossfading) ? outgoingBufH : cameraBufH;
         if (liveCrossfade && crossfading) {
             if (outgoingWasAux) {
-                // Match outgoing Ultrawide FOV to what Main is actually showing (prevents 0.6x -> 2x double-image jump)
-                float matchZoom = gpuZoomForMain
-                        ? liveGlobalZoom
-                        : Math.max(1.0f, Math.min(liveGlobalZoom, Math.max(1.0f, appliedIspGlobalZoom)));
-                frozenScale = Math.max(1.0f, Math.min(2.6f, matchZoom / Math.max(0.4f, outgoingBaseZoom)));
+                // Live Main tracks liveGlobalZoom immediately via hybrid GPU bridge,
+                // so outgoing Ultrawide scales to the exact same liveGlobalZoom FOV!
+                frozenScale = Math.max(1.0f, Math.min(3.5f, liveGlobalZoom / Math.max(0.4f, outgoingBaseZoom)));
             } else if (outgoingGpuMain) {
                 frozenScale = Math.max(0.95f, Math.min(8.0f, liveGlobalZoom));
             } else {
@@ -1884,9 +2043,10 @@ public class GlVideoEngine {
             }
         } else if ((waitingForNewLensFrame || crossfading) && frozenBaseGlobalZoom > 0.4f) {
             float rawFrozen = frozenSourceScale * (liveGlobalZoom / frozenBaseGlobalZoom);
-            // Never shrink the frozen 1x Main frame down tiny before UW arrives, and don't blow up frozen UW pixels!
+            // Never shrink the frozen 1x Main frame down tiny before UW arrives,
+            // and allow frozen UW to glide smoothly past 1x -> 2x without halting at 1.32x!
             float minFrozen = (frozenSourceScale <= 1.02f) ? 0.94f : 0.60f;
-            float maxFrozen = (frozenSourceScale > 1.02f) ? 2.20f : 4.0f;
+            float maxFrozen = (frozenSourceScale > 1.02f) ? 3.60f : 4.0f;
             frozenScale = Math.max(minFrozen, Math.min(maxFrozen, rawFrozen));
         }
         buildSingleMatrix(frozenMatrix, outW, outH, fBufW, fBufH, mirrorX, frozenScale, rotateLandscape90);
