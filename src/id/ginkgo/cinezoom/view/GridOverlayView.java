@@ -8,11 +8,13 @@ import android.os.SystemClock;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
 
+import android.graphics.RectF;
 import id.ginkgo.cinezoom.model.AppSettings;
+import id.ginkgo.cinezoom.model.PreviewFrame;
 
 /**
  * Viewfinder Grid 3x3 + Auto-Hiding Horizon Waterpass Leveler (hides 1s after holding straight,
- * reappears immediately on tilt, follows Portrait & Landscape) + Photo/Portrait live aspect framing.
+ * reappears immediately on tilt, follows Portrait & Landscape) + Live 16:9 / 4:3 / 1:1 aspect framing.
  */
 public class GridOverlayView extends View {
     private static final long LEVEL_HOLD_HIDE_MS = 1000L;
@@ -34,8 +36,8 @@ public class GridOverlayView extends View {
     private long levelAlignedSinceMs = 0L;
     private float levelAlpha = 1f;
 
-    private boolean photoFramingActive = false;
-    private int photoAspectMode = AppSettings.ASPECT_4_3;
+    private boolean photoFramingActive = true;
+    private int photoAspectMode = AppSettings.ASPECT_16_9;
     private float safeTopPx = 0f;
     private float safeBotPx = 0f;
 
@@ -53,7 +55,7 @@ public class GridOverlayView extends View {
         levelPaint.setStrokeCap(Paint.Cap.ROUND);
 
         maskPaint.setColor(0x88000000);
-        frameLinePaint.setColor(0x33FFFFFF);
+        frameLinePaint.setColor(0x28FFFFFF);
         frameLinePaint.setStrokeWidth(dp(0.8f));
     }
 
@@ -87,6 +89,13 @@ public class GridOverlayView extends View {
             this.safeBotPx = botPx;
             if (photoFramingActive) invalidate();
         }
+    }
+
+    /** Exact WYSIWYG camera frame rectangle inside this view (shared by GL viewport, grid, focus, and QR). */
+    public RectF getFrameRect() {
+        float[] r = PreviewFrame.compute(getWidth(), getHeight(), photoFramingActive, photoAspectMode,
+                safeTopPx, safeBotPx, getResources().getDisplayMetrics().density);
+        return new RectF(r[0], r[1], r[2], r[3]);
     }
 
     /** Sets device UI orientation in degrees (0=portrait, 90/-90=landscape, 180=upside-down) so leveler follows landscape! */
@@ -148,30 +157,17 @@ public class GridOverlayView extends View {
         int h = getHeight();
         if (w <= 0 || h <= 0) return;
 
-        float frameTop = 0f;
-        float frameBot = h;
+        float[] rect = PreviewFrame.compute(w, h, photoFramingActive, photoAspectMode,
+                safeTopPx, safeBotPx, getResources().getDisplayMetrics().density);
+        float frameTop = rect[1];
+        float frameBot = rect[3];
 
-        // Live aspect ratio framing bars in Photo / Portrait modes (4:3 or 1:1)
-        if (photoFramingActive && photoAspectMode != AppSettings.ASPECT_16_9) {
-            float desiredH = (photoAspectMode == AppSettings.ASPECT_1_1) ? (float) w : (w * 4f / 3f);
-            if (desiredH < h - dp(20f)) {
-                float topLimit = (safeTopPx > 0f) ? (safeTopPx + dp(4f)) : dp(78f);
-                float botLimit = (safeBotPx > dp(100f)) ? (safeBotPx - dp(8f)) : (h - dp(224f));
-                float availH = botLimit - topLimit;
-                if (availH >= desiredH) {
-                    // Center cleanly inside the exact clear space between top bar and zoom pill!
-                    frameTop = topLimit + (availH - desiredH) * 0.5f;
-                    frameBot = frameTop + desiredH;
-                } else {
-                    // Always keep bottom edge cleanly ABOVE the 0.6/1x/2x zoom buttons!
-                    frameBot = Math.min(h, botLimit);
-                    frameTop = Math.max(0f, frameBot - desiredH);
-                }
-                canvas.drawRect(0f, 0f, w, frameTop, maskPaint);
-                canvas.drawRect(0f, frameBot, w, h, maskPaint);
-                canvas.drawLine(0f, frameTop, w, frameTop, frameLinePaint);
-                canvas.drawLine(0f, frameBot, w, frameBot, frameLinePaint);
-            }
+        // Subtle hairline borders along the exact edges of the WYSIWYG camera frame (GL draws pure black outside)
+        if (frameTop > 1f) {
+            canvas.drawLine(0f, frameTop, w, frameTop, frameLinePaint);
+        }
+        if (frameBot < h - 1f) {
+            canvas.drawLine(0f, frameBot, w, frameBot, frameLinePaint);
         }
 
         if (showGrid) {

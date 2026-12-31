@@ -68,6 +68,8 @@ public class PhotoPostProcessor {
         public float equivalentFocalMm = 0f;
         public boolean isFront = false;
         public boolean flipFront = false;
+        public boolean isUltrawide = false;
+        public float[] auxColorGain = null;
         /** Spend more time on a better portrait blur. */
         public boolean finishing = false;
         /** Take several frames and merge them for more detail and less noise. */
@@ -116,6 +118,8 @@ public class PhotoPostProcessor {
             m.equivalentFocalMm = this.equivalentFocalMm;
             m.isFront = this.isFront;
             m.flipFront = this.flipFront;
+            m.isUltrawide = this.isUltrawide;
+            m.auxColorGain = this.auxColorGain != null ? this.auxColorGain.clone() : null;
             m.finishing = this.finishing;
             m.multiFrame = this.multiFrame;
             m.watermarkStyle = this.watermarkStyle;
@@ -160,6 +164,7 @@ public class PhotoPostProcessor {
         boolean needsDigitalZoom = meta.digitalCropZoom > 1.02f;
         boolean hasLut = meta.composedLutRgba != null && meta.composedLutRgba.length >= LutManager.ATLAS_BYTES;
         boolean needsProcessing = burst
+                || meta.isUltrawide
                 || meta.portraitBokeh
                 || meta.doubleExposure != null
                 || meta.leicaFilter != AppSettings.LEICA_OFF
@@ -224,6 +229,11 @@ public class PhotoPostProcessor {
                     work.recycle();
                     work = cropped;
                 }
+            }
+
+            // 0c. Ultrawide software detail recovery + Main-matched color/contrast grading
+            if (meta.isUltrawide) {
+                applyUltrawideEnhance(work, meta.auxColorGain);
             }
 
             // 1. Portrait Mode Optical Bokeh (real PersonSegmenter — zero blur when empty!)
@@ -882,6 +892,86 @@ public class PhotoPostProcessor {
             }
         }
         bmp.setPixels(src, 0, w, 0, 0, w, h);
+    }
+
+    /**
+     * Software detail recovery (noise-cored luminance unsharp mask) + Main-matched color/contrast
+     * grading for soft 8MP Ultrawide stills. Uses a 3-row sliding window (~40KB RAM, zero OOM risk).
+     */
+    private static void applyUltrawideEnhance(Bitmap bmp, float[] gain) {
+        if (bmp == null || !bmp.isMutable()) return;
+        int w = bmp.getWidth();
+        int h = bmp.getHeight();
+        if (w < 4 || h < 4) return;
+
+        float gR = (gain != null && gain.length >= 3) ? gain[0] : 1.03f;
+        float gG = (gain != null && gain.length >= 3) ? gain[1] : 0.995f;
+        float gB = (gain != null && gain.length >= 3) ? gain[2] : 0.96f;
+
+        int[] prevRow = new int[w];
+        int[] curRow = new int[w];
+        int[] nextRow = new int[w];
+        int[] outRow = new int[w];
+
+        bmp.getPixels(curRow, 0, w, 0, 0, w, 1);
+        System.arraycopy(curRow, 0, prevRow, 0, w);
+
+        for (int y = 0; y < h; y++) {
+            if (y + 1 < h) {
+                bmp.getPixels(nextRow, 0, w, 0, y + 1, w, 1);
+            } else {
+                System.arraycopy(curRow, 0, nextRow, 0, w);
+            }
+
+            for (int x = 0; x < w; x++) {
+                int p = curRow[x];
+                int r = (p >> 16) & 0xFF;
+                int g = (p >> 8) & 0xFF;
+                int b = p & 0xFF;
+
+                int pL = curRow[x > 0 ? x - 1 : 0];
+                int pR = curRow[x + 1 < w ? x + 1 : w - 1];
+                int pU = prevRow[x];
+                int pD = nextRow[x];
+
+                // Luminance high-pass (0..255) with noise coring (< 3) and halo clamp (±30)
+                float lC = 0.299f * r + 0.587f * g + 0.114f * b;
+                float lAvg = 0.25f * (
+                        (0.299f * ((pL >> 16) & 0xFF) + 0.587f * ((pL >> 8) & 0xFF) + 0.114f * (pL & 0xFF))
+                        + (0.299f * ((pR >> 16) & 0xFF) + 0.587f * ((pR >> 8) & 0xFF) + 0.114f * (pR & 0xFF))
+                        + (0.299f * ((pU >> 16) & 0xFF) + 0.587f * ((pU >> 8) & 0xFF) + 0.114f * (pU & 0xFF))
+                        + (0.299f * ((pD >> 16) & 0xFF) + 0.587f * ((pD >> 8) & 0xFF) + 0.114f * (pD & 0xFF))
+                );
+                float hp = lC - lAvg;
+                float absHp = Math.abs(hp);
+                float boost = 0f;
+                if (absHp > 2.5f) {
+                    float sig = (absHp - 2.5f) * (hp >= 0f ? 1f : -1f);
+                    boost = Math.max(-30f, Math.min(30f, sig * 0.62f));
+                }
+
+                // Match GL matchAuxColor: RGB gain + gentle saturation (1.07) & contrast (1.05)
+                float fr = Math.max(0f, Math.min(255f, (r + boost) * gR));
+                float fg = Math.max(0f, Math.min(255f, (g + boost) * gG));
+                float fb = Math.max(0f, Math.min(255f, (b + boost) * gB));
+                float l = 0.299f * fr + 0.587f * fg + 0.114f * fb;
+                fr = ((l + (fr - l) * 1.07f) - 127.5f) * 1.05f + 127.5f;
+                fg = ((l + (fg - l) * 1.07f) - 127.5f) * 1.05f + 127.5f;
+                fb = ((l + (fb - l) * 1.07f) - 127.5f) * 1.05f + 127.5f;
+
+                int ir = Math.max(0, Math.min(255, Math.round(fr)));
+                int ig = Math.max(0, Math.min(255, Math.round(fg)));
+                int ib = Math.max(0, Math.min(255, Math.round(fb)));
+                outRow[x] = (p & 0xFF000000) | (ir << 16) | (ig << 8) | ib;
+            }
+            bmp.setPixels(outRow, 0, w, 0, y, w, 1);
+
+            // Rotate row buffers without allocating
+            int[] tmp = prevRow;
+            prevRow = curRow;
+            curRow = nextRow;
+            nextRow = tmp;
+        }
     }
 
     public static String getFilterShortLabel(int filter) {

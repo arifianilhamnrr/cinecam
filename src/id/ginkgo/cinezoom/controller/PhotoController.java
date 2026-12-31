@@ -187,6 +187,12 @@ public final class PhotoController {
             float base = state.zoomPlan().baseZoom(lens);
             float zoom = session.zoom().getCurrentGlobalZoom();
             meta.digitalCropZoom = Math.max(1.0f, zoom / Math.max(0.4f, base));
+            if (lens == LensRole.ULTRAWIDE) {
+                meta.isUltrawide = true;
+                meta.auxColorGain = session.gl() != null
+                        ? session.gl().getAuxColorGain()
+                        : new float[]{1.03f, 0.995f, 0.96f};
+            }
         }
         meta.portraitBokeh = state.mode() == id.ginkgo.cinezoom.model.CaptureMode.PORTRAIT;
         meta.portraitFStop = settings.getCinematicFStop();

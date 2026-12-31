@@ -898,5 +898,15 @@ public final class LogicTests {
         check("tested dual-lens reported", CapabilityReport.describe(cams, "Redmi Note 8", 1, false).contains("Didukung HAL (teruji)"));
         check("rejected dual-lens reported", CapabilityReport.describe(cams, "Redmi Note 8", 2, false).contains("Ditolak HAL"));
         check("hal advertised dual-lens reported", CapabilityReport.describe(cams, "Redmi Note 8", 0, false).contains("Dilaporkan HAL"));
+
+        // WYSIWYG 16:9 / 4:3 / 1:1 preview frame on Redmi Note 8 (1080x2340, density 2.75)
+        float[] r16 = PreviewFrame.compute(1080, 2340, true, AppSettings.ASPECT_16_9, 210f, 1750f, 2.75f);
+        check("16:9 preview is 1080x1920 centered", near(r16[1], 210f) && near(r16[3] - r16[1], 1920f));
+        float[] r43 = PreviewFrame.compute(1080, 2340, true, AppSettings.ASPECT_4_3, 210f, 1750f, 2.75f);
+        check("4:3 preview is 1080x1440 above zoom pill", near(r43[3] - r43[1], 1440f) && r43[3] <= 1750f);
+        float[] r11 = PreviewFrame.compute(1080, 2340, true, AppSettings.ASPECT_1_1, 210f, 1750f, 2.75f);
+        check("1:1 preview is 1080x1080 centered", near(r11[3] - r11[1], 1080f) && r11[1] >= 210f && r11[3] <= 1750f);
+        float[] rFull = PreviewFrame.compute(1080, 2340, false, AppSettings.ASPECT_16_9, 210f, 1750f, 2.75f);
+        check("unframed mode fills screen", near(rFull[1], 0f) && near(rFull[3], 2340f));
     }
 }

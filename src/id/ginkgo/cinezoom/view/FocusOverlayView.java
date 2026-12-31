@@ -104,6 +104,7 @@ public class FocusOverlayView extends View {
     }
 
     private float uiRotDeg = 0f;
+    private final android.graphics.RectF frameRect = new android.graphics.RectF();
 
     /** Device orientation (same value used for rotated icons) so the EV slider follows landscape. */
     public void setUiRotationDegrees(float deg) {
@@ -111,13 +112,25 @@ public class FocusOverlayView extends View {
         invalidate();
     }
 
+    /** Active WYSIWYG preview frame inside this view so face brackets align 1:1 with the picture. */
+    public void setPreviewFrameRect(android.graphics.RectF rect) {
+        if (rect != null && rect.width() > 0f && rect.height() > 0f) {
+            frameRect.set(rect);
+            if (showFaceBracket) invalidate();
+        }
+    }
+
     @Override
     protected void onDraw(Canvas canvas) {
         if (showFaceBracket && getWidth() > 0 && getHeight() > 0) {
-            float cx = faceNormX * getWidth();
-            float cy = faceNormY * getHeight();
-            float hw = Math.max(dp(30f), faceNormW * getWidth() * 0.55f);
-            float hh = Math.max(dp(36f), faceNormH * getHeight() * 0.55f);
+            float fl = frameRect.width() > 0f ? frameRect.left : 0f;
+            float ft = frameRect.height() > 0f ? frameRect.top : 0f;
+            float fw = frameRect.width() > 0f ? frameRect.width() : getWidth();
+            float fh = frameRect.height() > 0f ? frameRect.height() : getHeight();
+            float cx = fl + faceNormX * fw;
+            float cy = ft + faceNormY * fh;
+            float hw = Math.max(dp(30f), faceNormW * fw * 0.55f);
+            float hh = Math.max(dp(36f), faceNormH * fh * 0.55f);
             float c = dp(12f);
             float l = cx - hw, r = cx + hw, t = cy - hh, b = cy + hh;
             // Clean iOS Cinematic corner brackets

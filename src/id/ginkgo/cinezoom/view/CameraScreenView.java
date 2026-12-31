@@ -45,12 +45,19 @@ public final class CameraScreenView extends FrameLayout {
     private GlassDialog dialog;
     private final GlassSync glassSync;
     private GlassSink glassSink;
+    private FrameSink frameSink;
+    private final android.graphics.RectF lastFrameSent = new android.graphics.RectF();
     private float uiRotation = 0f;
     private final Runnable hideLiveBadgeRunnable;
 
     /** Receives the positions of the glass elements. */
     public interface GlassSink {
         void setGlassShapes(GlVideoEngine.GlassShape[] shapes);
+    }
+
+    /** Receives the exact WYSIWYG preview rectangle (16:9, 4:3, or 1:1) inside the screen. */
+    public interface FrameSink {
+        void onPreviewFrameChanged(android.graphics.RectF rect);
     }
 
     public CameraScreenView(Context context, AppSettings settings, ScreenActions actions) {
@@ -63,11 +70,11 @@ public final class CameraScreenView extends FrameLayout {
         addView(surfaceView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        // 2. Hairline Grid + Horizon Leveler + Photo Aspect Ratio Framing Overlay
+        // 2. Hairline Grid + Horizon Leveler + Live Aspect Ratio Framing Overlay
         gridOverlay = new GridOverlayView(context);
         gridOverlay.setShowGrid(settings.isGridEnabled());
         gridOverlay.setShowLeveler(settings.isLevelerEnabled());
-        gridOverlay.setPhotoAspectFraming(false, settings.getPhotoAspectRatio());
+        gridOverlay.setPhotoAspectFraming(true, AppSettings.ASPECT_16_9);
         addView(gridOverlay, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
@@ -162,14 +169,38 @@ public final class CameraScreenView extends FrameLayout {
         glassSink = sink;
     }
 
+    public void setFrameSink(FrameSink sink) {
+        frameSink = sink;
+    }
+
     public void syncGlass() {
         if (glassSink == null) return;
         List<GlVideoEngine.GlassShape> shapes = glassSync.measure();
         if (shapes != null) glassSink.setGlassShapes(shapes.toArray(new GlVideoEngine.GlassShape[0]));
+        syncPreviewFrame(false);
     }
 
     public void scheduleGlassSync() {
         post(this::syncGlass);
+    }
+
+    public android.graphics.RectF previewFrameRect() {
+        return gridOverlay.getFrameRect();
+    }
+
+    public void syncPreviewFrame(boolean force) {
+        android.graphics.RectF r = gridOverlay.getFrameRect();
+        if (r.width() <= 0f || r.height() <= 0f) return;
+        focusOverlay.setPreviewFrameRect(r);
+        codeFrame.setPreviewFrameRect(r);
+        if (frameSink != null && (force
+                || Math.abs(r.left - lastFrameSent.left) > 1f
+                || Math.abs(r.top - lastFrameSent.top) > 1f
+                || Math.abs(r.right - lastFrameSent.right) > 1f
+                || Math.abs(r.bottom - lastFrameSent.bottom) > 1f)) {
+            lastFrameSent.set(r);
+            frameSink.onPreviewFrameChanged(r);
+        }
     }
 
     // ---- viewfinder ----
@@ -187,7 +218,10 @@ public final class CameraScreenView extends FrameLayout {
     }
 
     public void renderFraming(CameraState state) {
-        gridOverlay.setPhotoAspectFraming(state.isStillMode(), settings.getPhotoAspectRatio());
+        boolean framed = !state.isPanorama();
+        int aspect = state.isStillMode() ? settings.getPhotoAspectRatio() : AppSettings.ASPECT_16_9;
+        gridOverlay.setPhotoAspectFraming(framed, aspect);
+        syncPreviewFrame(false);
     }
 
     public void renderGrid() {

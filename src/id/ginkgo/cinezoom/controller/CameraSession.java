@@ -84,6 +84,19 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         view.setGlassSink(shapes -> {
             if (gl != null) gl.setGlassShapes(shapes);
         });
+        view.setFrameSink(rect -> {
+            if (rect.width() > 0f && rect.height() > 0f) {
+                viewAspect = rect.width() / rect.height();
+                if (camera != null) camera.setViewAspect(viewAspect);
+                if (gl != null) {
+                    gl.setPreviewFrameRect(
+                            Math.round(rect.left),
+                            Math.round(rect.top),
+                            Math.round(rect.width()),
+                            Math.round(rect.height()));
+                }
+            }
+        });
         bindViewfinder(view.viewfinder());
     }
 
@@ -137,13 +150,13 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
 
             @Override
             public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
-                if (height > 0) {
-                    viewAspect = width / (float) height;
-                    if (camera != null) camera.setViewAspect(viewAspect);
-                }
                 if (gl != null) {
                     gl.setPreviewSurface(holder.getSurface(), width, height);
+                    view.syncPreviewFrame(true);
                     view.scheduleGlassSync();
+                } else if (height > 0) {
+                    viewAspect = width / (float) height;
+                    if (camera != null) camera.setViewAspect(viewAspect);
                 }
             }
 
@@ -227,6 +240,7 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
                 SurfaceHolder holder = surfaceView.getHolder();
                 if (gl != null && holder.getSurface() != null && holder.getSurface().isValid()) {
                     gl.setPreviewSurface(holder.getSurface(), surfaceView.getWidth(), surfaceView.getHeight());
+                    view.syncPreviewFrame(true);
                 }
                 reopen();
                 view.scheduleGlassSync();

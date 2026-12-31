@@ -132,10 +132,22 @@ public class GlVideoEngine {
             "uniform vec2 uMaskScale;\n" +
             "uniform float uLeicaFilter;\n" +
             "uniform vec2 uTexelStep;\n" +
+            "uniform float uAuxSharpen;\n" +
+            "uniform vec3 uAuxColorGain;\n" +
+            "uniform float uLiveIsAux;\n" +
+            "uniform float uFrozenIsAux;\n" +
             "varying vec2 vTexOes;\n" +
             "varying vec2 vTexFrozen;\n" +
             "varying vec2 vScreenUv;\n" +
             "float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n" +
+            "vec3 matchAuxColor(vec3 c) {\n" +
+            "  vec3 g = clamp(c * uAuxColorGain, 0.0, 1.0);\n" +
+            "  float l = luma(g);\n" +
+            "  // Gentle contrast + saturation lift so 8MP Ultrawide matches punchier Main sensor\n" +
+            "  g = mix(vec3(l), g, 1.07);\n" +
+            "  g = clamp((g - 0.5) * 1.05 + 0.5, 0.0, 1.0);\n" +
+            "  return g;\n" +
+            "}\n" +
             "vec3 applyLut3D(vec3 c) {\n" +
             "  vec3 cl = clamp(c, 0.0, 1.0);\n" +
             "  float blue = cl.b * 31.0;\n" +
@@ -184,9 +196,26 @@ public class GlVideoEngine {
             "}\n" +
             "void main() {\n" +
             "  vec4 live = texture2D(uLiveTex, vTexOes);\n" +
+            "  if (uAuxSharpen > 0.01 && uFrozenMix < 0.85) {\n" +
+            "    vec3 cL = texture2D(uLiveTex, vTexOes - vec2(uTexelStep.x, 0.0)).rgb;\n" +
+            "    vec3 cR = texture2D(uLiveTex, vTexOes + vec2(uTexelStep.x, 0.0)).rgb;\n" +
+            "    vec3 cU = texture2D(uLiveTex, vTexOes - vec2(0.0, uTexelStep.y)).rgb;\n" +
+            "    vec3 cD = texture2D(uLiveTex, vTexOes + vec2(0.0, uTexelStep.y)).rgb;\n" +
+            "    float hp = luma(live.rgb) - luma((cL + cR + cU + cD) * 0.25);\n" +
+            "    // Noise-cored luminance detail recovery (recovers texture without amplifying flat grain)\n" +
+            "    float sig = max(0.0, abs(hp) - 0.008) * sign(hp);\n" +
+            "    float boost = clamp(sig * uAuxSharpen, -0.14, 0.14) * (1.0 - uFrozenMix);\n" +
+            "    live.rgb = clamp(live.rgb + vec3(boost), 0.0, 1.0);\n" +
+            "  }\n" +
+            "  if (uLiveIsAux > 0.5) {\n" +
+            "    live.rgb = matchAuxColor(live.rgb);\n" +
+            "  }\n" +
             "  vec4 col = live;\n" +
             "  if (uFrozenMix > 0.001) {\n" +
             "    vec4 frz = texture2D(uFrozenTex, vTexFrozen);\n" +
+            "    if (uFrozenIsAux > 0.5) {\n" +
+            "      frz.rgb = matchAuxColor(frz.rgb);\n" +
+            "    }\n" +
             "    col = mix(live, frz, uFrozenMix);\n" +
             "  }\n" +
             "  vec2 uprightUv = (uRotateEnc90 > 0.5) ? vec2(vScreenUv.y, 1.0 - vScreenUv.x) : vScreenUv;\n" +
@@ -379,6 +408,11 @@ public class GlVideoEngine {
 
     private int previewW = 1080;
     private int previewH = 1920;
+    // Active WYSIWYG preview sub-rect inside previewW x previewH (16:9, 4:3, or 1:1; 0 = full surface)
+    private int vpLeft = 0;
+    private int vpTop = 0;
+    private int vpW = 0;
+    private int vpH = 0;
     private int encoderW = 1920;
     private int encoderH = 1080;
     private int cameraBufW = 1920;
@@ -412,6 +446,14 @@ public class GlVideoEngine {
     private boolean outgoingWasAux = false;
     private boolean outgoingGpuMain = false;
     private float outgoingBaseZoom = 0.6f;
+
+    // Live Ultrawide <-> Main color calibration (EMA-smoothed RGB gain + tiny 16x16 overlap sampler)
+    private final float[] auxColorGain = { 1.03f, 0.995f, 0.96f };
+    private int colorMatchFbo = 0, colorMatchTex = 0;
+    private ByteBuffer colorMatchBuf;
+    private final byte[] colorMatchMainPx = new byte[16 * 16 * 4];
+    private final byte[] colorMatchUwPx = new byte[16 * 16 * 4];
+    private long lastColorMatchMs = 0L;
 
     // FBOs:
     // 1. frozenTex (lens-swap crossfade)
@@ -448,7 +490,7 @@ public class GlVideoEngine {
     private boolean crossfading = false;
     private long crossfadeStartMs = 0L;
     private static final long CROSSFADE_DURATION_MS = 220L;
-    private static final long LIVE_CROSSFADE_DURATION_MS = 140L;
+    private static final long LIVE_CROSSFADE_DURATION_MS = 100L;
     private long activeCrossfadeDurationMs = CROSSFADE_DURATION_MS;
     private float frozenBaseGlobalZoom = 1.0f;
     private float frozenSourceScale = 1.0f;
@@ -665,6 +707,35 @@ public class GlVideoEngine {
         });
     }
 
+    /** Sets the exact WYSIWYG preview rect (16:9, 4:3, or 1:1) inside previewW x previewH. */
+    public void setPreviewFrameRect(int left, int top, int width, int height) {
+        if (glHandler == null) return;
+        glHandler.post(() -> {
+            vpLeft = Math.max(0, left);
+            vpTop = Math.max(0, top);
+            vpW = Math.max(0, width);
+            vpH = Math.max(0, height);
+            if (hasFrame && previewEglSurface != null) {
+                renderAllOutputs(System.nanoTime());
+            }
+        });
+    }
+
+    private int activePreviewW() {
+        return (vpW > 0 && vpH > 0) ? vpW : previewW;
+    }
+
+    private int activePreviewH() {
+        return (vpW > 0 && vpH > 0) ? vpH : previewH;
+    }
+
+    /** Live-calibrated RGB gain matching Ultrawide color/tint to the Main sensor. */
+    public float[] getAuxColorGain() {
+        synchronized (auxColorGain) {
+            return new float[]{auxColorGain[0], auxColorGain[1], auxColorGain[2]};
+        }
+    }
+
     public void updateCameraGeometry(int bufWidth, int bufHeight, boolean isFront) {
         updateSlotGeometry(activeSlot, bufWidth, bufHeight, isFront);
     }
@@ -829,6 +900,7 @@ public class GlVideoEngine {
             outgoingSlot = activeSlot;
             outgoingBufW = cameraBufW;
             outgoingBufH = cameraBufH;
+            outgoingWasAux = fromAux;
             liveCrossfade = false;
             activeCrossfadeDurationMs = CROSSFADE_DURATION_MS;
             frozenBaseGlobalZoom = Math.max(0.4f, currentGlobalZoom);
@@ -1236,8 +1308,10 @@ public class GlVideoEngine {
         glHandler.post(() -> {
             if (!hasFrame || eglCore == null) return;
             eglCore.makeDummyCurrent();
+            int pw = activePreviewW();
+            int ph = activePreviewH();
             int w = 720;
-            int h = Math.max(16, Math.round(w * previewH / (float) Math.max(1, previewW)));
+            int h = Math.max(16, Math.round(w * ph / (float) Math.max(1, pw)));
             if (ghostTex == 0) {
                 int[] ids = new int[1];
                 GLES20.glGenTextures(1, ids, 0);
@@ -1247,7 +1321,7 @@ public class GlVideoEngine {
             }
             setupFboTexture(ghostFbo, ghostTex, w, h);
             float[] matrix = new float[16];
-            buildSingleMatrix(matrix, previewW, previewH, frontMirrored && frontPreviewMirror,
+            buildSingleMatrix(matrix, pw, ph, frontMirrored && frontPreviewMirror,
                     computeLiveMicroZoomScale(), false);
             captureLiveFrameToFbo(ghostFbo, w, h, matrix);
             ghostMode = blend.ordinal() + 1;
@@ -1403,7 +1477,7 @@ public class GlVideoEngine {
         if (segHandler == null || segInFlight || !hasFrame) return;
         ensureSegmentationBuffers();
         // Capture the preview-aligned upright live frame and read it back
-        buildSingleMatrix(liveMatrix, previewW, previewH, frontMirrored && frontPreviewMirror, computeLiveMicroZoomScale(), false);
+        buildSingleMatrix(liveMatrix, activePreviewW(), activePreviewH(), frontMirrored && frontPreviewMirror, computeLiveMicroZoomScale(), false);
         captureLiveFrameToFbo(fboSegId, segW, segH, liveMatrix);
 
         eglCore.makeDummyCurrent();
@@ -1498,13 +1572,86 @@ public class GlVideoEngine {
     private void ensureSegmentationBuffers() {
         int w = SEG_WIDTH;
         int h = Math.max(SEG_WIDTH, Math.min(SEG_MAX_HEIGHT,
-                Math.round(SEG_WIDTH * previewH / (float) Math.max(1, previewW)) & ~1));
+                Math.round(SEG_WIDTH * activePreviewH() / (float) Math.max(1, activePreviewW())) & ~1));
         if (w == segW && h == segH) return;
         segW = w;
         segH = h;
         segReadBuf = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder());
         eglCore.makeDummyCurrent();
         setupFboTexture(fboSegId, segTexId, w, h);
+    }
+
+    /**
+     * When both Main and Ultrawide are streaming concurrently, samples the exact overlapping center
+     * region of both lenses at 16x16 (~0.1ms every 450ms) to smoothly align UW tint & luma to Main.
+     */
+    private void maybeCalibrateAuxColor() {
+        if (frontMirrored || crossfading || waitingForNewLensFrame) return;
+        if (!slotHasFrame[0] || !slotHasFrame[1] || eglCore == null) return;
+        if (liveGlobalZoom > 1.25f) return;
+        long nowMs = SystemClock.uptimeMillis();
+        if (nowMs - lastColorMatchMs < 450L) return;
+        lastColorMatchMs = nowMs;
+
+        int uwSlot = auxLensActive ? activeSlot : (1 - activeSlot);
+        int mainSlot = 1 - uwSlot;
+        float uwBase = Math.max(0.45f, Math.min(0.85f, auxLensBaseZoom));
+
+        eglCore.makeDummyCurrent();
+        if (colorMatchFbo == 0) {
+            int[] ids = new int[1];
+            GLES20.glGenTextures(1, ids, 0);
+            colorMatchTex = ids[0];
+            GLES20.glGenFramebuffers(1, ids, 0);
+            colorMatchFbo = ids[0];
+            setupFboTexture(colorMatchFbo, colorMatchTex, 16, 16);
+            colorMatchBuf = ByteBuffer.allocateDirect(16 * 16 * 4).order(ByteOrder.nativeOrder());
+        }
+
+        // Center 50% of Main matches center (50% * uwBase) of Ultrawide
+        float[] mat = new float[16];
+        Matrix.setIdentityM(mat, 0);
+        Matrix.scaleM(mat, 0, 0.50f, 0.50f, 1f);
+        captureSlotFrameToFbo(mainSlot, colorMatchFbo, 16, 16, mat);
+        readFbo(colorMatchFbo, 16, 16, colorMatchBuf, colorMatchMainPx);
+
+        Matrix.setIdentityM(mat, 0);
+        float uwCrop = 0.50f * uwBase;
+        Matrix.scaleM(mat, 0, uwCrop, uwCrop, 1f);
+        captureSlotFrameToFbo(uwSlot, colorMatchFbo, 16, 16, mat);
+        readFbo(colorMatchFbo, 16, 16, colorMatchBuf, colorMatchUwPx);
+
+        double mR = 0, mG = 0, mB = 0, uR = 0, uG = 0, uB = 0;
+        int n = 16 * 16;
+        for (int i = 0; i < n; i++) {
+            int o = i * 4;
+            mR += (colorMatchMainPx[o] & 0xFF);
+            mG += (colorMatchMainPx[o + 1] & 0xFF);
+            mB += (colorMatchMainPx[o + 2] & 0xFF);
+            uR += (colorMatchUwPx[o] & 0xFF);
+            uG += (colorMatchUwPx[o + 1] & 0xFF);
+            uB += (colorMatchUwPx[o + 2] & 0xFF);
+        }
+        mR /= (n * 255.0);
+        mG /= (n * 255.0);
+        mB /= (n * 255.0);
+        uR /= (n * 255.0);
+        uG /= (n * 255.0);
+        uB /= (n * 255.0);
+
+        double mLuma = 0.299 * mR + 0.587 * mG + 0.114 * mB;
+        double uLuma = 0.299 * uR + 0.587 * uG + 0.114 * uB;
+        if (mLuma < 0.08 || mLuma > 0.92 || uLuma < 0.06 || uLuma > 0.94) return;
+        if (uR < 0.03 || uG < 0.03 || uB < 0.03) return;
+
+        float tR = (float) Math.max(0.82, Math.min(1.22, mR / uR));
+        float tG = (float) Math.max(0.82, Math.min(1.22, mG / uG));
+        float tB = (float) Math.max(0.82, Math.min(1.22, mB / uB));
+        synchronized (auxColorGain) {
+            auxColorGain[0] = auxColorGain[0] * 0.80f + tR * 0.20f;
+            auxColorGain[1] = auxColorGain[1] * 0.80f + tG * 0.20f;
+            auxColorGain[2] = auxColorGain[2] * 0.80f + tB * 0.20f;
+        }
     }
 
     private void uploadPendingMaskIfNeeded() {
@@ -1558,6 +1705,7 @@ public class GlVideoEngine {
     private void renderAllOutputs(long nowNs) {
         if (!hasFrame || eglCore == null) return;
         uploadPendingLutIfNeeded();
+        maybeCalibrateAuxColor();
 
         float frozenMix = computeFrozenMix();
         if (liveCrossfade && frozenMix > 0.001f && slotHasFrame[outgoingSlot]) {
@@ -1587,10 +1735,12 @@ public class GlVideoEngine {
         }
 
         boolean bokehVisibleNow = cinematicBokehEnabled && curBokehAlpha > 0.005f && frozenMix < 0.5f;
+        int pw = activePreviewW();
+        int ph = activePreviewH();
 
         // Shared 2-Pass Separable Smooth Blur (zero ghosting!) for BOTH Cinematic Bokeh & Liquid Glass UI!
         if (bokehVisibleNow || (doPreview && needGlass)) {
-            buildSingleMatrix(liveMatrix, previewW, previewH, frontMirrored && frontPreviewMirror, computeLiveMicroZoomScale(), false);
+            buildSingleMatrix(liveMatrix, pw, ph, frontMirrored && frontPreviewMirror, computeLiveMicroZoomScale(), false);
             captureLiveFrameToFbo(fboSharpId, BLUR_W, BLUR_H, liveMatrix);
 
             float stepScale;
@@ -1616,15 +1766,22 @@ public class GlVideoEngine {
             }
         }
 
-        // 1. Render Preview (60fps, optional focus peaking, + live iOS 27 Liquid Glass UI pass!)
+        // 1. Render Preview (exact 16:9 / 4:3 / 1:1 WYSIWYG viewport with crisp black bars + Liquid Glass UI!)
         if (doPreview) {
             lastPreviewRenderNs = nowNs;
             eglCore.makeCurrent(previewEglSurface);
             GLES20.glViewport(0, 0, previewW, previewH);
-            buildMatrices(previewW, previewH, frontMirrored && frontPreviewMirror, false);
-            drawMainPass(frozenMix, focusPeakingActive, previewW, previewH, true, false, true);
+            GLES20.glClearColor(0f, 0f, 0f, 1f);
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+
+            int glX = (vpW > 0 && vpH > 0) ? vpLeft : 0;
+            int glY = (vpW > 0 && vpH > 0) ? Math.max(0, previewH - (vpTop + vpH)) : 0;
+            GLES20.glViewport(glX, glY, pw, ph);
+            buildMatrices(pw, ph, frontMirrored && frontPreviewMirror, false);
+            drawMainPass(frozenMix, focusPeakingActive, pw, ph, true, false, true);
 
             if (needGlass) {
+                GLES20.glViewport(0, 0, previewW, previewH);
                 drawLiquidGlassPass(activeGlass);
             }
             eglCore.swapBuffers(previewEglSurface);
@@ -1714,7 +1871,11 @@ public class GlVideoEngine {
         int fBufH = (waitingForNewLensFrame || crossfading) ? outgoingBufH : cameraBufH;
         if (liveCrossfade && crossfading) {
             if (outgoingWasAux) {
-                frozenScale = Math.max(1.0f, Math.min(4.0f, liveGlobalZoom / Math.max(0.4f, outgoingBaseZoom)));
+                // Match outgoing Ultrawide FOV to what Main is actually showing (prevents 0.6x -> 2x double-image jump)
+                float matchZoom = gpuZoomForMain
+                        ? liveGlobalZoom
+                        : Math.max(1.0f, Math.min(liveGlobalZoom, Math.max(1.0f, appliedIspGlobalZoom)));
+                frozenScale = Math.max(1.0f, Math.min(2.6f, matchZoom / Math.max(0.4f, outgoingBaseZoom)));
             } else if (outgoingGpuMain) {
                 frozenScale = Math.max(0.95f, Math.min(8.0f, liveGlobalZoom));
             } else {
@@ -1723,9 +1884,10 @@ public class GlVideoEngine {
             }
         } else if ((waitingForNewLensFrame || crossfading) && frozenBaseGlobalZoom > 0.4f) {
             float rawFrozen = frozenSourceScale * (liveGlobalZoom / frozenBaseGlobalZoom);
-            // Never shrink the frozen 1x Main frame down tiny before UW arrives!
+            // Never shrink the frozen 1x Main frame down tiny before UW arrives, and don't blow up frozen UW pixels!
             float minFrozen = (frozenSourceScale <= 1.02f) ? 0.94f : 0.60f;
-            frozenScale = Math.max(minFrozen, Math.min(4.0f, rawFrozen));
+            float maxFrozen = (frozenSourceScale > 1.02f) ? 2.20f : 4.0f;
+            frozenScale = Math.max(minFrozen, Math.min(maxFrozen, rawFrozen));
         }
         buildSingleMatrix(frozenMatrix, outW, outH, fBufW, fBufH, mirrorX, frozenScale, rotateLandscape90);
     }
@@ -1843,8 +2005,10 @@ public class GlVideoEngine {
 
     private void drawMainPass(float frozenMix, boolean peaking, int w, int h,
                               boolean isPreview, boolean rotateEnc90, boolean withBokeh) {
-        GLES20.glClearColor(0f, 0f, 0f, 1f);
-        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+        if (!isPreview) {
+            GLES20.glClearColor(0f, 0f, 0f, 1f);
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+        }
         GLES20.glUseProgram(mainProgram);
 
         int aPos = GLES20.glGetAttribLocation(mainProgram, "aPos");
@@ -1865,12 +2029,31 @@ public class GlVideoEngine {
         int uFlipX = GLES20.glGetUniformLocation(mainProgram, "uFlipMaskX");
         int uLeica = GLES20.glGetUniformLocation(mainProgram, "uLeicaFilter");
         int uStep = GLES20.glGetUniformLocation(mainProgram, "uTexelStep");
+        int uAuxSh = GLES20.glGetUniformLocation(mainProgram, "uAuxSharpen");
+        int uAuxCol = GLES20.glGetUniformLocation(mainProgram, "uAuxColorGain");
+        int uLiveAux = GLES20.glGetUniformLocation(mainProgram, "uLiveIsAux");
+        int uFrzAux = GLES20.glGetUniformLocation(mainProgram, "uFrozenIsAux");
 
         GLES20.glUniformMatrix4fv(uTexM, 1, false, stMatrix, 0);
         GLES20.glUniformMatrix4fv(uLiveM, 1, false, liveMatrix, 0);
         GLES20.glUniformMatrix4fv(uFrzM, 1, false, frozenMatrix, 0);
         GLES20.glUniform1f(uMix, frozenMix);
         GLES20.glUniform1f(uPeak, peaking ? 1.0f : 0.0f);
+
+        boolean liveIsUw = auxLensActive && auxLensBaseZoom < 0.95f && !frontMirrored;
+        boolean frzIsUw = outgoingWasAux && outgoingBaseZoom < 0.95f && !frontMirrored;
+        if (uAuxSh >= 0) GLES20.glUniform1f(uAuxSh, liveIsUw ? 0.65f : 0.0f);
+        if (uLiveAux >= 0) GLES20.glUniform1f(uLiveAux, liveIsUw ? 1.0f : 0.0f);
+        if (uFrzAux >= 0) GLES20.glUniform1f(uFrzAux, frzIsUw ? 1.0f : 0.0f);
+        if (uAuxCol >= 0) {
+            float gR, gG, gB;
+            synchronized (auxColorGain) {
+                gR = auxColorGain[0];
+                gG = auxColorGain[1];
+                gB = auxColorGain[2];
+            }
+            GLES20.glUniform3f(uAuxCol, gR, gG, gB);
+        }
 
         float bokehStrength = 0f;
         if (withBokeh && cinematicBokehEnabled && curBokehAlpha > 0.005f) {
@@ -1927,7 +2110,7 @@ public class GlVideoEngine {
     private void setMaskScale(int outW, int outH, boolean rotated) {
         float camera = Math.min(cameraBufW, cameraBufH) / (float) Math.max(1, Math.max(cameraBufW, cameraBufH));
         float out = (rotated ? outH : outW) / (float) Math.max(1, rotated ? outW : outH);
-        float preview = previewW / (float) Math.max(1, previewH);
+        float preview = activePreviewW() / (float) Math.max(1, activePreviewH());
         float x = Math.min(1f, out / camera) / Math.min(1f, preview / camera);
         float y = Math.min(1f, camera / out) / Math.min(1f, camera / preview);
         GLES20.glUniform2f(GLES20.glGetUniformLocation(mainProgram, "uMaskScale"), x, y);

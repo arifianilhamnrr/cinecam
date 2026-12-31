@@ -550,10 +550,11 @@ public final class ScreenController implements ScreenActions, CameraSession.List
         // Exposure stays locked for the whole sweep
         if (state.isPanorama() && state.isRecording()) return;
         Camera2Engine camera = session.camera();
-        View viewfinder = view.viewfinder();
-        if (camera == null || viewfinder.getWidth() <= 0 || viewfinder.getHeight() <= 0) return;
-        float nx = x / viewfinder.getWidth();
-        float ny = y / viewfinder.getHeight();
+        android.graphics.RectF frame = view.previewFrameRect();
+        if (camera == null || frame.width() <= 0f || frame.height() <= 0f) return;
+        if (x < frame.left || x > frame.right || y < frame.top || y > frame.bottom) return;
+        float nx = (x - frame.left) / frame.width();
+        float ny = (y - frame.top) / frame.height();
         camera.triggerTapFocus(nx, ny, session.gpuZoom(), lock);
         bokeh.selectByTap(session.gl(), nx, ny);
         recording.noteSubject();

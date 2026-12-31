@@ -1222,11 +1222,22 @@ public class Camera2Engine {
             still.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
                     CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE);
 
-            // Maximum ISP Photo Quality (HQ Edge, HQ Noise Reduction, HQ Aberration, HQ Tonemap, HQ Shading!)
+            // Maximum ISP Photo Quality (lighter NR on Ultrawide so 8MP texture isn't smeared into watercolor)
+            boolean isUw = isUltrawideProfile(activeProfile);
             setIfSupported(still, CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY,
                     CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES);
-            setIfSupported(still, CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY,
-                    CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES);
+            if (isUw) {
+                if (supports(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES,
+                        CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL)) {
+                    still.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL);
+                } else {
+                    setIfSupported(still, CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST,
+                            CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES);
+                }
+            } else {
+                setIfSupported(still, CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY,
+                        CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES);
+            }
             setIfSupported(still, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY,
                     CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES);
             setIfSupported(still, CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY,
@@ -1913,6 +1924,24 @@ public class Camera2Engine {
         if (hasRegions(CameraCharacteristics.CONTROL_MAX_REGIONS_AF)) b.set(CaptureRequest.CONTROL_AF_REGIONS,
                 focusRegions == null && changeRegions != null ? changeRegions : regions);
         if (hasRegions(CameraCharacteristics.CONTROL_MAX_REGIONS_AE)) b.set(CaptureRequest.CONTROL_AE_REGIONS, regions);
+
+        // Ultrawide preview/video: keep ISP denoising light so 8MP fine detail isn't overly smoothed
+        if (!isStillCapture && isUltrawideProfile(activeProfile)) {
+            setIfSupported(b, CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST,
+                    CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES);
+            if (supports(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES,
+                    CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL)) {
+                b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL);
+            } else {
+                setIfSupported(b, CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST,
+                        CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES);
+            }
+        }
+    }
+
+    private static boolean isUltrawideProfile(CameraProfile p) {
+        return p != null && p.lensFacing != CameraCharacteristics.LENS_FACING_FRONT
+                && p.equivalentFocalMm > 0f && p.equivalentFocalMm < 20f;
     }
 
     private void handleJpegAvailable(ImageReader reader) {
