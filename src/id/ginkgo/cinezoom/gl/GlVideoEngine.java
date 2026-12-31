@@ -142,10 +142,12 @@ public class GlVideoEngine {
             "float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n" +
             "vec3 matchAuxColor(vec3 c) {\n" +
             "  vec3 g = clamp(c * uAuxColorGain, 0.0, 1.0);\n" +
-            "  float l = luma(g);\n" +
-            "  // Gentle contrast + saturation lift so 8MP Ultrawide matches punchier Main sensor\n" +
-            "  g = mix(vec3(l), g, 1.07);\n" +
-            "  g = clamp((g - 0.5) * 1.05 + 0.5, 0.0, 1.0);\n" +
+            "  // Lift crushed 8MP Ultrawide shadows/midtones & gently tame hot highlights to match Main DR\n" +
+            "  float lIn = max(0.0001, luma(g));\n" +
+            "  float lLift = pow(lIn, 0.84) * 0.96 + 0.015 * (1.0 - lIn);\n" +
+            "  float lOut = clamp(mix(lIn, lLift, 0.85), 0.0, 1.0);\n" +
+            "  g = clamp(g * (lOut / lIn), 0.0, 1.0);\n" +
+            "  g = clamp(mix(vec3(lOut), g, 1.12), 0.0, 1.0);\n" +
             "  return g;\n" +
             "}\n" +
             "vec3 applyLut3D(vec3 c) {\n" +
@@ -448,7 +450,7 @@ public class GlVideoEngine {
     private float outgoingBaseZoom = 0.6f;
 
     // Live Ultrawide <-> Main color calibration (EMA-smoothed RGB gain + tiny 16x16 overlap sampler)
-    private final float[] auxColorGain = { 1.03f, 0.995f, 0.96f };
+    private final float[] auxColorGain = { 1.04f, 1.02f, 1.00f };
     private int colorMatchFbo = 0, colorMatchTex = 0;
     private ByteBuffer colorMatchBuf;
     private final byte[] colorMatchMainPx = new byte[16 * 16 * 4];
@@ -489,8 +491,9 @@ public class GlVideoEngine {
     private int settleFramesRemaining = 0;
     private boolean crossfading = false;
     private long crossfadeStartMs = 0L;
-    private static final long CROSSFADE_DURATION_MS = 220L;
-    private static final long LIVE_CROSSFADE_DURATION_MS = 100L;
+    private static final long CROSSFADE_DURATION_MS = 180L;
+    private static final long LIVE_CROSSFADE_DURATION_MS = 95L;
+    private static final long MAIN_TO_UW_CROSSFADE_MS = 75L;
     private long activeCrossfadeDurationMs = CROSSFADE_DURATION_MS;
     private float frozenBaseGlobalZoom = 1.0f;
     private float frozenSourceScale = 1.0f;
@@ -550,7 +553,8 @@ public class GlVideoEngine {
     private FrameTap frameTapDrawn;
 
     // Small copies for noticing scene changes: the whole picture above, a piece of its middle below
-    private static final long SCENE_INTERVAL_MS = 62L;
+    private static final long SCENE_INTERVAL_MS = 120L;
+    private static final long SCENE_RECORDING_INTERVAL_MS = 450L;
     private volatile SceneListener sceneListener;
     private int sceneFbo = 0, sceneTex = 0, patchFbo = 0, patchTex = 0;
     private ByteBuffer sceneBuf;
@@ -585,6 +589,7 @@ public class GlVideoEngine {
 
     // QWEA0 Liquid Glass shapes rendered on Preview
     private volatile GlassShape[] glassShapes = new GlassShape[0];
+    private long lastBlurBackdropMs = 0L;
 
     // Encoder state (supports normal, True 4K landscape -90deg rotation, Time-Lapse, and True High-Speed Slo-Mo!)
     private Runnable onEncoderFrameRendered;
@@ -882,10 +887,14 @@ public class GlVideoEngine {
     private void scheduleZoomPreviewRedraw() {
         Handler h = glHandler;
         if (h == null || zoomPreviewPending) return;
+        // During video recording, avoid flooding glThread with extra preview redraws that compete with encoder frames
+        long minIntervalNs = (encoderEglSurface != null) ? 28_000_000L : 14_000_000L;
         zoomPreviewPending = true;
         long nowNs = System.nanoTime();
         long elapsedNs = nowNs - lastPreviewRenderNs;
-        long delayMs = (elapsedNs >= 12_000_000L) ? 0L : Math.max(1L, (14_000_000L - elapsedNs) / 1_000_000L);
+        long delayMs = (elapsedNs >= (minIntervalNs - 2_000_000L))
+                ? 0L
+                : Math.max(1L, (minIntervalNs - elapsedNs) / 1_000_000L);
         if (delayMs == 0L) {
             h.post(zoomPreviewTickRunnable);
         } else {
@@ -1009,7 +1018,7 @@ public class GlVideoEngine {
             outgoingBufH = cameraBufH;
             outgoingWasAux = fromAux;
             liveCrossfade = false;
-            activeCrossfadeDurationMs = CROSSFADE_DURATION_MS;
+            activeCrossfadeDurationMs = fromAux ? CROSSFADE_DURATION_MS : MAIN_TO_UW_CROSSFADE_MS;
             frozenBaseGlobalZoom = Math.max(0.4f, currentGlobalZoom);
             frozenSourceScale = fromAux
                     ? Math.max(1.0f, Math.min(4.0f, frozenBaseGlobalZoom / Math.max(0.4f, fromBase)))
@@ -1078,7 +1087,7 @@ public class GlVideoEngine {
                 liveCrossfade = slotHasFrame[prev];
                 crossfading = slotHasFrame[prev];
                 crossfadeStartMs = SystemClock.uptimeMillis();
-                activeCrossfadeDurationMs = LIVE_CROSSFADE_DURATION_MS;
+                activeCrossfadeDurationMs = fromAux ? LIVE_CROSSFADE_DURATION_MS : MAIN_TO_UW_CROSSFADE_MS;
                 renderAllOutputs(System.nanoTime());
             } else {
                 // Target slot hasn't delivered its first frame yet; freeze prev until it arrives
@@ -1086,7 +1095,7 @@ public class GlVideoEngine {
                     captureSlotFrameToFbo(prev, fboFrozenId, FROZEN_W, FROZEN_H, identityMatrix);
                 }
                 liveCrossfade = false;
-                activeCrossfadeDurationMs = CROSSFADE_DURATION_MS;
+                activeCrossfadeDurationMs = fromAux ? CROSSFADE_DURATION_MS : MAIN_TO_UW_CROSSFADE_MS;
                 waitingForNewLensFrame = true;
                 newLensSignaled = true;
                 settleFramesRemaining = 1;
@@ -1317,8 +1326,14 @@ public class GlVideoEngine {
     }
 
     private void drawSceneSample() {
+        if (sceneListener == null || (frameTap != null && !frameTapZoomed)) return;
+        if (waitingForNewLensFrame || crossfading) return;
+        boolean recording = (encoderEglSurface != null);
+        // Never stall Adreno GPU with synchronous glReadPixels during 60fps / high-speed recording
+        if (recording && (targetEncoderFps >= 50 || trueHighSpeedSlowMo)) return;
         long now = SystemClock.uptimeMillis();
-        if (sceneListener == null || frameTap != null && !frameTapZoomed || now - lastSceneMs < SCENE_INTERVAL_MS) return;
+        long interval = recording ? SCENE_RECORDING_INTERVAL_MS : SCENE_INTERVAL_MS;
+        if (now - lastSceneMs < interval) return;
         lastSceneMs = now;
         eglCore.makeDummyCurrent();
         if (sceneFbo == 0) {
@@ -1700,11 +1715,11 @@ public class GlVideoEngine {
      * region of both lenses at 16x16 (~0.1ms every 450ms) to smoothly align UW tint & luma to Main.
      */
     private void maybeCalibrateAuxColor() {
-        if (frontMirrored || crossfading || waitingForNewLensFrame) return;
+        if (frontMirrored || crossfading || waitingForNewLensFrame || encoderEglSurface != null) return;
         if (!slotHasFrame[0] || !slotHasFrame[1] || eglCore == null) return;
         if (liveGlobalZoom > 1.25f) return;
         long nowMs = SystemClock.uptimeMillis();
-        if (nowMs - lastColorMatchMs < 450L) return;
+        if (nowMs - lastColorMatchMs < 650L) return;
         lastColorMatchMs = nowMs;
 
         int uwSlot = auxLensActive ? activeSlot : (1 - activeSlot);
@@ -1758,9 +1773,14 @@ public class GlVideoEngine {
         if (mLuma < 0.08 || mLuma > 0.92 || uLuma < 0.06 || uLuma > 0.94) return;
         if (uR < 0.03 || uG < 0.03 || uB < 0.03) return;
 
-        float tR = (float) Math.max(0.82, Math.min(1.22, mR / uR));
-        float tG = (float) Math.max(0.82, Math.min(1.22, mG / uG));
-        float tB = (float) Math.max(0.82, Math.min(1.22, mB / uB));
+        // Match white-balance tint accurately while never letting hot walls dim Ultrawide below 1.00x
+        double lumaGain = Math.max(1.00, Math.min(1.18, mLuma / uLuma));
+        double wbR = (mR / mLuma) / (uR / uLuma);
+        double wbG = (mG / mLuma) / (uG / uLuma);
+        double wbB = (mB / mLuma) / (uB / uLuma);
+        float tR = (float) Math.max(0.90, Math.min(1.24, wbR * lumaGain));
+        float tG = (float) Math.max(0.90, Math.min(1.24, wbG * lumaGain));
+        float tB = (float) Math.max(0.90, Math.min(1.24, wbB * lumaGain));
         synchronized (auxColorGain) {
             auxColorGain[0] = auxColorGain[0] * 0.80f + tR * 0.20f;
             auxColorGain[1] = auxColorGain[1] * 0.80f + tG * 0.20f;
@@ -1865,11 +1885,12 @@ public class GlVideoEngine {
         }
         GlassShape[] activeGlass = glassShapes;
         boolean needGlass = (previewEglSurface != null && activeGlass != null && activeGlass.length > 0);
+        boolean recording = (encoderEglSurface != null);
 
-        // During 120fps/240fps hardware Slo-Mo capture, pace preview at ~60fps while letting encoder record ALL frames!
+        // During 60fps / 120fps / 240fps recording, pace preview at ~30fps so Adreno 610 encodes EVERY camera frame!
         boolean doPreview = previewEglSurface != null;
-        if (doPreview && trueHighSpeedSlowMo && encoderEglSurface != null) {
-            if ((nowNs - lastPreviewRenderNs) < 14_000_000L) {
+        if (doPreview && recording && (trueHighSpeedSlowMo || targetEncoderFps >= 50)) {
+            if ((nowNs - lastPreviewRenderNs) < 30_000_000L) {
                 doPreview = false;
             }
         }
@@ -1887,11 +1908,29 @@ public class GlVideoEngine {
         }
 
         boolean bokehVisibleNow = cinematicBokehEnabled && curBokehAlpha > 0.005f && frozenMix < 0.5f;
+        boolean encoderNeedsBokeh = recording && bokehVisibleNow && !cleanEncoder;
+
+        // 1. Prioritize Encoder Surface FIRST (unless Cinematic bokeh is baked into MP4)
+        //    so video recording never stalls behind preview VSync or Liquid Glass blur!
+        if (recording && !encoderNeedsBokeh) {
+            renderEncoderFrame(nowNs, frozenMix);
+        }
+
         int pw = activePreviewW();
         int ph = activePreviewH();
 
-        // Shared 2-Pass Separable Smooth Blur (zero ghosting!) for BOTH Cinematic Bokeh & Liquid Glass UI!
-        if (bokehVisibleNow || (doPreview && needGlass)) {
+        // Shared 2-Pass Separable Smooth Blur (zero ghosting!) for Cinematic Bokeh & Liquid Glass UI.
+        // Throttle UI-only glass backdrop blur (~9fps while recording, ~20fps preview) to keep GPU headroom high!
+        boolean runBlur = bokehVisibleNow;
+        if (!runBlur && doPreview && needGlass) {
+            long nowMs = SystemClock.uptimeMillis();
+            long blurIntervalMs = recording ? 110L : 50L;
+            if (lastBlurBackdropMs == 0L || (nowMs - lastBlurBackdropMs) >= blurIntervalMs) {
+                lastBlurBackdropMs = nowMs;
+                runBlur = true;
+            }
+        }
+        if (runBlur) {
             buildSingleMatrix(liveMatrix, pw, ph, frontMirrored && frontPreviewMirror, computeLiveMicroZoomScale(), false);
             captureLiveFrameToFbo(fboSharpId, BLUR_W, BLUR_H, liveMatrix);
 
@@ -1918,7 +1957,11 @@ public class GlVideoEngine {
             }
         }
 
-        // 1. Render Preview (exact 16:9 / 4:3 / 1:1 WYSIWYG viewport with crisp black bars + Liquid Glass UI!)
+        if (encoderNeedsBokeh) {
+            renderEncoderFrame(nowNs, frozenMix);
+        }
+
+        // 2. Render Preview (exact 16:9 / 4:3 / 1:1 WYSIWYG viewport with crisp black bars + Liquid Glass UI!)
         if (doPreview) {
             lastPreviewRenderNs = nowNs;
             eglCore.makeCurrent(previewEglSurface);
@@ -1938,64 +1981,66 @@ public class GlVideoEngine {
             }
             eglCore.swapBuffers(previewEglSurface);
         }
+    }
 
-        // 2. Render Encoder Surface (continuous 1-file MP4, unmirrored, NO focus peaking, NO UI glass!)
-        if (encoderEglSurface != null) {
-            long minIntervalNs = trueHighSpeedSlowMo
-                    ? 0L
-                    : (long) (0.72 * (1_000_000_000L / Math.max(24, targetEncoderFps)));
-            if (lastEncoderWallNs == 0L || (nowNs - lastEncoderWallNs) >= minIntervalNs) {
-                lastEncoderWallNs = nowNs;
+    private void renderEncoderFrame(long nowNs, float frozenMix) {
+        if (encoderEglSurface == null) return;
+        // 0.50x guard prevents duplicate bridge ticks without ever dropping jittered 24/30/60fps sensor frames
+        long minIntervalNs = trueHighSpeedSlowMo
+                ? 0L
+                : (long) (0.50 * (1_000_000_000L / Math.max(24, targetEncoderFps)));
+        if (lastEncoderWallNs != 0L && (nowNs - lastEncoderWallNs) < minIntervalNs) {
+            return;
+        }
+        lastEncoderWallNs = nowNs;
 
-                // True High-Speed Slo-Mo optional frame skip (e.g. skip every 2nd frame for 2x on 120fps sensor)
-                if (trueHighSpeedSlowMo && slowMoFrameSkip > 1) {
-                    int idx = slowMoIncomingCounter++;
-                    if ((idx % slowMoFrameSkip) != 0) {
-                        return;
-                    }
-                }
-
-                // Time-Lapse decimation: only encode 1 of every timeLapseStride frames
-                if (timeLapseStride > 1) {
-                    int idx = timeLapseFrameCounter++;
-                    if ((idx % timeLapseStride) != 0) {
-                        return;
-                    }
-                }
-
-                long ptsNs;
-                if (trueHighSpeedSlowMo) {
-                    // Constant buttery 30fps playback timeline from real 60/120/240fps hardware frames!
-                    double frameDurNs = (1_000_000_000.0 / Math.max(24, targetEncoderFps)) * slowMoPtsMultiplier;
-                    ptsNs = Math.round(encodedFrameCount * frameDurNs);
-                } else if (timeLapseStride > 1) {
-                    long frameDurNs = 1_000_000_000L / Math.max(24, targetEncoderFps);
-                    ptsNs = encodedFrameCount * frameDurNs;
-                } else if (slowMoTimeScale > 1.05f) {
-                    long relNs = Math.max(0L, nowNs - recordingStartNs);
-                    long scaledNs = (long) (relNs * slowMoTimeScale);
-                    ptsNs = (lastEncoderPtsNs < 0L) ? scaledNs : Math.max(lastEncoderPtsNs + 1_000_000L, scaledNs);
-                } else {
-                    long relNs = Math.max(0L, nowNs - recordingStartNs);
-                    ptsNs = (lastEncoderPtsNs < 0L) ? relNs : Math.max(lastEncoderPtsNs + 1_000_000L, relNs);
-                }
-                lastEncoderPtsNs = ptsNs;
-                encodedFrameCount++;
-
-                eglCore.makeCurrent(encoderEglSurface);
-                if (overlayBitmap == null) {
-                    GLES20.glViewport(0, 0, encoderW, encoderH);
-                    buildMatrices(encoderW, encoderH, false, encoderRotateLandscape90);
-                    drawMainPass(frozenMix, false, encoderW, encoderH, false, encoderRotateLandscape90, !cleanEncoder);
-                } else {
-                    drawWithOverlay(frozenMix);
-                }
-                eglCore.setPresentationTime(encoderEglSurface, ptsNs);
-                eglCore.swapBuffers(encoderEglSurface);
-                if (onEncoderFrameRendered != null) {
-                    onEncoderFrameRendered.run();
-                }
+        // True High-Speed Slo-Mo optional frame skip (e.g. skip every 2nd frame for 2x on 120fps sensor)
+        if (trueHighSpeedSlowMo && slowMoFrameSkip > 1) {
+            int idx = slowMoIncomingCounter++;
+            if ((idx % slowMoFrameSkip) != 0) {
+                return;
             }
+        }
+
+        // Time-Lapse decimation: only encode 1 of every timeLapseStride frames
+        if (timeLapseStride > 1) {
+            int idx = timeLapseFrameCounter++;
+            if ((idx % timeLapseStride) != 0) {
+                return;
+            }
+        }
+
+        long ptsNs;
+        if (trueHighSpeedSlowMo) {
+            // Constant buttery 30fps playback timeline from real 60/120/240fps hardware frames!
+            double frameDurNs = (1_000_000_000.0 / Math.max(24, targetEncoderFps)) * slowMoPtsMultiplier;
+            ptsNs = Math.round(encodedFrameCount * frameDurNs);
+        } else if (timeLapseStride > 1) {
+            long frameDurNs = 1_000_000_000L / Math.max(24, targetEncoderFps);
+            ptsNs = encodedFrameCount * frameDurNs;
+        } else if (slowMoTimeScale > 1.05f) {
+            long relNs = Math.max(0L, nowNs - recordingStartNs);
+            long scaledNs = (long) (relNs * slowMoTimeScale);
+            ptsNs = (lastEncoderPtsNs < 0L) ? scaledNs : Math.max(lastEncoderPtsNs + 1_000_000L, scaledNs);
+        } else {
+            long relNs = Math.max(0L, nowNs - recordingStartNs);
+            ptsNs = (lastEncoderPtsNs < 0L) ? relNs : Math.max(lastEncoderPtsNs + 1_000_000L, relNs);
+        }
+        lastEncoderPtsNs = ptsNs;
+        encodedFrameCount++;
+
+        eglCore.makeCurrent(encoderEglSurface);
+        if (overlayBitmap == null) {
+            GLES20.glViewport(0, 0, encoderW, encoderH);
+            buildMatrices(encoderW, encoderH, false, encoderRotateLandscape90);
+            drawMainPass(frozenMix, false, encoderW, encoderH, false, encoderRotateLandscape90, !cleanEncoder);
+        } else {
+            drawWithOverlay(frozenMix);
+        }
+        eglCore.setPresentationTime(encoderEglSurface, ptsNs);
+        eglCore.swapBuffers(encoderEglSurface);
+        if (onEncoderFrameRendered != null) {
+            onEncoderFrameRendered.run();
         }
     }
 

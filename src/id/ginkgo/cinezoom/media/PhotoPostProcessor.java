@@ -904,9 +904,19 @@ public class PhotoPostProcessor {
         int h = bmp.getHeight();
         if (w < 4 || h < 4) return;
 
-        float gR = (gain != null && gain.length >= 3) ? gain[0] : 1.03f;
-        float gG = (gain != null && gain.length >= 3) ? gain[1] : 0.995f;
-        float gB = (gain != null && gain.length >= 3) ? gain[2] : 0.96f;
+        float gR = (gain != null && gain.length >= 3) ? gain[0] : 1.04f;
+        float gG = (gain != null && gain.length >= 3) ? gain[1] : 1.02f;
+        float gB = (gain != null && gain.length >= 3) ? gain[2] : 1.00f;
+
+        // Precompute shadow/midtone lift LUT matching GlVideoEngine.matchAuxColor (lifts crushed 8MP UW shadows)
+        float[] lumaScaleLut = new float[256];
+        lumaScaleLut[0] = 1.0f;
+        for (int i = 1; i < 256; i++) {
+            float lIn = i / 255.0f;
+            float lLift = (float) Math.pow(lIn, 0.84) * 0.96f + 0.015f * (1.0f - lIn);
+            float lOut = Math.max(0f, Math.min(1f, lIn + (lLift - lIn) * 0.85f));
+            lumaScaleLut[i] = lOut / lIn;
+        }
 
         int[] prevRow = new int[w];
         int[] curRow = new int[w];
@@ -934,7 +944,7 @@ public class PhotoPostProcessor {
                 int pU = prevRow[x];
                 int pD = nextRow[x];
 
-                // Luminance high-pass (0..255) with noise coring (< 3) and halo clamp (±30)
+                // Luminance high-pass (0..255) with noise coring (< 2.5) and halo clamp (±30)
                 float lC = 0.299f * r + 0.587f * g + 0.114f * b;
                 float lAvg = 0.25f * (
                         (0.299f * ((pL >> 16) & 0xFF) + 0.587f * ((pL >> 8) & 0xFF) + 0.114f * (pL & 0xFF))
@@ -950,14 +960,19 @@ public class PhotoPostProcessor {
                     boost = Math.max(-30f, Math.min(30f, sig * 0.62f));
                 }
 
-                // Match GL matchAuxColor: RGB gain + gentle saturation (1.07) & contrast (1.05)
+                // Match GL matchAuxColor: RGB gain + shadow/midtone DR lift + lively saturation (1.12)
                 float fr = Math.max(0f, Math.min(255f, (r + boost) * gR));
                 float fg = Math.max(0f, Math.min(255f, (g + boost) * gG));
                 float fb = Math.max(0f, Math.min(255f, (b + boost) * gB));
-                float l = 0.299f * fr + 0.587f * fg + 0.114f * fb;
-                fr = ((l + (fr - l) * 1.07f) - 127.5f) * 1.05f + 127.5f;
-                fg = ((l + (fg - l) * 1.07f) - 127.5f) * 1.05f + 127.5f;
-                fb = ((l + (fb - l) * 1.07f) - 127.5f) * 1.05f + 127.5f;
+                int lIdx = Math.max(0, Math.min(255, Math.round(0.299f * fr + 0.587f * fg + 0.114f * fb)));
+                float scale = lumaScaleLut[lIdx];
+                fr = Math.max(0f, Math.min(255f, fr * scale));
+                fg = Math.max(0f, Math.min(255f, fg * scale));
+                fb = Math.max(0f, Math.min(255f, fb * scale));
+                float lOut = 0.299f * fr + 0.587f * fg + 0.114f * fb;
+                fr = lOut + (fr - lOut) * 1.12f;
+                fg = lOut + (fg - lOut) * 1.12f;
+                fb = lOut + (fb - lOut) * 1.12f;
 
                 int ir = Math.max(0, Math.min(255, Math.round(fr)));
                 int ig = Math.max(0, Math.min(255, Math.round(fg)));

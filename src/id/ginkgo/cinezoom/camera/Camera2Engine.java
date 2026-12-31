@@ -765,7 +765,7 @@ public class Camera2Engine {
 
     /** Lets the {@link FocusKeeper} decide when the lens may move, and carries it out. */
     private void keepFocusSteady(TotalCaptureResult result) {
-        if (activeProfile == null || tapActive || manualFocusDiopters != null || activeHighSpeedSession
+        if (!photoMode || activeProfile == null || tapActive || manualFocusDiopters != null || activeHighSpeedSession
                 || activeProfile.minFocusDistance <= 0f || burst != null || series != null) {
             return;
         }
@@ -828,12 +828,15 @@ public class Camera2Engine {
     };
 
     private int wantedAfMode() {
-        if (tapActive && canScanFocus() || focusKeeper.isForced() && canScanFocus()) {
+        if (tapActive && canScanFocus() || (photoMode && focusKeeper.isForced() && canScanFocus())) {
             return CameraMetadata.CONTROL_AF_MODE_AUTO;
         }
-        // The video variant is slow on purpose; with a single search per scene there is no need for that
-        boolean quick = photoMode || !activeHighSpeedSession && supports(
-                CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+        if (!photoMode && supports(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES,
+                CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)) {
+            return CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO;
+        }
+        boolean quick = supports(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES,
+                CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
         return quick ? CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE : CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO;
     }
 
