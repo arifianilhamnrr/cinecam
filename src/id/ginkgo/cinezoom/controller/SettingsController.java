@@ -9,11 +9,14 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 import id.ginkgo.cinezoom.camera.CameraSelfTest;
 import id.ginkgo.cinezoom.model.CameraState;
 import id.ginkgo.cinezoom.model.CapabilityReport;
 import id.ginkgo.cinezoom.model.DeviceCameras;
+import id.ginkgo.cinezoom.model.ReleaseInfo;
+import id.ginkgo.cinezoom.util.AppUpdater;
 import id.ginkgo.cinezoom.util.CrashLogger;
 import id.ginkgo.cinezoom.util.DeviceName;
 import id.ginkgo.cinezoom.view.CameraScreenView;
@@ -30,6 +33,8 @@ public final class SettingsController implements SettingsGlassSheet.Callbacks {
     private final ScreenPresenter presenter;
     private final ScanController scanner;
     private boolean testing = false;
+    private boolean checkingUpdate = false;
+    private boolean downloadingUpdate = false;
 
     public SettingsController(Activity activity, CameraState state, CameraScreenView view,
                               CameraSession session, LivePhotoController livePhoto,
@@ -139,6 +144,109 @@ public final class SettingsController implements SettingsGlassSheet.Callbacks {
                 .button("Tes Kamera", GlassDialog.Style.PLAIN, this::runSelfTest)
                 .button("Bagikan", GlassDialog.Style.PLAIN, () -> share(report))
                 .show();
+    }
+
+    @Override
+    public void onCheckUpdateRequested() {
+        checkForUpdates(false);
+    }
+
+    /** Quietly checks GitHub Releases at most once per 24h on app launch. */
+    public void checkUpdateQuietly() {
+        if (!AppUpdater.shouldAutoCheck(activity)) return;
+        view.postDelayed(() -> {
+            if (activity.isFinishing() || state.isRecording()) return;
+            checkForUpdates(true);
+        }, 2500L);
+    }
+
+    private void checkForUpdates(boolean quiet) {
+        if (checkingUpdate || downloadingUpdate) return;
+        checkingUpdate = true;
+        if (!quiet) Toast.makeText(activity, "Mengecek update GitHub...", Toast.LENGTH_SHORT).show();
+        final String currentVer = CrashLogger.versionName(activity);
+        new Thread(() -> {
+            try {
+                ReleaseInfo info = AppUpdater.fetchLatest();
+                AppUpdater.markChecked(activity);
+                activity.runOnUiThread(() -> {
+                    checkingUpdate = false;
+                    if (activity.isFinishing()) return;
+                    if (!info.isNewerThan(currentVer)) {
+                        if (!quiet) {
+                            Toast.makeText(activity, "CineZoom v" + currentVer + " sudah versi terbaru",
+                                    Toast.LENGTH_SHORT).show();
+                        }
+                        return;
+                    }
+                    if (quiet && (state.isRecording() || AppUpdater.isSkipped(activity, info.version))) {
+                        return;
+                    }
+                    showUpdateDialog(info, currentVer);
+                });
+            } catch (Exception e) {
+                activity.runOnUiThread(() -> {
+                    checkingUpdate = false;
+                    if (!quiet && !activity.isFinishing()) {
+                        Toast.makeText(activity, "Gagal cek update: " + e.getMessage(),
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
+            }
+        }, "CineZoomUpdater").start();
+    }
+
+    private void showUpdateDialog(ReleaseInfo info, String currentVer) {
+        StringBuilder msg = new StringBuilder();
+        msg.append("Versi terpasang: v").append(currentVer).append('\n');
+        msg.append("Versi terbaru: v").append(info.version);
+        if (info.apkBytes > 0) {
+            msg.append(String.format(Locale.US, " (%.1f MB)", info.apkBytes / (1024.0 * 1024.0)));
+        }
+        if (info.notes != null && !info.notes.isEmpty()) {
+            String notes = info.notes.length() > 600 ? info.notes.substring(0, 600) + "..." : info.notes;
+            msg.append("\n\n").append(notes);
+        }
+        view.dialog("Update Tersedia · " + info.tagName)
+                .message(msg.toString())
+                .button("Update Sekarang", GlassDialog.Style.PRIMARY, () -> startUpdateDownload(info))
+                .button("Lewati Versi Ini", GlassDialog.Style.PLAIN, () -> AppUpdater.skipVersion(activity, info.version))
+                .button("Nanti", GlassDialog.Style.PLAIN, null)
+                .show();
+    }
+
+    private void startUpdateDownload(ReleaseInfo info) {
+        if (downloadingUpdate) return;
+        if (!AppUpdater.canInstallPackages(activity)) {
+            Toast.makeText(activity, "Izinkan 'Install unknown apps' untuk CineZoom dulu, lalu ketuk Update lagi.",
+                    Toast.LENGTH_LONG).show();
+            activity.startActivity(AppUpdater.installPermissionIntent(activity));
+            return;
+        }
+        downloadingUpdate = true;
+        Toast.makeText(activity, "Mengunduh CineZoom " + info.tagName + "...", Toast.LENGTH_SHORT).show();
+        final int[] lastMilestone = {0};
+        new Thread(() -> {
+            try {
+                AppUpdater.downloadVerifyAndInstall(activity, info, pct -> {
+                    if (pct >= lastMilestone[0] + 25 && pct < 100) {
+                        lastMilestone[0] = pct;
+                        activity.runOnUiThread(() -> Toast.makeText(activity,
+                                "Mengunduh update " + pct + "%...", Toast.LENGTH_SHORT).show());
+                    }
+                });
+                activity.runOnUiThread(() -> {
+                    downloadingUpdate = false;
+                    Toast.makeText(activity, "Verifikasi SHA-256 cocok! Membuka installer...",
+                            Toast.LENGTH_SHORT).show();
+                });
+            } catch (Exception e) {
+                activity.runOnUiThread(() -> {
+                    downloadingUpdate = false;
+                    Toast.makeText(activity, "Update gagal: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                });
+            }
+        }, "CineZoomUpdateDL").start();
     }
 
     private void share(String report) {

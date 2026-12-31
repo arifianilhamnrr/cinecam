@@ -84,6 +84,7 @@ public final class ScreenController implements ScreenActions, CameraSession.List
         presenter.topBarAndControls();
         luts.renderDrawer();
         luts.applyStack();
+        settingsSheet.checkUpdateQuietly();
     }
 
     public void restoreLastMode() {

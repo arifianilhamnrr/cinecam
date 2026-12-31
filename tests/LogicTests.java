@@ -57,6 +57,7 @@ public final class LogicTests {
         codesAreRead();
         codesAreUnderstood();
         dualLensCapabilityIsReported();
+        releaseInfoParsesGitHubUpdates();
 
         System.out.println(checks + " checks, " + failures.size() + " failed");
         for (String f : failures) System.out.println("  FAIL " + f);
@@ -908,5 +909,26 @@ public final class LogicTests {
         check("1:1 preview is 1080x1080 centered", near(r11[3] - r11[1], 1080f) && r11[1] >= 210f && r11[3] <= 1750f);
         float[] rFull = PreviewFrame.compute(1080, 2340, false, AppSettings.ASPECT_16_9, 210f, 1750f, 2.75f);
         check("unframed mode fills screen", near(rFull[1], 0f) && near(rFull[3], 2340f));
+    }
+
+    private static void releaseInfoParsesGitHubUpdates() throws Exception {
+        String sample = "{"
+                + "\"tag_name\":\"v0.18.0\","
+                + "\"name\":\"CineZoom v0.18.0\","
+                + "\"body\":\"In-app GitHub updater\","
+                + "\"assets\":["
+                + "  {\"name\":\"CineZoom-v0.18.0-release.apk\",\"size\":11500000,\"browser_download_url\":\"https://example.com/app.apk\"},"
+                + "  {\"name\":\"SHA256SUMS.txt\",\"size\":100,\"browser_download_url\":\"https://example.com/SHA256SUMS.txt\"}"
+                + "]}";
+        ReleaseInfo info = ReleaseInfo.parseGitHubReleaseJson(sample);
+        check("release version parsed", "0.18.0".equals(info.version));
+        check("release apk url parsed", "https://example.com/app.apk".equals(info.apkUrl));
+        check("release sha url parsed", "https://example.com/SHA256SUMS.txt".equals(info.sha256Url));
+        check("0.18.0 newer than 0.17.2", info.isNewerThan("0.17.2"));
+        check("0.18.0 not newer than 0.18.0", !info.isNewerThan("0.18.0"));
+        check("0.10.0 newer than 0.9.9", ReleaseInfo.compareVersions("0.10.0", "0.9.9") > 0);
+        String sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00";
+        check("sha256 sums parsed", sha.equals(
+                ReleaseInfo.parseExpectedSha256(sha + "  CineZoom-v0.18.0-release.apk\n", "CineZoom-v0.18.0-release.apk")));
     }
 }

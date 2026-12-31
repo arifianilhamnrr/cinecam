@@ -47,6 +47,7 @@ public class SettingsGlassSheet extends FrameLayout {
         void onHighRes48Toggled(boolean enabled);
         void onCrashLogRequested();
         void onCameraReportRequested();
+        void onCheckUpdateRequested();
         void onDismissed();
     }
 
@@ -424,6 +425,23 @@ public class SettingsGlassSheet extends FrameLayout {
             if (callbacks != null) callbacks.onCameraReportRequested();
         });
         infoGroup.addView(reportBtn);
+
+        TextView updateBtn = new TextView(context);
+        updateBtn.setText("Cek Update (GitHub)");
+        updateBtn.setTextColor(Color.WHITE);
+        updateBtn.setTextSize(12f);
+        updateBtn.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        updateBtn.setGravity(Gravity.CENTER);
+        updateBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+        updateBtn.setBackground(LiquidGlassDrawable.pill(d, false, false, tint));
+        LinearLayout.LayoutParams ubLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        ubLp.topMargin = dp(8);
+        updateBtn.setLayoutParams(ubLp);
+        updateBtn.setOnClickListener(v -> {
+            if (callbacks != null) callbacks.onCheckUpdateRequested();
+        });
+        infoGroup.addView(updateBtn);
 
         if (hasCrashLog) {
             crashBtn = new TextView(context);
