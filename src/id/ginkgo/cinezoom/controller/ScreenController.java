@@ -91,10 +91,16 @@ public final class ScreenController implements ScreenActions, CameraSession.List
         if (!settings.isRememberLastModeEnabled()) return;
         int saved = settings.getLastCameraMode();
         if (!CaptureMode.isValidIndex(saved) || saved == state.mode().ordinal()) return;
+        openInMode(CaptureMode.fromIndex(saved));
+    }
+
+    /** Switches mode directly on launch (e.g. from system camera intents). */
+    public void openInMode(CaptureMode target) {
+        if (target == null || target == state.mode()) return;
         restoringMode = true;
         try {
-            view.selectMode(CaptureMode.fromIndex(saved), false);
-            applyMode(CaptureMode.fromIndex(saved));
+            view.selectMode(target, false);
+            applyMode(target);
         } finally {
             restoringMode = false;
         }

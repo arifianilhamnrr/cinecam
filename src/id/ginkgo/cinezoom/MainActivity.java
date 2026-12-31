@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.MediaStore;
 import android.view.KeyEvent;
 import android.view.WindowManager;
 import android.widget.Toast;
@@ -17,6 +18,7 @@ import id.ginkgo.cinezoom.controller.GestureController;
 import id.ginkgo.cinezoom.controller.OrientationController;
 import id.ginkgo.cinezoom.controller.ScreenController;
 import id.ginkgo.cinezoom.model.AppSettings;
+import id.ginkgo.cinezoom.model.CaptureMode;
 import id.ginkgo.cinezoom.util.CrashLogger;
 
 /** The camera screen's entry point: lifecycle, permissions and hardware keys only. */
@@ -40,13 +42,46 @@ public class MainActivity extends Activity {
         screen.start();
         new GestureController(this, screen);
         orientation = new OrientationController(this, screen);
-        screen.restoreLastMode();
+        if (!applyCameraIntent(getIntent())) {
+            screen.restoreLastMode();
+        }
 
         if (hasRequiredPermissions()) {
             screen.session().open();
         } else {
             requestRequiredPermissions();
         }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        applyCameraIntent(intent);
+    }
+
+    private boolean applyCameraIntent(Intent intent) {
+        if (intent == null || intent.getAction() == null) return false;
+        String action = intent.getAction();
+        boolean secure = MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA_SECURE.equals(action)
+                || MediaStore.ACTION_IMAGE_CAPTURE_SECURE.equals(action);
+        if (secure) {
+            setShowWhenLocked(true);
+            setTurnScreenOn(true);
+        }
+        if (MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA.equals(action)
+                || MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA_SECURE.equals(action)
+                || MediaStore.ACTION_IMAGE_CAPTURE.equals(action)
+                || MediaStore.ACTION_IMAGE_CAPTURE_SECURE.equals(action)) {
+            screen.openInMode(CaptureMode.PHOTO);
+            return true;
+        }
+        if (MediaStore.INTENT_ACTION_VIDEO_CAMERA.equals(action)
+                || MediaStore.ACTION_VIDEO_CAPTURE.equals(action)) {
+            screen.openInMode(CaptureMode.VIDEO);
+            return true;
+        }
+        return false;
     }
 
     @Override
