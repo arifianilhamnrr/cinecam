@@ -1,8 +1,10 @@
 package id.ginkgo.cinezoom.controller;
 
 import android.app.Activity;
+import android.app.KeyguardManager;
 import android.content.Intent;
 import android.graphics.Bitmap;
+import android.net.Uri;
 import android.util.Size;
 import android.view.View;
 import android.widget.Toast;
@@ -23,6 +25,7 @@ import id.ginkgo.cinezoom.model.CaptureMode;
 import id.ginkgo.cinezoom.model.DeviceCameras;
 import id.ginkgo.cinezoom.model.MediaItem;
 import id.ginkgo.cinezoom.view.CameraScreenView;
+import id.ginkgo.cinezoom.view.CaptureConfirmView;
 import id.ginkgo.cinezoom.view.GlassDialog;
 import id.ginkgo.cinezoom.view.ScreenActions;
 
@@ -47,6 +50,8 @@ public final class ScreenController implements ScreenActions, CameraSession.List
     private ScanController scanner;
     private SettingsController settingsSheet;
     private boolean restoringMode = false;
+    private CaptureIntent captureIntent = CaptureIntent.none();
+    private Uri pendingConfirmUri = null;
     /** Fixed focus lenses the user has been told about. */
     private final Set<String> fixedFocusTold = new HashSet<>();
 
@@ -67,10 +72,21 @@ public final class ScreenController implements ScreenActions, CameraSession.List
         recording = new RecordingController(activity, settings, state, view, session, livePhoto, finishing);
         panorama = new PanoramaController(activity, settings, state, view, session, luts);
         panorama.setOnSaved(this::refreshThumbnail);
-        recording.setOnSaved(this::refreshThumbnail);
+        recording.setOnSaved(this::onVideoSaved);
         scanner = new ScanController(activity, settings, state, view, session);
         settingsSheet = new SettingsController(activity, state, view, session, livePhoto, presenter, scanner);
         session.connect(bokeh, livePhoto, luts, this);
+        view.setCaptureConfirmListener(new CaptureConfirmView.Listener() {
+            @Override
+            public void onRetake() {
+                discardPendingConfirm();
+            }
+
+            @Override
+            public void onConfirm() {
+                confirmPendingCapture();
+            }
+        });
     }
 
     public CameraScreenView view() { return view; }
@@ -84,7 +100,9 @@ public final class ScreenController implements ScreenActions, CameraSession.List
         presenter.topBarAndControls();
         luts.renderDrawer();
         luts.applyStack();
-        settingsSheet.checkUpdateQuietly();
+        if (!captureIntent.isExternalCapture() && !captureIntent.secure) {
+            settingsSheet.checkUpdateQuietly();
+        }
     }
 
     public void restoreLastMode() {
@@ -92,6 +110,25 @@ public final class ScreenController implements ScreenActions, CameraSession.List
         int saved = settings.getLastCameraMode();
         if (!CaptureMode.isValidIndex(saved) || saved == state.mode().ordinal()) return;
         openInMode(CaptureMode.fromIndex(saved));
+    }
+
+    /** Applies system default-camera, lockscreen, or third-party IMAGE_CAPTURE/VIDEO_CAPTURE intents. */
+    public boolean applyCaptureIntent(CaptureIntent intent, boolean fromNewIntent) {
+        this.captureIntent = intent != null ? intent : CaptureIntent.none();
+        recording.setDurationLimitSec(this.captureIntent.durationLimitSec);
+        view.setExternalCaptureChrome(this.captureIntent.isExternalCapture());
+        if (this.captureIntent.kind == CaptureIntent.Kind.NONE) return false;
+
+        CaptureMode target = (this.captureIntent.kind == CaptureIntent.Kind.VIDEO_CAMERA
+                || this.captureIntent.kind == CaptureIntent.Kind.VIDEO_CAPTURE)
+                ? CaptureMode.VIDEO : CaptureMode.PHOTO;
+        if (fromNewIntent) {
+            view.selectMode(target, false);
+            applyMode(target);
+        } else {
+            openInMode(target);
+        }
+        return true;
     }
 
     /** Switches mode directly on launch (e.g. from system camera intents). */
@@ -136,6 +173,10 @@ public final class ScreenController implements ScreenActions, CameraSession.List
 
     /** @return true when the back press closed something on this screen. */
     public boolean onBack() {
+        if (view.isCaptureConfirmShowing()) {
+            discardPendingConfirm();
+            return true;
+        }
         if (view.dismissDialog()) return true;
         if (view.isSettingsOpen()) {
             view.dismissSettings();
@@ -154,6 +195,7 @@ public final class ScreenController implements ScreenActions, CameraSession.List
     }
 
     public void refreshThumbnail() {
+        if (captureIntent.isExternalCapture()) return;
         new Thread(() -> {
             List<MediaItem> items = MediaStoreHelper.queryCineZoomMedia(activity);
             Bitmap thumbnail = null;
@@ -166,6 +208,55 @@ public final class ScreenController implements ScreenActions, CameraSession.List
             final Bitmap result = thumbnail;
             activity.runOnUiThread(() -> view.setThumbnail(result));
         }).start();
+    }
+
+    private void showExternalConfirm(Uri uri, boolean isVideo) {
+        if (uri == null || activity.isFinishing()) return;
+        pendingConfirmUri = uri;
+        new Thread(() -> {
+            Bitmap preview = null;
+            try {
+                preview = activity.getContentResolver().loadThumbnail(uri, new Size(1080, 1920), null);
+            } catch (Exception ignored) {
+            }
+            final Bitmap bmp = preview;
+            activity.runOnUiThread(() -> {
+                if (activity.isFinishing() || pendingConfirmUri != uri) return;
+                view.showCaptureConfirm(bmp, isVideo ? "Video siap dikirim" : "Foto siap dikirim");
+            });
+        }, "CineZoomConfirmPreview").start();
+    }
+
+    private void discardPendingConfirm() {
+        Uri toDelete = pendingConfirmUri;
+        pendingConfirmUri = null;
+        view.hideCaptureConfirm();
+        if (toDelete != null) {
+            new Thread(() -> {
+                try {
+                    activity.getContentResolver().delete(toDelete, null, null);
+                } catch (Exception ignored) {
+                }
+            }).start();
+        }
+    }
+
+    private void confirmPendingCapture() {
+        Uri uri = pendingConfirmUri;
+        if (uri == null) return;
+        view.setCaptureConfirmSending();
+        captureIntent.deliverResult(activity, uri, err -> {
+            view.hideCaptureConfirm();
+            pendingConfirmUri = null;
+            toast(err);
+        });
+    }
+
+    private void onVideoSaved(Uri uri) {
+        refreshThumbnail();
+        if (uri != null && captureIntent.isVideoCapture()) {
+            showExternalConfirm(uri, true);
+        }
     }
 
     // ==================== CameraSession.Listener ====================
@@ -195,18 +286,23 @@ public final class ScreenController implements ScreenActions, CameraSession.List
     }
 
     @Override
-    public void onPhotoSaved(boolean isRaw) {
+    public void onPhotoSaved(Uri uri, boolean isRaw) {
         refreshThumbnail();
-        if (isRaw) toast("Foto + RAW DNG tersimpan");
-        else {
+        if (!isRaw) {
             photo.onPhotoSaved();
             doubleExposure.onPhotoSaved();
+            if (uri != null && captureIntent.isPhotoCapture()) {
+                showExternalConfirm(uri, false);
+            }
         }
     }
 
     @Override
     public boolean onShutterHeld() {
-        if (view.isDialogOpen() || view.isSettingsOpen() || state.isRecording()) return false;
+        if (captureIntent.isExternalCapture() || view.isCaptureConfirmShowing()
+                || view.isDialogOpen() || view.isSettingsOpen() || state.isRecording()) {
+            return false;
+        }
         view.closePanels();
         return photo.startSeries();
     }
@@ -242,7 +338,7 @@ public final class ScreenController implements ScreenActions, CameraSession.List
 
     @Override
     public void onShutter() {
-        if (view.isDialogOpen()) return; // volume keys
+        if (view.isDialogOpen() || view.isCaptureConfirmShowing()) return; // volume keys
         view.pressShutterHaptic();
         view.closePanels();
         if (state.isStillMode()) {
@@ -256,11 +352,13 @@ public final class ScreenController implements ScreenActions, CameraSession.List
 
     @Override
     public void onModeSelected(int modeIndex) {
+        if (captureIntent.isExternalCapture()) return;
         applyMode(CaptureMode.fromIndex(modeIndex));
     }
 
     /** Swipe on the viewfinder. */
     public boolean stepMode(int direction) {
+        if (captureIntent.isExternalCapture() || view.isCaptureConfirmShowing()) return false;
         int next = state.mode().ordinal() + direction;
         if (state.isRecording() || !CaptureMode.isValidIndex(next)) return false;
         view.selectMode(CaptureMode.fromIndex(next), true);
@@ -270,7 +368,7 @@ public final class ScreenController implements ScreenActions, CameraSession.List
 
     private void applyMode(CaptureMode mode) {
         if (state.isRecording()) return;
-        if (!restoringMode) settings.setLastCameraMode(mode.ordinal());
+        if (!restoringMode && !captureIntent.isExternalCapture()) settings.setLastCameraMode(mode.ordinal());
         photo.cancelTimer();
         view.closePanels();
         CaptureMode previous = state.mode();
@@ -313,7 +411,15 @@ public final class ScreenController implements ScreenActions, CameraSession.List
 
     @Override
     public void onOpenGallery() {
-        if (!state.isRecording()) activity.startActivity(new Intent(activity, GalleryActivity.class));
+        if (state.isRecording() || captureIntent.isExternalCapture()) return;
+        if (captureIntent.secure) {
+            KeyguardManager km = (KeyguardManager) activity.getSystemService(Activity.KEYGUARD_SERVICE);
+            if (km != null && km.isKeyguardLocked()) {
+                toast("Buka kunci layar dulu untuk melihat galeri");
+                return;
+            }
+        }
+        activity.startActivity(new Intent(activity, GalleryActivity.class));
     }
 
     // ==================== Panels ====================

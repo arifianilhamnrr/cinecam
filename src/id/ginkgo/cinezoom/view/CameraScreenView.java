@@ -38,6 +38,7 @@ public final class CameraScreenView extends FrameLayout {
     private final TextView timerCountdownView;
     final TopBarView top;
     final BottomDeckView bottom;
+    final CaptureConfirmView captureConfirm;
     SettingsGlassSheet settingsSheet;
 
     private final AppSettings settings;
@@ -117,6 +118,9 @@ public final class CameraScreenView extends FrameLayout {
         bottom = new BottomDeckView(context, actions);
         addView(bottom, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
+        captureConfirm = new CaptureConfirmView(context);
+        addView(captureConfirm, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         glassSync = new GlassSync(this, settings);
 
         // What a scanned code offers to do; sits just above the bottom deck
@@ -670,5 +674,43 @@ public final class CameraScreenView extends FrameLayout {
         removeView(settingsSheet);
         settingsSheet = null;
         setChromeVisible(true);
+    }
+
+    public void setSettingsUpdateState(String label, int textColor, int progressPercent, String hint, boolean enabled) {
+        if (settingsSheet != null) {
+            settingsSheet.setUpdateState(label, textColor, progressPercent, hint, enabled);
+        }
+    }
+
+    public void setCaptureConfirmListener(CaptureConfirmView.Listener listener) {
+        captureConfirm.setListener(listener);
+    }
+
+    public void showCaptureConfirm(android.graphics.Bitmap preview, String caption) {
+        closePanels();
+        setChromeVisible(false);
+        captureConfirm.show(preview, caption);
+        syncGlass();
+    }
+
+    public void setCaptureConfirmSending() {
+        captureConfirm.setSending();
+    }
+
+    public void hideCaptureConfirm() {
+        captureConfirm.hide();
+        setChromeVisible(true);
+        scheduleGlassSync();
+    }
+
+    public boolean isCaptureConfirmShowing() {
+        return captureConfirm.isShowing();
+    }
+
+    /** Simplifies bottom deck when launched by WhatsApp/Telegram for a single photo or video. */
+    public void setExternalCaptureChrome(boolean external) {
+        bottom.thumbBtn.setVisibility(external ? View.INVISIBLE : View.VISIBLE);
+        bottom.modeSwitcher.setVisibility(external ? View.GONE : View.VISIBLE);
+        scheduleGlassSync();
     }
 }

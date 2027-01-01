@@ -19,6 +19,7 @@ import id.ginkgo.cinezoom.model.ReleaseInfo;
 import id.ginkgo.cinezoom.util.AppUpdater;
 import id.ginkgo.cinezoom.util.CrashLogger;
 import id.ginkgo.cinezoom.util.DeviceName;
+import id.ginkgo.cinezoom.util.ProcessingNotifier;
 import id.ginkgo.cinezoom.view.CameraScreenView;
 import id.ginkgo.cinezoom.view.GlassDialog;
 import id.ginkgo.cinezoom.view.SettingsGlassSheet;
@@ -35,6 +36,12 @@ public final class SettingsController implements SettingsGlassSheet.Callbacks {
     private boolean testing = false;
     private boolean checkingUpdate = false;
     private boolean downloadingUpdate = false;
+    private ReleaseInfo availableUpdate = null;
+    private String updateLabel = "Cek Update (GitHub)";
+    private int updateColor = 0xFFFFFFFF;
+    private int updateProgress = -1;
+    private String updateHint = null;
+    private boolean updateClickable = true;
 
     public SettingsController(Activity activity, CameraState state, CameraScreenView view,
                               CameraSession session, LivePhotoController livePhoto,
@@ -56,6 +63,20 @@ public final class SettingsController implements SettingsGlassSheet.Callbacks {
         File crash = CrashLogger.logFile(activity);
         view.showSettings(CrashLogger.versionName(activity), cameras, summary,
                 crash != null && crash.exists(), this);
+        syncUpdateUi();
+    }
+
+    private void setUpdateUi(String label, int color, int progressPct, String hint, boolean clickable) {
+        this.updateLabel = label;
+        this.updateColor = color;
+        this.updateProgress = progressPct;
+        this.updateHint = hint;
+        this.updateClickable = clickable;
+        syncUpdateUi();
+    }
+
+    private void syncUpdateUi() {
+        view.setSettingsUpdateState(updateLabel, updateColor, updateProgress, updateHint, updateClickable);
     }
 
     @Override
@@ -148,6 +169,11 @@ public final class SettingsController implements SettingsGlassSheet.Callbacks {
 
     @Override
     public void onCheckUpdateRequested() {
+        if (downloadingUpdate || checkingUpdate) return;
+        if (availableUpdate != null) {
+            showUpdateDialog(availableUpdate, CrashLogger.versionName(activity));
+            return;
+        }
         checkForUpdates(false);
     }
 
@@ -163,7 +189,9 @@ public final class SettingsController implements SettingsGlassSheet.Callbacks {
     private void checkForUpdates(boolean quiet) {
         if (checkingUpdate || downloadingUpdate) return;
         checkingUpdate = true;
-        if (!quiet) Toast.makeText(activity, "Mengecek update GitHub...", Toast.LENGTH_SHORT).show();
+        if (!quiet) {
+            setUpdateUi("Mengecek update…", 0xCCFFFFFF, -1, null, false);
+        }
         final String currentVer = CrashLogger.versionName(activity);
         new Thread(() -> {
             try {
@@ -173,12 +201,16 @@ public final class SettingsController implements SettingsGlassSheet.Callbacks {
                     checkingUpdate = false;
                     if (activity.isFinishing()) return;
                     if (!info.isNewerThan(currentVer)) {
+                        availableUpdate = null;
                         if (!quiet) {
-                            Toast.makeText(activity, "CineZoom v" + currentVer + " sudah versi terbaru",
-                                    Toast.LENGTH_SHORT).show();
+                            setUpdateUi("Sudah versi terbaru (v" + currentVer + ")",
+                                    0xFF30D158, -1, "Ketuk untuk cek ulang", true);
                         }
                         return;
                     }
+                    availableUpdate = info;
+                    setUpdateUi("Update tersedia · " + info.tagName,
+                            0xFFFFD60A, -1, "Ketuk untuk lihat & pasang pembaruan", true);
                     if (quiet && (state.isRecording() || AppUpdater.isSkipped(activity, info.version))) {
                         return;
                     }
@@ -188,8 +220,9 @@ public final class SettingsController implements SettingsGlassSheet.Callbacks {
                 activity.runOnUiThread(() -> {
                     checkingUpdate = false;
                     if (!quiet && !activity.isFinishing()) {
-                        Toast.makeText(activity, "Gagal cek update: " + e.getMessage(),
-                                Toast.LENGTH_LONG).show();
+                        String err = e.getMessage() != null ? e.getMessage() : "Koneksi gagal";
+                        setUpdateUi("Gagal cek update · Coba lagi",
+                                0xFFFF6961, -1, err, true);
                     }
                 });
             }
@@ -218,32 +251,47 @@ public final class SettingsController implements SettingsGlassSheet.Callbacks {
     private void startUpdateDownload(ReleaseInfo info) {
         if (downloadingUpdate) return;
         if (!AppUpdater.canInstallPackages(activity)) {
-            Toast.makeText(activity, "Izinkan 'Install unknown apps' untuk CineZoom dulu, lalu ketuk Update lagi.",
-                    Toast.LENGTH_LONG).show();
+            setUpdateUi("Update tersedia · " + info.tagName,
+                    0xFFFFD60A, -1, "Izinkan 'Install unknown apps' dulu, lalu ketuk lagi", true);
             activity.startActivity(AppUpdater.installPermissionIntent(activity));
             return;
         }
         downloadingUpdate = true;
-        Toast.makeText(activity, "Mengunduh CineZoom " + info.tagName + "...", Toast.LENGTH_SHORT).show();
-        final int[] lastMilestone = {0};
+        setUpdateUi("Mengunduh " + info.tagName + " · 0%",
+                0xFFFFD60A, 0, "Verifikasi SHA-256 otomatis setelah selesai", false);
+        ProcessingNotifier.showUpdateProgress(activity, "Mengunduh CineZoom " + info.tagName, "0%", 0);
         new Thread(() -> {
             try {
                 AppUpdater.downloadVerifyAndInstall(activity, info, pct -> {
-                    if (pct >= lastMilestone[0] + 25 && pct < 100) {
-                        lastMilestone[0] = pct;
-                        activity.runOnUiThread(() -> Toast.makeText(activity,
-                                "Mengunduh update " + pct + "%...", Toast.LENGTH_SHORT).show());
-                    }
+                    ProcessingNotifier.showUpdateProgress(
+                            activity,
+                            "Mengunduh CineZoom " + info.tagName,
+                            pct >= 100 ? "Memverifikasi SHA-256…" : (pct + "%"),
+                            pct);
+                    activity.runOnUiThread(() -> {
+                        if (activity.isFinishing()) return;
+                        if (pct >= 100) {
+                            setUpdateUi("Memverifikasi SHA-256…",
+                                    0xFFFFD60A, 100, "Menyiapkan pemasangan…", false);
+                        } else {
+                            setUpdateUi("Mengunduh " + info.tagName + " · " + pct + "%",
+                                    0xFFFFD60A, pct, "Mengunduh paket pembaruan…", false);
+                        }
+                    });
                 });
+                ProcessingNotifier.clearUpdateProgress(activity);
                 activity.runOnUiThread(() -> {
                     downloadingUpdate = false;
-                    Toast.makeText(activity, "Verifikasi SHA-256 cocok! Membuka installer...",
-                            Toast.LENGTH_SHORT).show();
+                    setUpdateUi("Membuka installer " + info.tagName + "…",
+                            0xFF30D158, 100, "SHA-256 cocok · konfirmasi pemasangan", true);
                 });
             } catch (Exception e) {
+                ProcessingNotifier.clearUpdateProgress(activity);
                 activity.runOnUiThread(() -> {
                     downloadingUpdate = false;
-                    Toast.makeText(activity, "Update gagal: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                    String err = e.getMessage() != null ? e.getMessage() : "Unduhan terputus";
+                    setUpdateUi("Update gagal · Coba lagi",
+                            0xFFFF6961, -1, err, true);
                 });
             }
         }, "CineZoomUpdateDL").start();

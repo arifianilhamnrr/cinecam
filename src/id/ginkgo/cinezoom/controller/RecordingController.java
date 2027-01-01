@@ -11,6 +11,7 @@ import android.view.Surface;
 import android.widget.Toast;
 
 import java.util.Locale;
+import java.util.function.Consumer;
 
 import id.ginkgo.cinezoom.gl.GlVideoEngine;
 import id.ginkgo.cinezoom.gl.VideoFinisher;
@@ -24,6 +25,7 @@ import id.ginkgo.cinezoom.model.CameraProfile;
 import id.ginkgo.cinezoom.model.CameraState;
 import id.ginkgo.cinezoom.model.CaptureMode;
 import id.ginkgo.cinezoom.model.TapTrack;
+import id.ginkgo.cinezoom.util.ProcessingNotifier;
 import id.ginkgo.cinezoom.view.CameraScreenView;
 
 /** Video, slo-mo and time-lapse recording. */
@@ -36,8 +38,9 @@ public final class RecordingController {
     private final LivePhotoController livePhoto;
     private final VideoRecorder recorder;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private Runnable onSaved;
+    private Consumer<Uri> onSaved;
     private final FinishingController finishing;
+    private int durationLimitSec = 0;
     /** Taps of the running recording when it will be finished afterwards, else null. */
     private TapTrack taps;
     private float finishingFStop;
@@ -54,6 +57,10 @@ public final class RecordingController {
             String prefix = state.mode() == CaptureMode.TIMELAPSE ? "LAPSE "
                     : (state.mode() == CaptureMode.SLOMO ? "SLO-MO " : "REC  ");
             view.setRecordingTime(String.format(Locale.US, "%s%02d:%02d", prefix, sec / 60, sec % 60));
+            if (durationLimitSec > 0 && sec >= durationLimitSec) {
+                stop();
+                return;
+            }
             mainHandler.postDelayed(this, 250);
         }
     };
@@ -71,8 +78,12 @@ public final class RecordingController {
         this.recorder = new VideoRecorder(activity);
     }
 
-    public void setOnSaved(Runnable onSaved) {
+    public void setOnSaved(Consumer<Uri> onSaved) {
         this.onSaved = onSaved;
+    }
+
+    public void setDurationLimitSec(int seconds) {
+        this.durationLimitSec = Math.max(0, seconds);
     }
 
     public void toggle() {
@@ -221,20 +232,27 @@ public final class RecordingController {
 
         final TapTrack track = taps;
         taps = null;
+        ProcessingNotifier.showVideoProcessing(activity, "Menyimpan video…", -1);
         GlVideoEngine gl = session.gl();
         if (gl == null) {
-            finish(recorder.stop(), track);
+            Uri saved = recorder.stop();
+            if (saved != null && track != null) {
+                finish(saved, track);
+            } else {
+                ProcessingNotifier.clearVideoProcessing(activity);
+            }
+            if (onSaved != null) onSaved.accept(saved);
             return;
         }
         gl.detachEncoderSurface(() -> {
             Uri saved = recorder.stop();
             mainHandler.post(() -> {
-                if (onSaved != null) onSaved.run();
-                if (saved == null) return;
-                finish(saved, track);
-                String kind = state.mode() == CaptureMode.TIMELAPSE ? "Time-Lapse"
-                        : (state.mode() == CaptureMode.SLOMO ? "Slo-Mo" : "Video");
-                Toast.makeText(activity, kind + " tersimpan di DCIM/CineZoom", Toast.LENGTH_SHORT).show();
+                if (saved != null && track != null) {
+                    finish(saved, track);
+                } else {
+                    ProcessingNotifier.clearVideoProcessing(activity);
+                }
+                if (onSaved != null) onSaved.accept(saved);
             });
         });
     }
@@ -245,11 +263,24 @@ public final class RecordingController {
         leaveRecordingState();
         final TapTrack track = taps;
         taps = null;
+        ProcessingNotifier.showVideoProcessing(activity, "Menyimpan video…", -1);
         GlVideoEngine gl = session.gl();
         if (gl != null) {
-            gl.detachEncoderSurfaceSync(() -> finish(recorder.stop(), track));
+            gl.detachEncoderSurfaceSync(() -> {
+                Uri saved = recorder.stop();
+                if (saved != null && track != null) {
+                    finish(saved, track);
+                } else {
+                    ProcessingNotifier.clearVideoProcessing(activity);
+                }
+            });
         } else {
-            finish(recorder.stop(), track);
+            Uri saved = recorder.stop();
+            if (saved != null && track != null) {
+                finish(saved, track);
+            } else {
+                ProcessingNotifier.clearVideoProcessing(activity);
+            }
         }
     }
 }

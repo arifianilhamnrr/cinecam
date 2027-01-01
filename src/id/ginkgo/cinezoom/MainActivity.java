@@ -6,7 +6,6 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
-import android.provider.MediaStore;
 import android.view.KeyEvent;
 import android.view.WindowManager;
 import android.widget.Toast;
@@ -14,21 +13,23 @@ import android.widget.Toast;
 import java.util.ArrayList;
 import java.util.List;
 
+import id.ginkgo.cinezoom.controller.CaptureIntent;
 import id.ginkgo.cinezoom.controller.GestureController;
 import id.ginkgo.cinezoom.controller.OrientationController;
 import id.ginkgo.cinezoom.controller.ScreenController;
 import id.ginkgo.cinezoom.model.AppSettings;
-import id.ginkgo.cinezoom.model.CaptureMode;
 import id.ginkgo.cinezoom.util.CrashLogger;
 
 /** The camera screen's entry point: lifecycle, permissions and hardware keys only. */
 public class MainActivity extends Activity {
     private static final int REQ_PERMS = 101;
+    private static final int REQ_NOTIF = 102;
 
     private AppSettings settings;
     private ScreenController screen;
     private boolean holdingVolume = false;
     private OrientationController orientation;
+    private CaptureIntent captureIntent = CaptureIntent.none();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -39,15 +40,16 @@ public class MainActivity extends Activity {
         settings = new AppSettings(this);
         screen = new ScreenController(this, settings);
         setContentView(screen.view());
-        screen.start();
         new GestureController(this, screen);
         orientation = new OrientationController(this, screen);
-        if (!applyCameraIntent(getIntent())) {
+        if (!applyCameraIntent(getIntent(), false)) {
             screen.restoreLastMode();
         }
+        screen.start();
 
         if (hasRequiredPermissions()) {
             screen.session().open();
+            requestNotificationPermissionIfNeeded();
         } else {
             requestRequiredPermissions();
         }
@@ -57,31 +59,17 @@ public class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        applyCameraIntent(intent);
+        applyCameraIntent(intent, true);
     }
 
-    private boolean applyCameraIntent(Intent intent) {
-        if (intent == null || intent.getAction() == null) return false;
-        String action = intent.getAction();
-        boolean secure = MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA_SECURE.equals(action)
-                || MediaStore.ACTION_IMAGE_CAPTURE_SECURE.equals(action);
-        if (secure) {
-            setShowWhenLocked(true);
+    private boolean applyCameraIntent(Intent intent, boolean fromNewIntent) {
+        CaptureIntent parsed = CaptureIntent.from(intent);
+        this.captureIntent = parsed;
+        setShowWhenLocked(parsed.secure);
+        if (parsed.kind != CaptureIntent.Kind.NONE) {
             setTurnScreenOn(true);
         }
-        if (MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA.equals(action)
-                || MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA_SECURE.equals(action)
-                || MediaStore.ACTION_IMAGE_CAPTURE.equals(action)
-                || MediaStore.ACTION_IMAGE_CAPTURE_SECURE.equals(action)) {
-            screen.openInMode(CaptureMode.PHOTO);
-            return true;
-        }
-        if (MediaStore.INTENT_ACTION_VIDEO_CAMERA.equals(action)
-                || MediaStore.ACTION_VIDEO_CAPTURE.equals(action)) {
-            screen.openInMode(CaptureMode.VIDEO);
-            return true;
-        }
-        return false;
+        return screen.applyCaptureIntent(parsed, fromNewIntent);
     }
 
     @Override
@@ -109,7 +97,8 @@ public class MainActivity extends Activity {
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         if ((keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
-                && settings.isVolumeShutterEnabled() && !screen.view().isSettingsOpen()) {
+                && settings.isVolumeShutterEnabled() && !screen.view().isSettingsOpen()
+                && !screen.view().isCaptureConfirmShowing()) {
             if (event.getRepeatCount() == 0) screen.onShutter();
             if (event.getRepeatCount() == 1) holdingVolume = screen.onShutterHeld();
             return true;
@@ -130,7 +119,13 @@ public class MainActivity extends Activity {
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
-        if (!screen.onBack()) super.onBackPressed();
+        if (screen.onBack()) return;
+        if (captureIntent.isExternalCapture()) {
+            setResult(RESULT_CANCELED);
+            finish();
+            return;
+        }
+        super.onBackPressed();
     }
 
     @Override
@@ -152,14 +147,26 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33) {
             perms.add(Manifest.permission.READ_MEDIA_IMAGES);
             perms.add(Manifest.permission.READ_MEDIA_VIDEO);
+            perms.add(Manifest.permission.POST_NOTIFICATIONS);
         } else {
             perms.add(Manifest.permission.READ_EXTERNAL_STORAGE);
         }
         requestPermissions(perms.toArray(new String[0]), REQ_PERMS);
     }
 
+    private void requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < 33) return;
+        if (captureIntent.secure || captureIntent.isExternalCapture()) return;
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return;
+        android.content.SharedPreferences p = getSharedPreferences("cinezoom_prefs", MODE_PRIVATE);
+        if (p.getBoolean("notif_perm_asked", false)) return;
+        p.edit().putBoolean("notif_perm_asked", true).apply();
+        requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
+    }
+
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        if (requestCode == REQ_NOTIF) return;
         if (requestCode != REQ_PERMS) return;
         if (hasRequiredPermissions()) {
             screen.session().open();

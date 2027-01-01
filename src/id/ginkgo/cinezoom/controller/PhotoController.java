@@ -14,10 +14,13 @@ import id.ginkgo.cinezoom.model.CaptureMode;
 import id.ginkgo.cinezoom.model.LensRole;
 import id.ginkgo.cinezoom.model.OrientationMath;
 import id.ginkgo.cinezoom.model.SubjectState;
+import id.ginkgo.cinezoom.util.ProcessingNotifier;
 import id.ginkgo.cinezoom.view.CameraScreenView;
 
 /** Still photos: self timer, selfie screen flash, and the options for post-processing. */
 public final class PhotoController {
+    private static final long PAUSE_NOTIF_SAFETY_MS = 15_000L;
+
     private final Activity activity;
     private final AppSettings settings;
     private final CameraState state;
@@ -50,6 +53,14 @@ public final class PhotoController {
     private boolean screenFlashActive = false;
     private float previousBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
     private final Runnable endFlashRunnable = this::endScreenFlash;
+    private final Runnable clearStaleNotification = this::clearStalePhotoNotification;
+
+    private void clearStalePhotoNotification() {
+        pendingFinishing = 0;
+        pendingSeries = 0;
+        seriesRunning = false;
+        ProcessingNotifier.clearPhotoProcessing(activity);
+    }
 
     public PhotoController(Activity activity, AppSettings settings, CameraState state, CameraScreenView view,
                            CameraSession session, LivePhotoController livePhoto, LutController luts,
@@ -99,20 +110,33 @@ public final class PhotoController {
 
     /** A processed photo reached the gallery. */
     public void onPhotoSaved() {
-        if (pendingFinishing > 0 && --pendingFinishing == 0 && pendingSeries == 0) view.hideProgress();
+        if (pendingFinishing > 0) pendingFinishing--;
+        if (pendingFinishing == 0 && pendingSeries == 0) {
+            mainHandler.removeCallbacks(clearStaleNotification);
+            ProcessingNotifier.clearPhotoProcessing(activity);
+        }
     }
 
     /** Capture or processing failed: nothing more will arrive. */
     public void onCameraError() {
-        stopWaiting();
-    }
-
-    /** Photos in work are still finished, just without showing it. */
-    public void stopWaiting() {
-        if (pendingFinishing > 0 || pendingSeries > 0) view.hideProgress();
+        mainHandler.removeCallbacks(clearStaleNotification);
         pendingFinishing = 0;
         pendingSeries = 0;
         seriesRunning = false;
+        ProcessingNotifier.clearPhotoProcessing(activity);
+    }
+
+    /**
+     * Called when leaving the camera screen. Background photo development keeps running and its
+     * status bar notification stays up like GCam until saved, guarded by a safety timeout in case
+     * an unstarted capture was aborted when the camera closed.
+     */
+    public void stopWaiting() {
+        seriesRunning = false;
+        if (pendingFinishing > 0 || pendingSeries > 0) {
+            mainHandler.removeCallbacks(clearStaleNotification);
+            mainHandler.postDelayed(clearStaleNotification, PAUSE_NOTIF_SAFETY_MS);
+        }
     }
 
     /** @return true when photos are now taken until {@link #stopSeries} */
@@ -132,9 +156,10 @@ public final class PhotoController {
     }
 
     public void onSeriesShot(int count) {
+        mainHandler.removeCallbacks(clearStaleNotification);
         pendingSeries++;
         view.tickShutter();
-        view.showProgress("Beruntun · " + count);
+        ProcessingNotifier.showPhotoProcessing(activity, "Foto beruntun · " + count);
     }
 
     public void onSeriesEnded() {
@@ -151,9 +176,10 @@ public final class PhotoController {
 
     private void showSeriesProgress() {
         if (pendingSeries > 0) {
-            view.showProgress("Menyimpan " + pendingSeries + " foto…");
+            ProcessingNotifier.showPhotoProcessing(activity, "Menyimpan " + pendingSeries + " foto…");
         } else if (pendingFinishing == 0) {
-            view.hideProgress();
+            mainHandler.removeCallbacks(clearStaleNotification);
+            ProcessingNotifier.clearPhotoProcessing(activity);
         }
     }
 
@@ -225,10 +251,19 @@ public final class PhotoController {
         doubleExposure.prepare(meta);
         final int rotation = state.deviceRotation();
         meta.livePhotoTicket = livePhoto.trigger(rotation);
-        if (meta.finishing || meta.multiFrame) {
-            pendingFinishing++;
-            view.showProgress("Memproses foto…");
+        mainHandler.removeCallbacks(clearStaleNotification);
+        pendingFinishing++;
+        String detail;
+        if (meta.multiFrame) {
+            detail = "Menggabungkan Detail+…";
+        } else if (meta.finishing || meta.portraitBokeh) {
+            detail = "Memproses efek potret…";
+        } else if (meta.doubleExposure != null) {
+            detail = "Memproses double exposure…";
+        } else {
+            detail = "Menyimpan foto…";
         }
+        ProcessingNotifier.showPhotoProcessing(activity, detail);
 
         if (state.isFront() && settings.getFlashMode() == AppSettings.FLASH_ON) {
             startScreenFlash();
@@ -238,6 +273,7 @@ public final class PhotoController {
                     current.capturePhoto(rotation, meta);
                 } else {
                     endScreenFlash();
+                    onPhotoSaved();
                 }
             }, 260L);
         } else {

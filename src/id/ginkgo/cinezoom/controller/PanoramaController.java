@@ -18,6 +18,7 @@ import id.ginkgo.cinezoom.media.pano.PanoramaStitcher;
 import id.ginkgo.cinezoom.model.AppSettings;
 import id.ginkgo.cinezoom.model.CameraProfile;
 import id.ginkgo.cinezoom.model.CameraState;
+import id.ginkgo.cinezoom.util.ProcessingNotifier;
 import id.ginkgo.cinezoom.view.CameraScreenView;
 import id.ginkgo.cinezoom.view.PanoramaGuideView;
 
@@ -128,7 +129,7 @@ public final class PanoramaController implements GlVideoEngine.FrameTap, SensorE
         final PhotoPostProcessor.PhotoMeta meta = buildMeta();
         final PanoramaStitcher finished = stitcher;
         final HandlerThread done = thread;
-        view.showProgress("Menyimpan panorama…");
+        ProcessingNotifier.showPhotoProcessing(activity, "Menyimpan panorama…");
         worker.post(() -> {
             save(finished, meta);
             done.quitSafely();
@@ -152,25 +153,24 @@ public final class PanoramaController implements GlVideoEngine.FrameTap, SensorE
     }
 
     private void save(PanoramaStitcher finished, PhotoPostProcessor.PhotoMeta meta) {
-        String message;
+        String errorMessage = null;
         try {
             PanoramaStitcher.Image image = finished.finish();
             if (image == null) {
-                message = "Panorama terlalu pendek, geser lebih jauh";
+                errorMessage = "Panorama terlalu pendek, geser lebih jauh";
             } else {
                 Bitmap bitmap = Bitmap.createBitmap(image.width, image.height, Bitmap.Config.ARGB_8888);
                 bitmap.setPixels(image.pixels, 0, image.width, 0, 0, image.width, image.height);
                 PhotoPostProcessor.savePanorama(activity, bitmap, meta);
-                message = "Panorama tersimpan di DCIM/CineZoom";
             }
         } catch (Throwable e) {
             Log.e(TAG, "Saving the panorama failed", e);
-            message = "Gagal menyimpan panorama";
+            errorMessage = "Gagal menyimpan panorama";
         }
-        final String result = message;
+        ProcessingNotifier.clearPhotoProcessing(activity);
+        final String err = errorMessage;
         activity.runOnUiThread(() -> {
-            view.hideProgress();
-            toast(result);
+            if (err != null) toast(err);
             if (onSaved != null) onSaved.run();
         });
     }

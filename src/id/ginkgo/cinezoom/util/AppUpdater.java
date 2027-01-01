@@ -162,7 +162,7 @@ public final class AppUpdater {
                     done += r;
                     if (progressCb != null && total > 0) {
                         int pct = (int) Math.min(100, (done * 100L) / total);
-                        if (pct != lastPct && (pct - lastPct >= 5 || pct == 100)) {
+                        if (pct != lastPct) {
                             lastPct = pct;
                             progressCb.onProgress(pct);
                         }

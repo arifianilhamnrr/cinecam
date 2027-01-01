@@ -61,6 +61,11 @@ public class SettingsGlassSheet extends FrameLayout {
     private final TextView[] stampBtns = new TextView[VideoStamp.values().length];
     private final TextView[] styleBtns = new TextView[WatermarkStyle.values().length];
     private TextView crashBtn;
+    private FrameLayout updateBtnContainer;
+    private View updateProgressFill;
+    private TextView updateBtn;
+    private TextView updateHintText;
+    private int updateProgressPct = -1;
 
     public SettingsGlassSheet(Context context, AppSettings settings, String versionName,
                               String lensSummary, int highResMegapixels, boolean hasCrashLog,
@@ -426,22 +431,47 @@ public class SettingsGlassSheet extends FrameLayout {
         });
         infoGroup.addView(reportBtn);
 
-        TextView updateBtn = new TextView(context);
+        updateBtnContainer = new FrameLayout(context);
+        updateBtnContainer.setBackground(LiquidGlassDrawable.pill(d, false, false, tint));
+        updateBtnContainer.setClipToOutline(true);
+        LinearLayout.LayoutParams ubLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        ubLp.topMargin = dp(8);
+        updateBtnContainer.setLayoutParams(ubLp);
+
+        updateProgressFill = new View(context);
+        GradientDrawable fillBg = new GradientDrawable();
+        fillBg.setColor(0x55FFD60A);
+        fillBg.setCornerRadius(dp(20));
+        updateProgressFill.setBackground(fillBg);
+        updateProgressFill.setVisibility(View.GONE);
+        updateBtnContainer.addView(updateProgressFill, new FrameLayout.LayoutParams(
+                0, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.START));
+
+        updateBtn = new TextView(context);
         updateBtn.setText("Cek Update (GitHub)");
         updateBtn.setTextColor(Color.WHITE);
         updateBtn.setTextSize(12f);
         updateBtn.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
         updateBtn.setGravity(Gravity.CENTER);
         updateBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
-        updateBtn.setBackground(LiquidGlassDrawable.pill(d, false, false, tint));
-        LinearLayout.LayoutParams ubLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        ubLp.topMargin = dp(8);
-        updateBtn.setLayoutParams(ubLp);
-        updateBtn.setOnClickListener(v -> {
+        updateBtnContainer.addView(updateBtn, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
+        updateBtnContainer.setOnClickListener(v -> {
             if (callbacks != null) callbacks.onCheckUpdateRequested();
         });
-        infoGroup.addView(updateBtn);
+        updateBtnContainer.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or2, ob) -> applyUpdateProgressWidth());
+        infoGroup.addView(updateBtnContainer);
+
+        updateHintText = new TextView(context);
+        updateHintText.setTextColor(0xAAFFFFFF);
+        updateHintText.setTextSize(10.5f);
+        updateHintText.setGravity(Gravity.CENTER);
+        updateHintText.setVisibility(View.GONE);
+        LinearLayout.LayoutParams uhLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        uhLp.topMargin = dp(4);
+        infoGroup.addView(updateHintText, uhLp);
 
         if (hasCrashLog) {
             crashBtn = new TextView(context);
@@ -671,6 +701,43 @@ public class SettingsGlassSheet extends FrameLayout {
         if (withDivider) {
             addDivider(parent);
         }
+    }
+
+    /** Updates the inline update button label, progress fill (0..100 or <0 hidden), and subtitle hint. */
+    public void setUpdateState(String label, int textColor, int progressPercent, String hint, boolean clickable) {
+        if (updateBtn == null || updateBtnContainer == null) return;
+        updateBtn.setText(label != null ? label : "Cek Update (GitHub)");
+        updateBtn.setTextColor(textColor);
+        updateBtnContainer.setClickable(clickable);
+        updateBtnContainer.setAlpha(clickable || progressPercent >= 0 ? 1.0f : 0.72f);
+        updateProgressPct = progressPercent;
+        applyUpdateProgressWidth();
+        if (updateHintText != null) {
+            if (hint != null && !hint.isEmpty()) {
+                updateHintText.setText(hint);
+                updateHintText.setVisibility(View.VISIBLE);
+            } else {
+                updateHintText.setVisibility(View.GONE);
+            }
+        }
+    }
+
+    private void applyUpdateProgressWidth() {
+        if (updateProgressFill == null || updateBtnContainer == null) return;
+        if (updateProgressPct < 0) {
+            updateProgressFill.setVisibility(View.GONE);
+            return;
+        }
+        int totalW = updateBtnContainer.getWidth();
+        if (totalW <= 0) return;
+        int clamped = Math.max(0, Math.min(100, updateProgressPct));
+        int targetW = Math.round(totalW * (clamped / 100f));
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) updateProgressFill.getLayoutParams();
+        if (lp.width != targetW) {
+            lp.width = targetW;
+            updateProgressFill.setLayoutParams(lp);
+        }
+        updateProgressFill.setVisibility(clamped > 0 ? View.VISIBLE : View.GONE);
     }
 
     private static String formatGlassLabel(float level) {

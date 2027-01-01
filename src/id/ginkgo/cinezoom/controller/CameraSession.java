@@ -43,7 +43,7 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         void onCameraReconfigured();
         void onShutterFired();
         void onFailure(String message);
-        void onPhotoSaved(boolean isRaw);
+        void onPhotoSaved(Uri uri, boolean isRaw);
         void onPhotoSkipped();
         void onSeriesShot(int count);
         void onSeriesPhotoDone();
@@ -522,7 +522,7 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
 
     @Override
     public void onPhotoSaved(Uri uri, boolean isRaw) {
-        mainHandler.post(() -> listener.onPhotoSaved(isRaw));
+        mainHandler.post(() -> listener.onPhotoSaved(uri, isRaw));
     }
 
     @Override
