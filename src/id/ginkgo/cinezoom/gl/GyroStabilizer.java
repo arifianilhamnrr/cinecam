@@ -157,7 +157,8 @@ public class GyroStabilizer implements SensorEventListener {
     private void useCalibrationOf(String key) {
         lensKey = key;
         calibrator = null;
-        triesLeft = CALIBRATION_TRIES;
+        boolean alreadySolved = found.contains(key + " offset");
+        triesLeft = alreadySolved ? 0 : CALIBRATION_TRIES;
         offsetNs = found.getLong(key + " offset", 0L);
         optics.scaleX = found.getFloat(key + " x", 1f);
         optics.scaleY = found.getFloat(key + " y", 1f);

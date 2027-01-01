@@ -266,11 +266,25 @@ public class Camera2Engine {
     private Integer manualWbKelvin = null;
     private Float manualFocusDiopters = null; // null = Auto AF
 
-    // Swap tracking
+    // Swap & clean Android 17 close-before-reopen tracking
     private boolean expectingFirstFrame = false;
     private boolean swapping = false;
     private CameraProfile queuedSwapProfile = null;
     private float queuedSwapZoom = 1.0f;
+    private int pendingCloseCount = 0;
+    private CameraProfile deferredOpenProfile = null;
+    private boolean activeSupportsPerFrameZoom = false;
+    private final Runnable deferredOpenFallbackRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (deferredOpenProfile != null) {
+                CameraProfile p = deferredOpenProfile;
+                deferredOpenProfile = null;
+                pendingCloseCount = 0;
+                openCameraDeviceNow(p);
+            }
+        }
+    };
 
     // Repeating request coalescing + 4K ISP rate limiting (prevents 4K zoom stutter on SD 665)
     private boolean repeatingPending = false;
@@ -301,6 +315,30 @@ public class Camera2Engine {
         camThread = new HandlerThread("CineZoomCamera");
         camThread.start();
         camHandler = new Handler(camThread.getLooper());
+    }
+
+    /** Synchronously stops repeating and closes active/standby cameras before GL surface recreation. */
+    public void closeSync() {
+        Handler h = camHandler;
+        if (h == null) return;
+        final Object lock = new Object();
+        boolean posted = h.post(() -> {
+            try {
+                closeCurrentCameraInternal();
+            } finally {
+                synchronized (lock) {
+                    lock.notifyAll();
+                }
+            }
+        });
+        if (posted) {
+            synchronized (lock) {
+                try {
+                    lock.wait(450);
+                } catch (InterruptedException ignored) {
+                }
+            }
+        }
     }
 
     public void stop() {
@@ -1331,17 +1369,61 @@ public class Camera2Engine {
         }
         activeProfile = profile;
         forgetTapFocus(); // the point belonged to another lens or session
+        if (pendingCloseCount > 0) {
+            deferredOpenProfile = profile;
+            camHandler.removeCallbacks(deferredOpenFallbackRunnable);
+            camHandler.postDelayed(deferredOpenFallbackRunnable, 160L);
+            return;
+        }
+        openCameraDeviceNow(profile);
+    }
+
+    private void handleDeviceClosed() {
+        if (pendingCloseCount > 0) pendingCloseCount--;
+        if (pendingCloseCount == 0 && deferredOpenProfile != null && camHandler != null) {
+            camHandler.removeCallbacks(deferredOpenFallbackRunnable);
+            final CameraProfile p = deferredOpenProfile;
+            deferredOpenProfile = null;
+            // Brief 20ms breath lets Android 17 cameraserver finish releasing HAL streams cleanly
+            camHandler.postDelayed(() -> {
+                if (cameraDevice == null && activeProfile == p && camHandler != null) {
+                    openCameraDeviceNow(p);
+                }
+            }, 20L);
+        }
+    }
+
+    private static boolean supportsPerFrameZoom(CameraCharacteristics cc) {
+        if (cc == null) return false;
+        Integer lvl = cc.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL);
+        return lvl != null && (lvl == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL
+                || lvl == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3);
+    }
+
+    @SuppressLint("MissingPermission")
+    private void openCameraDeviceNow(CameraProfile profile) {
+        if (camHandler == null || previewSurface == null || !previewSurface.isValid() || profile == null) {
+            swapping = false;
+            return;
+        }
         try {
             activeChars = cameraManager.getCameraCharacteristics(profile.cameraId);
+            activeSupportsPerFrameZoom = supportsPerFrameZoom(activeChars);
             cameraManager.openCamera(profile.cameraId, new CameraDevice.StateCallback() {
                 @Override
                 public void onOpened(CameraDevice camera) {
-                    if (camHandler == null) {
-                        try { camera.close(); } catch (Exception ignored) {}
+                    if (camHandler == null || activeProfile != profile) {
+                        pendingCloseCount++;
+                        try { camera.close(); } catch (Exception ignored) { handleDeviceClosed(); }
                         return;
                     }
                     cameraDevice = camera;
                     createSessionInternal();
+                }
+
+                @Override
+                public void onClosed(CameraDevice camera) {
+                    handleDeviceClosed();
                 }
 
                 @Override
@@ -1708,7 +1790,8 @@ public class Camera2Engine {
     private final CameraCaptureSession.CaptureCallback repeatingCallback = new CameraCaptureSession.CaptureCallback() {
         @Override
         public void onCaptureStarted(CameraCaptureSession session, CaptureRequest request, long timestamp, long frameNumber) {
-            if (session != captureSession || callback == null || activeProfile == null || timestamp <= 0L) return;
+            if (!activeSupportsPerFrameZoom || session != captureSession
+                    || callback == null || activeProfile == null || timestamp <= 0L) return;
             callback.onFrameIspZoomDelivered(activeProfile, timestamp, readRequestZoom(request));
         }
 
@@ -2059,11 +2142,17 @@ public class Camera2Engine {
                 @Override
                 public void onOpened(CameraDevice camera) {
                     if (standby != slot || camHandler == null) {
-                        try { camera.close(); } catch (Exception ignored) {}
+                        pendingCloseCount++;
+                        try { camera.close(); } catch (Exception ignored) { handleDeviceClosed(); }
                         return;
                     }
                     slot.device = camera;
                     createStandbySessionInternal(slot, photoMode, false);
+                }
+
+                @Override
+                public void onClosed(CameraDevice camera) {
+                    handleDeviceClosed();
                 }
 
                 @Override
@@ -2266,6 +2355,7 @@ public class Camera2Engine {
         // Promote incoming standby to active
         activeProfile = incoming.profile;
         activeChars = incoming.chars;
+        activeSupportsPerFrameZoom = supportsPerFrameZoom(activeChars);
         cameraDevice = incoming.device;
         captureSession = incoming.session;
         previewBuilder = incoming.builder;
@@ -2332,8 +2422,14 @@ public class Camera2Engine {
         StandbySlot s = standby;
         standby = null;
         if (s != null) {
-            try { if (s.session != null) s.session.close(); } catch (Exception ignored) {}
-            try { if (s.device != null) s.device.close(); } catch (Exception ignored) {}
+            if (s.session != null) {
+                try { s.session.stopRepeating(); } catch (Exception ignored) {}
+                try { s.session.close(); } catch (Exception ignored) {}
+            }
+            if (s.device != null) {
+                pendingCloseCount++;
+                try { s.device.close(); } catch (Exception ignored) { handleDeviceClosed(); }
+            }
             try { if (s.jpegReader != null) s.jpegReader.close(); } catch (Exception ignored) {}
         }
         if ((wasReady || markRejected) && callback != null) {
@@ -2346,12 +2442,18 @@ public class Camera2Engine {
         finishBurst(); // no more frames will come
         endSeries();
         lateFrames = 0;
+        repeatingPending = false;
+        deferredOpenProfile = null;
         if (camHandler != null) {
             camHandler.removeCallbacks(precaptureTimeoutRunnable);
+            camHandler.removeCallbacks(applyRepeatingRunnable);
+            camHandler.removeCallbacks(deferredOpenFallbackRunnable);
         }
         captureState = CAPTURE_STATE_IDLE;
         try {
             if (captureSession != null) {
+                try { captureSession.stopRepeating(); } catch (Exception ignored) {}
+                try { captureSession.abortCaptures(); } catch (Exception ignored) {}
                 captureSession.close();
                 captureSession = null;
             }
@@ -2359,8 +2461,10 @@ public class Camera2Engine {
         }
         try {
             if (cameraDevice != null) {
-                cameraDevice.close();
+                CameraDevice d = cameraDevice;
                 cameraDevice = null;
+                pendingCloseCount++;
+                try { d.close(); } catch (Exception ignored) { handleDeviceClosed(); }
             }
         } catch (Exception ignored) {
         }

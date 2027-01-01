@@ -590,13 +590,14 @@ public class GlVideoEngine {
     // QWEA0 Liquid Glass shapes rendered on Preview
     private volatile GlassShape[] glassShapes = new GlassShape[0];
     private long lastBlurBackdropMs = 0L;
+    private boolean outgoingDirty = false;
 
     // Encoder state (supports normal, True 4K landscape -90deg rotation, Time-Lapse, and True High-Speed Slo-Mo!)
     private Runnable onEncoderFrameRendered;
     private long recordingStartNs = 0L;
     private long lastEncoderWallNs = 0L;
     private long lastEncoderPtsNs = -1L;
-    private volatile long lastPreviewRenderNs = 0L;
+    private volatile long lastPreviewWallNs = 0L;
     private int targetEncoderFps = 30;
     private int timeLapseStride = 1;       // >1 for Time-Lapse (capture 1 of every N frames)
     private int timeLapseFrameCounter = 0;
@@ -607,7 +608,7 @@ public class GlVideoEngine {
     private float slowMoPtsMultiplier = 1.0f;
     private int slowMoIncomingCounter = 0;
     private boolean encoderRotateLandscape90 = false;
-    private boolean bridgeTickerRunning = false;
+    private volatile boolean bridgeTickerRunning = false;
     private volatile boolean zoomPreviewPending = false;
 
     private final Runnable zoomPreviewTickRunnable = new Runnable() {
@@ -722,6 +723,10 @@ public class GlVideoEngine {
                 previewEglSurface = null;
             }
             if (surface.isValid()) {
+                try {
+                    surface.setFrameRate(0f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+                } catch (Exception ignored) {
+                }
                 previewW = Math.max(1, width);
                 previewH = Math.max(1, height);
                 previewEglSurface = eglCore.createWindowSurface(surface);
@@ -887,11 +892,13 @@ public class GlVideoEngine {
     private void scheduleZoomPreviewRedraw() {
         Handler h = glHandler;
         if (h == null || zoomPreviewPending) return;
+        // bridgeTickRunnable already renders every 16ms while waiting for a single-camera swap
+        if (waitingForNewLensFrame && bridgeTickerRunning) return;
         // During video recording, avoid flooding glThread with extra preview redraws that compete with encoder frames
         long minIntervalNs = (encoderEglSurface != null) ? 28_000_000L : 14_000_000L;
         zoomPreviewPending = true;
         long nowNs = System.nanoTime();
-        long elapsedNs = nowNs - lastPreviewRenderNs;
+        long elapsedNs = nowNs - lastPreviewWallNs;
         long delayMs = (elapsedNs >= (minIntervalNs - 2_000_000L))
                 ? 0L
                 : Math.max(1L, (minIntervalNs - elapsedNs) / 1_000_000L);
@@ -1017,13 +1024,14 @@ public class GlVideoEngine {
             outgoingBufW = cameraBufW;
             outgoingBufH = cameraBufH;
             outgoingWasAux = fromAux;
+            outgoingDirty = false;
             liveCrossfade = false;
             activeCrossfadeDurationMs = fromAux ? CROSSFADE_DURATION_MS : MAIN_TO_UW_CROSSFADE_MS;
             frozenBaseGlobalZoom = Math.max(0.4f, currentGlobalZoom);
             frozenSourceScale = fromAux
                     ? Math.max(1.0f, Math.min(4.0f, frozenBaseGlobalZoom / Math.max(0.4f, fromBase)))
                     : (gpuZoomForMain ? Math.max(1.0f, Math.min(8.0f, frozenBaseGlobalZoom)) : 1.0f);
-            liveGlobalZoom = frozenBaseGlobalZoom;
+            // Keep volatile liveGlobalZoom advancing from Choreographer (never snap it backwards!)
             waitingForNewLensFrame = true;
             newLensSignaled = false;
             settleFramesRemaining = 2;
@@ -1077,7 +1085,7 @@ public class GlVideoEngine {
             frozenSourceScale = fromAux
                     ? Math.max(1.0f, Math.min(4.0f, frozenBaseGlobalZoom / safeFromBase))
                     : (outgoingGpuMain ? Math.max(1.0f, Math.min(8.0f, frozenBaseGlobalZoom)) : 1.0f);
-            liveGlobalZoom = frozenBaseGlobalZoom;
+            // Never snap volatile liveGlobalZoom backwards during a fast Choreographer zoom ramp!
 
             if (slotHasFrame[target]) {
                 // Both cameras are live: zero freeze, immediate live-to-live optical crossfade!
@@ -1085,6 +1093,7 @@ public class GlVideoEngine {
                 newLensSignaled = false;
                 bridgeTickerRunning = false;
                 liveCrossfade = slotHasFrame[prev];
+                outgoingDirty = slotHasFrame[prev];
                 crossfading = slotHasFrame[prev];
                 crossfadeStartMs = SystemClock.uptimeMillis();
                 activeCrossfadeDurationMs = fromAux ? LIVE_CROSSFADE_DURATION_MS : MAIN_TO_UW_CROSSFADE_MS;
@@ -1095,6 +1104,7 @@ public class GlVideoEngine {
                     captureSlotFrameToFbo(prev, fboFrozenId, FROZEN_W, FROZEN_H, identityMatrix);
                 }
                 liveCrossfade = false;
+                outgoingDirty = false;
                 activeCrossfadeDurationMs = fromAux ? CROSSFADE_DURATION_MS : MAIN_TO_UW_CROSSFADE_MS;
                 waitingForNewLensFrame = true;
                 newLensSignaled = true;
@@ -1106,6 +1116,86 @@ public class GlVideoEngine {
                 }
             }
         });
+    }
+
+    /**
+     * Releases and recreates both OES SurfaceTextures + Surfaces and resets all frame timing/tickers.
+     * Call after closing the previous camera when switching resolution/FPS/mode so Android 17
+     * BLASTBufferQueue & Qualcomm HAL get brand-new gralloc buffer pools with zero lingering lag.
+     */
+    public Surface[] recreateCameraSurfacesSync() {
+        Handler h = glHandler;
+        if (h == null) return null;
+        final Surface[][] result = new Surface[1][];
+        final Object lock = new Object();
+        boolean posted = h.post(() -> {
+            try {
+                if (eglCore == null) return;
+                h.removeCallbacks(bridgeTickRunnable);
+                h.removeCallbacks(zoomPreviewTickRunnable);
+                bridgeTickerRunning = false;
+                zoomPreviewPending = false;
+                waitingForNewLensFrame = false;
+                newLensSignaled = false;
+                crossfading = false;
+                liveCrossfade = false;
+                outgoingDirty = false;
+                sceneDrawn = false;
+                patchDrawn = false;
+                usualDelayNs = -1L;
+                lastPreviewWallNs = 0L;
+                lastBlurBackdropMs = 0L;
+                lastSceneMs = 0L;
+                lastColorMatchMs = 0L;
+
+                eglCore.makeDummyCurrent();
+                for (int i = 0; i < 2; i++) {
+                    if (slotSurfaces[i] != null) {
+                        try { slotSurfaces[i].release(); } catch (Exception ignored) {}
+                        slotSurfaces[i] = null;
+                    }
+                    if (slotSurfaceTextures[i] != null) {
+                        try { slotSurfaceTextures[i].setOnFrameAvailableListener(null); } catch (Exception ignored) {}
+                        try { slotSurfaceTextures[i].release(); } catch (Exception ignored) {}
+                        slotSurfaceTextures[i] = null;
+                    }
+                    slotHasFrame[i] = false;
+                    Matrix.setIdentityM(slotStMatrices[i], 0);
+                }
+                for (int i = 0; i < 2; i++) {
+                    final int slot = i;
+                    slotSurfaceTextures[i] = new SurfaceTexture(oesTexIds[i]);
+                    slotSurfaceTextures[i].setDefaultBufferSize(slotBufW[i], slotBufH[i]);
+                    slotSurfaceTextures[i].setOnFrameAvailableListener(st -> onSlotFrameAvailable(slot), h);
+                    slotSurfaces[i] = new Surface(slotSurfaceTextures[i]);
+                }
+                activeSlot = 0;
+                outgoingSlot = 0;
+                oesTexId = oesTexIds[0];
+                stMatrix = slotStMatrices[0];
+                cameraBufW = slotBufW[0];
+                cameraBufH = slotBufH[0];
+                cameraSurfaceTexture = slotSurfaceTextures[0];
+                cameraSurface = slotSurfaces[0];
+                hasFrame = false;
+                resetSegmenter = true;
+                resetIspZoomHistory(appliedIspGlobalZoom);
+                result[0] = new Surface[]{ slotSurfaces[0], slotSurfaces[1] };
+            } finally {
+                synchronized (lock) {
+                    lock.notifyAll();
+                }
+            }
+        });
+        if (posted) {
+            synchronized (lock) {
+                try {
+                    lock.wait(600);
+                } catch (InterruptedException ignored) {
+                }
+            }
+        }
+        return result[0];
     }
 
     /** Resets GL input to a single slot (e.g. when reopening in single-camera mode). */
@@ -1124,6 +1214,9 @@ public class GlVideoEngine {
             slotHasFrame[1 - target] = false;
             hasFrame = slotHasFrame[target];
             liveCrossfade = false;
+            outgoingDirty = false;
+            usualDelayNs = -1L;
+            lastPreviewWallNs = 0L;
             resetIspZoomHistory(appliedIspGlobalZoom);
         });
     }
@@ -1285,6 +1378,7 @@ public class GlVideoEngine {
             return;
         }
         if (slot != activeSlot) {
+            if (slot == outgoingSlot) outgoingDirty = true;
             // Standby lens stays hot and drained without triggering extra renders
             return;
         }
@@ -1310,7 +1404,9 @@ public class GlVideoEngine {
             }
         }
         renderAllOutputs(evenTime(timestampNs));
-        if (gyroStabilizer.wantsSample()) sampleForGyro();
+        boolean allowGyroSample = !waitingForNewLensFrame && !crossfading
+                && !(encoderEglSurface != null && (targetEncoderFps >= 50 || trueHighSpeedSlowMo));
+        if (allowGyroSample && gyroStabilizer.wantsSample()) sampleForGyro();
         copyFrameForTap();
         drawSceneSample();
     }
@@ -1842,15 +1938,16 @@ public class GlVideoEngine {
         uploadPendingLutIfNeeded();
 
         float frozenMix = computeFrozenMix();
-        if (liveCrossfade && frozenMix > 0.001f && slotHasFrame[outgoingSlot]) {
+        if (liveCrossfade && outgoingDirty && frozenMix > 0.001f && slotHasFrame[outgoingSlot]) {
             captureSlotFrameToFbo(outgoingSlot, fboFrozenId, FROZEN_W, FROZEN_H, identityMatrix);
+            outgoingDirty = false;
         }
         GlassShape[] activeGlass = glassShapes;
         boolean needGlass = (activeGlass != null && activeGlass.length > 0);
         int pw = activePreviewW();
         int ph = activePreviewH();
 
-        lastPreviewRenderNs = nowNs;
+        lastPreviewWallNs = nowNs;
         eglCore.makeCurrent(previewEglSurface);
         GLES20.glViewport(0, 0, previewW, previewH);
         GLES20.glClearColor(0f, 0f, 0f, 1f);
@@ -1880,17 +1977,19 @@ public class GlVideoEngine {
         maybeCalibrateAuxColor();
 
         float frozenMix = computeFrozenMix();
-        if (liveCrossfade && frozenMix > 0.001f && slotHasFrame[outgoingSlot]) {
+        if (liveCrossfade && outgoingDirty && frozenMix > 0.001f && slotHasFrame[outgoingSlot]) {
             captureSlotFrameToFbo(outgoingSlot, fboFrozenId, FROZEN_W, FROZEN_H, identityMatrix);
+            outgoingDirty = false;
         }
         GlassShape[] activeGlass = glassShapes;
         boolean needGlass = (previewEglSurface != null && activeGlass != null && activeGlass.length > 0);
         boolean recording = (encoderEglSurface != null);
 
         // During 60fps / 120fps / 240fps recording, pace preview at ~30fps so Adreno 610 encodes EVERY camera frame!
+        long wallNowNs = System.nanoTime();
         boolean doPreview = previewEglSurface != null;
         if (doPreview && recording && (trueHighSpeedSlowMo || targetEncoderFps >= 50)) {
-            if ((nowNs - lastPreviewRenderNs) < 30_000_000L) {
+            if ((wallNowNs - lastPreviewWallNs) < 30_000_000L) {
                 doPreview = false;
             }
         }
@@ -1963,7 +2062,7 @@ public class GlVideoEngine {
 
         // 2. Render Preview (exact 16:9 / 4:3 / 1:1 WYSIWYG viewport with crisp black bars + Liquid Glass UI!)
         if (doPreview) {
-            lastPreviewRenderNs = nowNs;
+            lastPreviewWallNs = System.nanoTime();
             eglCore.makeCurrent(previewEglSurface);
             GLES20.glViewport(0, 0, previewW, previewH);
             GLES20.glClearColor(0f, 0f, 0f, 1f);

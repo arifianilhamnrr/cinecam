@@ -363,7 +363,16 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
             companion = (lens == LensRole.ULTRAWIDE) ? cameras.main : cameras.ultrawide;
         }
         zoom.setInstantUwSwapReady(false);
-        gl.resetActiveSlot(0);
+        camera.closeSync();
+        Surface[] freshSurfaces = gl.recreateCameraSurfacesSync();
+        if (freshSurfaces != null && freshSurfaces.length >= 2) {
+            cameraSurface = freshSurfaces[0];
+            secondaryCameraSurface = freshSurfaces[1];
+            camera.setPreviewSurface(cameraSurface);
+            camera.setSecondaryPreviewSurface(secondaryCameraSurface);
+        } else {
+            gl.resetActiveSlot(0);
+        }
         camera.setDualLensCompanion(companion);
         camera.openCamera(
                 p,
