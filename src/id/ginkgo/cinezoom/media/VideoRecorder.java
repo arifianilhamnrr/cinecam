@@ -89,12 +89,12 @@ public class VideoRecorder {
         int maxDim = Math.max(encW, encH);
         int bitrate;
         if (maxDim >= 3800) {
-            bitrate = (codecMode == AppSettings.CODEC_HEVC) ? 34_000_000 : 45_000_000;
+            bitrate = (codecMode == AppSettings.CODEC_HEVC) ? 26_000_000 : 36_000_000;
         } else if (maxDim <= 1300) {
             bitrate = (codecMode == AppSettings.CODEC_HEVC) ? 10_000_000 : 14_000_000;
         } else {
             if (fps >= 50) {
-                bitrate = (codecMode == AppSettings.CODEC_HEVC) ? 23_000_000 : 29_000_000;
+                bitrate = (codecMode == AppSettings.CODEC_HEVC) ? 20_000_000 : 26_000_000;
             } else {
                 bitrate = (fps <= 24) ? 16_000_000 : 20_000_000;
                 if (codecMode == AppSettings.CODEC_HEVC) bitrate = (int) (bitrate * 0.78f);
@@ -106,6 +106,9 @@ public class VideoRecorder {
         vFormat.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
         vFormat.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
         vFormat.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+        // Hint Qualcomm Venus hardware encoder to run at realtime low-latency clock (prevents 4K 17fps powersave throttling)
+        vFormat.setInteger(MediaFormat.KEY_PRIORITY, 0);
+        vFormat.setInteger(MediaFormat.KEY_OPERATING_RATE, fps);
 
         videoCodec.configure(vFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
         inputSurface = videoCodec.createInputSurface();

@@ -366,8 +366,8 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         camera.setCinematicMode(bokehActive);
         if (!bokehActive) view.focus().updateCinematicFaceBracket(false, 0.5f, 0.45f, 0.2f, 0.2f);
 
-        // Open a real 4K stream when 4K is active and the current lens supports it
-        boolean use4K = state.isEffective4K() && p.supports4KVideo && !auxLens;
+        // Keep 4K intent active across lens swaps (Camera2Engine applies 4K to lenses that support it, e.g. Main)
+        boolean use4K = state.isEffective4K();
         boolean plainLens = !macroLens;
         boolean wantRaw = plainLens && settings.isRawPhotoEnabled();
         boolean want48 = plainLens && settings.isHighRes48MpEnabled();
@@ -379,8 +379,8 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
             companion = cameras.front;
             keepCompanionAcrossSwap = true;
         } else {
-            boolean dualAllowed = !front && !macro && !pano && !slowMo && !use4K
-                    && effFps <= 30 && !wantRaw && !want48
+            boolean dualAllowed = !front && !macro && !pano && !slowMo
+                    && !wantRaw && !want48
                     && settings.isDualLensSmoothEnabled()
                     && cameras.main != null && cameras.ultrawide != null
                     && health.getDualLensStatus() != CameraHealthStore.DUAL_FAILED
@@ -477,10 +477,9 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         gl.setLiveGlobalZoom(1.0f);
         gl.setAppliedIspGlobalZoom(1.0f);
 
-        // Restore Rear Main+UW companion when flipping back to Rear at 1080p <=30fps; drop it on Front
+        // Restore Rear Main+UW companion when flipping back to Rear (with automatic safe fallback if HAL rejects)
         CameraProfile companion = null;
-        if (!nowFront && !state.isEffective4K() && state.effectiveVideoFps() <= 30
-                && settings.isDualLensSmoothEnabled()
+        if (!nowFront && settings.isDualLensSmoothEnabled()
                 && cameras.main != null && cameras.ultrawide != null
                 && health.getDualLensStatus() != CameraHealthStore.DUAL_FAILED) {
             companion = cameras.ultrawide;

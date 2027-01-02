@@ -612,7 +612,7 @@ public class GlVideoEngine {
     private int fboSegId = 0, segTexId = 0, maskTexId = 0;
     private int lutTexId = 0;
 
-    private static final int FROZEN_W = 720, FROZEN_H = 1280;
+    private static final int FROZEN_W = 1080, FROZEN_H = 1920;
     private static final int BLUR_W = 360, BLUR_H = 640;
     /** Width of the frame copy the segmenter looks at; its height follows the preview. */
     private static final int SEG_WIDTH = 384, SEG_MAX_HEIGHT = 864;
@@ -687,6 +687,9 @@ public class GlVideoEngine {
     private Rect overlayContent;
     private int overlayTex = 0, overlayProgram = 0;
     private boolean overlayDirty = false;
+    // Tight non-transparent portrait UV bounds [left, bottom, width, height] to scissor 4K watermark blending
+    private boolean overlayUseScissor = false;
+    private float ovLeft = 0f, ovBottom = 0f, ovWidth = 1f, ovHeight = 1f;
     // GL thread only: 0 = no ghost, else ExposureBlend ordinal + 1
     private int ghostMode = 0;
     private int ghostFbo = 0, ghostTex = 0;
@@ -1070,12 +1073,19 @@ public class GlVideoEngine {
         onEncoderFrameRendered = null;
     }
 
+    private boolean isHeavyRecording() {
+        return encoderEglSurface != null
+                && (trueHighSpeedSlowMo || targetEncoderFps >= 50 || Math.max(encoderW, encoderH) >= 3800);
+    }
+
     private void scheduleZoomPreviewRedraw() {
         Handler h = glHandler;
         if (h == null || zoomPreviewPending) return;
         // bridgeTickRunnable already renders every 16ms while waiting for a single-camera swap
         if (waitingForNewLensFrame && bridgeTickerRunning) return;
-        // During video recording, avoid flooding glThread with extra preview redraws that compete with encoder frames
+        // During heavy 4K or >=50fps recording, never steal GPU time from encoder frames for extra preview ticks
+        if (isHeavyRecording()) return;
+        // During 1080p <=30fps recording, pace extra preview ticks lightly
         long minIntervalNs = (encoderEglSurface != null) ? 28_000_000L : 14_000_000L;
         zoomPreviewPending = true;
         long nowNs = System.nanoTime();
@@ -1627,7 +1637,7 @@ public class GlVideoEngine {
         renderAllOutputs(evenTime(timestampNs));
         boolean allowGyroSample = !zoomMoving
                 && (!auxLensActive ? Math.abs(liveGlobalZoom - currentFrameIspZoom) < 0.02f : true)
-                && !(encoderEglSurface != null && (targetEncoderFps >= 50 || trueHighSpeedSlowMo));
+                && !isHeavyRecording();
         if (allowGyroSample && gyroStabilizer.wantsSample()) sampleForGyro();
         copyFrameForTap();
         drawSceneSample();
@@ -1646,9 +1656,9 @@ public class GlVideoEngine {
     private void drawSceneSample() {
         if (sceneListener == null || (frameTap != null && !frameTapZoomed)) return;
         if (waitingForNewLensFrame || crossfading) return;
+        // Never stall Adreno GPU with synchronous glReadPixels during 4K, 60fps, or high-speed recording
+        if (isHeavyRecording()) return;
         boolean recording = (encoderEglSurface != null);
-        // Never stall Adreno GPU with synchronous glReadPixels during 60fps / high-speed recording
-        if (recording && (targetEncoderFps >= 50 || trueHighSpeedSlowMo)) return;
         long now = SystemClock.uptimeMillis();
         long interval = recording ? SCENE_RECORDING_INTERVAL_MS : SCENE_INTERVAL_MS;
         if (now - lastSceneMs < interval) return;
@@ -1838,6 +1848,7 @@ public class GlVideoEngine {
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, overlayTex);
         if (overlayDirty) {
             overlayDirty = false;
+            computeOverlayScissorBounds(overlayBitmap);
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
@@ -1856,9 +1867,59 @@ public class GlVideoEngine {
         // Bitmaps upload with premultiplied alpha
         GLES20.glEnable(GLES20.GL_BLEND);
         GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA);
+        if (overlayUseScissor) {
+            int sx = Math.max(0, Math.round(encoderW * (rotated ? 1f - ovBottom - ovHeight : ovLeft)));
+            int sy = Math.max(0, Math.round(encoderH * (rotated ? ovLeft : ovBottom)));
+            int sw = Math.min(encoderW - sx, Math.max(1, Math.round(encoderW * (rotated ? ovHeight : ovWidth))));
+            int sh = Math.min(encoderH - sy, Math.max(1, Math.round(encoderH * (rotated ? ovWidth : ovHeight))));
+            GLES20.glEnable(GLES20.GL_SCISSOR_TEST);
+            GLES20.glScissor(sx, sy, sw, sh);
+        }
         bindQuad(aPos, aTex);
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+        if (overlayUseScissor) {
+            GLES20.glDisable(GLES20.GL_SCISSOR_TEST);
+        }
         GLES20.glDisable(GLES20.GL_BLEND);
+    }
+
+    /** Finds the tight non-transparent rect of the watermark bitmap once at upload (saves ~90% 4K blend fill-rate). */
+    private void computeOverlayScissorBounds(Bitmap bmp) {
+        overlayUseScissor = false;
+        if (bmp == null) return;
+        int bw = bmp.getWidth();
+        int bh = bmp.getHeight();
+        if (bw <= 0 || bh <= 0) return;
+        int[] row = new int[bw];
+        int minX = bw, minY = bh, maxX = -1, maxY = -1;
+        for (int y = 0; y < bh; y += 2) {
+            bmp.getPixels(row, 0, bw, 0, y, bw, 1);
+            for (int x = 0; x < bw; x += 2) {
+                if ((row[x] >>> 24) != 0) {
+                    if (x < minX) minX = x;
+                    if (x > maxX) maxX = x;
+                    if (y < minY) minY = y;
+                    if (y > maxY) maxY = y;
+                }
+            }
+        }
+        if (maxX < minX || maxY < minY) return;
+        int pad = 6;
+        minX = Math.max(0, minX - pad);
+        minY = Math.max(0, minY - pad);
+        maxX = Math.min(bw - 1, maxX + pad);
+        maxY = Math.min(bh - 1, maxY + pad);
+        float l = minX / (float) bw;
+        float w = (maxX - minX + 1) / (float) bw;
+        float h = (maxY - minY + 1) / (float) bh;
+        float b = 1f - (maxY + 1) / (float) bh;
+        if (w * h < 0.80f) {
+            ovLeft = l;
+            ovBottom = Math.max(0f, b);
+            ovWidth = w;
+            ovHeight = h;
+            overlayUseScissor = true;
+        }
     }
 
     private void copyFrameForTap() {
@@ -2045,9 +2106,9 @@ public class GlVideoEngine {
      */
     private void maybeCalibrateAuxColor() {
         if (eglCore == null || crossfading || waitingForNewLensFrame) return;
+        // Never touch glReadPixels during 4K, 60fps, or high-speed slow-mo recording
+        if (isHeavyRecording()) return;
         boolean recording = (encoderEglSurface != null);
-        // Never touch glReadPixels during 60fps / high-speed slow-mo recording
-        if (recording && (targetEncoderFps >= 50 || trueHighSpeedSlowMo)) return;
 
         long nowMs = SystemClock.uptimeMillis();
         boolean activeFront = slotIsFront[activeSlot];
@@ -2250,12 +2311,15 @@ public class GlVideoEngine {
         GlassShape[] activeGlass = glassShapes;
         boolean needGlass = (previewEglSurface != null && activeGlass != null && activeGlass.length > 0);
         boolean recording = (encoderEglSurface != null);
+        boolean is4kRecording = recording && Math.max(encoderW, encoderH) >= 3800;
+        boolean heavyRec = isHeavyRecording();
 
-        // During 60fps / 120fps / 240fps recording, pace preview at ~30fps so Adreno 610 encodes EVERY camera frame!
+        // During 4K / 60fps / high-speed recording, pace preview redraws so Adreno 610 never drops encoder frames!
         long wallNowNs = System.nanoTime();
         boolean doPreview = previewEglSurface != null;
-        if (doPreview && recording && (trueHighSpeedSlowMo || targetEncoderFps >= 50)) {
-            if ((wallNowNs - lastPreviewWallNs) < 30_000_000L) {
+        if (doPreview && heavyRec) {
+            long previewMinNs = is4kRecording ? 48_000_000L : 34_000_000L;
+            if ((wallNowNs - lastPreviewWallNs) < previewMinNs) {
                 doPreview = false;
             }
         }
@@ -2285,9 +2349,9 @@ public class GlVideoEngine {
         int ph = activePreviewH();
 
         // Shared 2-Pass Separable Smooth Blur (zero ghosting!) for Cinematic Bokeh & Liquid Glass UI.
-        // Throttle UI-only glass backdrop blur (~9fps while recording, ~20fps preview) to keep GPU headroom high!
+        // Skip UI-only blur updates during 4K/60fps recording (reuse existing blurred backdrop for zero GPU overhead!).
         boolean runBlur = bokehVisibleNow;
-        if (!runBlur && doPreview && needGlass) {
+        if (!runBlur && doPreview && needGlass && !heavyRec) {
             long nowMs = SystemClock.uptimeMillis();
             long blurIntervalMs = recording ? 110L : 50L;
             if (lastBlurBackdropMs == 0L || (nowMs - lastBlurBackdropMs) >= blurIntervalMs) {
@@ -2397,11 +2461,13 @@ public class GlVideoEngine {
 
         eglCore.makeCurrent(encoderEglSurface);
         GLES20.glViewport(0, 0, encoderW, encoderH);
-        GLES20.glClearColor(0f, 0f, 0f, 1f);
-        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
         if (overlayBitmap == null) {
             drawCameraScene(0, 0, encoderW, encoderH, frozenMix, false, false, encoderRotateLandscape90, !cleanEncoder);
         } else {
+            if (!overlayUseScissor) {
+                GLES20.glClearColor(0f, 0f, 0f, 1f);
+                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+            }
             drawWithOverlay(frozenMix);
         }
         eglCore.setPresentationTime(encoderEglSurface, ptsNs);

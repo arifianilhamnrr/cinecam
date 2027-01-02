@@ -334,6 +334,15 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
             awaitingMainIspDrain = true;
             mainDrainStartMs = android.os.SystemClock.uptimeMillis();
             ensureRunning();
+        } else if (previous == LensRole.ULTRAWIDE && lens == LensRole.MAIN && !lockedToSingleLens
+                && !instantUwSwapReady && getTargetGlobalZoom() > 1.05f) {
+            // Single-camera fallback (e.g. if HAL rejected concurrent in 4K/60fps): hold cleanly at 1.0x until
+            // Main's first frame arrives so we never stretch a frozen 0.6x snapshot to blurry 3.33x mush!
+            gZoom = 1.0f;
+            currentLogZoom = 0.0;
+            velocityLog = 0.0;
+            awaitingUwSwap = true;
+            uwSwapHoldStartMs = android.os.SystemClock.uptimeMillis();
         } else if (previous != LensRole.ULTRAWIDE && lens == LensRole.ULTRAWIDE && !lockedToSingleLens
                 && !instantUwSwapReady
                 && getTargetGlobalZoom() < 0.94f) {

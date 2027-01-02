@@ -478,7 +478,8 @@ public class Camera2Engine {
             this.highSpeedFallbackAttempted = false;
             this.rawUnsupportedInSession = false;
             this.fourKUnsupportedInSession = false;
-            this.use4KPreview = use4K && !isPhotoMode && !this.slowMoHighSpeedRequested && profile.supports4KVideo;
+            this.dualLensRejectedByHal = false;
+            this.use4KPreview = use4K && !isPhotoMode && !this.slowMoHighSpeedRequested;
             this.currentZoomRatio = clampZoomForProfile(profile, initialZoom);
             this.targetFps = fps;
             this.hwEisRequested = hwEis;
@@ -2207,7 +2208,7 @@ public class Camera2Engine {
         if (camHandler == null || companionProfile == null || dualLensRejectedByHal) return;
         if (standby != null || cameraDevice == null || captureSession == null || activeProfile == null) return;
         if (companionProfile.cameraId.equals(activeProfile.cameraId)) return;
-        if (activeHighSpeedSession || want4K() || rawEnabled || highRes48Mp || targetFps > 30) return;
+        if (activeHighSpeedSession || rawEnabled || highRes48Mp) return;
 
         int standbySlotIdx = 1 - activeGlSlot;
         Surface secSurface = glSurfaces[standbySlotIdx];
@@ -2233,7 +2234,9 @@ public class Camera2Engine {
                         return;
                     }
                     slot.device = camera;
-                    createStandbySessionInternal(slot, photoMode, isFront(slot.profile));
+                    boolean downscale = isFront(slot.profile)
+                            || ((use4KPreview || targetFps > 30) && !slot.profile.supports4KVideo && !slot.profile.supports60Fps);
+                    createStandbySessionInternal(slot, photoMode, downscale);
                 }
 
                 @Override
@@ -2273,7 +2276,11 @@ public class Camera2Engine {
                 try { slot.jpegReader.close(); } catch (Exception ignored) {}
                 slot.jpegReader = null;
             }
-            Size previewSize = pickStandbyPreviewSize(slot.profile, slot.chars, photoMode, downscalePreview);
+            boolean wantStandby4K = !photoMode && use4KPreview && !downscalePreview
+                    && slot.profile.supports4KVideo && slot.profile.bestVideo4K != null;
+            Size previewSize = wantStandby4K
+                    ? slot.profile.bestVideo4K
+                    : pickStandbyPreviewSize(slot.profile, slot.chars, photoMode, downscalePreview);
             slot.previewSize = previewSize;
             if (callback != null) {
                 callback.onSecondaryCameraOpened(slot.profile, previewSize, slot.glSlot);
@@ -2340,7 +2347,7 @@ public class Camera2Engine {
                             if (attachJpeg) {
                                 Log.w(TAG, "Standby JPEG+preview failed on cam " + slot.profile.cameraId + ", retrying preview-only");
                                 createStandbySessionInternal(slot, false, downscalePreview);
-                            } else if (!downscalePreview) {
+                            } else if (!downscalePreview && !wantStandby4K) {
                                 Log.w(TAG, "Standby full preview failed on cam " + slot.profile.cameraId + ", retrying lighter size");
                                 createStandbySessionInternal(slot, false, true);
                             } else {
@@ -2386,16 +2393,22 @@ public class Camera2Engine {
                 if (active != null) b.set(CaptureRequest.SCALER_CROP_REGION, active);
             }
             if (!photoMode) {
-                int wantFps = (targetFps == 24 && slot.profile.supports24Fps) ? 24 : 30;
-                Range<Integer>[] ranges = slot.chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
-                if (ranges != null) {
-                    Range<Integer> best = null;
-                    for (Range<Integer> r : ranges) {
-                        if (r.getUpper() == wantFps && (best == null || r.getLower() > best.getLower())) {
-                            best = r;
+                if (!use4KPreview && targetFps == 60 && slot.profile.supports60Fps) {
+                    Range<Integer> r60 = slot.profile.best60FpsRange != null
+                            ? slot.profile.best60FpsRange : new Range<>(60, 60);
+                    b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, r60);
+                } else {
+                    int wantFps = (targetFps == 24 && slot.profile.supports24Fps) ? 24 : 30;
+                    Range<Integer>[] ranges = slot.chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+                    if (ranges != null) {
+                        Range<Integer> best = null;
+                        for (Range<Integer> r : ranges) {
+                            if (r.getUpper() == wantFps && (best == null || r.getLower() > best.getLower())) {
+                                best = r;
+                            }
                         }
+                        if (best != null) b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, best);
                     }
-                    if (best != null) b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, best);
                 }
             }
         }
@@ -2530,7 +2543,8 @@ public class Camera2Engine {
             try { if (s.jpegReader != null) s.jpegReader.close(); } catch (Exception ignored) {}
         }
         if ((wasReady || markRejected) && callback != null) {
-            callback.onDualLensStateChanged(false, null, reason);
+            boolean heavyMode = !photoMode && (use4KPreview || targetFps > 30);
+            callback.onDualLensStateChanged(false, null, heavyMode ? null : reason);
         }
     }
 
