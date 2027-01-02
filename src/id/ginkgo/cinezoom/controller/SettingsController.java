@@ -121,6 +121,22 @@ public final class SettingsController implements SettingsGlassSheet.Callbacks {
     }
 
     @Override
+    public void onDualCamToggled(boolean enabled) {
+        state.resetDualCamSwap();
+        if (enabled) session.resetDualLens();
+        if (!state.isRecording() && state.mode() == id.ginkgo.cinezoom.model.CaptureMode.VIDEO) {
+            session.reopen();
+        }
+        presenter.all();
+    }
+
+    @Override
+    public void onDualCamLayoutChanged(int layout) {
+        session.applyDualCamDisplay();
+        presenter.topBar();
+    }
+
+    @Override
     public void onWatermarkToggled(boolean enabled) {
         presenter.topBarAndControls();
     }

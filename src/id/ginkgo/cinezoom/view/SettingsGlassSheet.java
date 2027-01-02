@@ -43,6 +43,8 @@ public class SettingsGlassSheet extends FrameLayout {
         void onWatermarkToggled(boolean enabled);
         void onMirrorFrontToggled(boolean enabled);
         void onDualLensToggled(boolean enabled);
+        void onDualCamToggled(boolean enabled);
+        void onDualCamLayoutChanged(int layout);
         void onRawPhotoToggled(boolean enabled);
         void onHighRes48Toggled(boolean enabled);
         void onCrashLogRequested();
@@ -58,6 +60,7 @@ public class SettingsGlassSheet extends FrameLayout {
     private final TextView glassModeLabel;
     private final TextView[] timerBtns = new TextView[4];
     private final TextView[] aspectBtns = new TextView[3];
+    private final TextView[] dualCamLayoutBtns = new TextView[2];
     private final TextView[] stampBtns = new TextView[VideoStamp.values().length];
     private final TextView[] styleBtns = new TextView[WatermarkStyle.values().length];
     private TextView crashBtn;
@@ -313,6 +316,36 @@ public class SettingsGlassSheet extends FrameLayout {
                     settings.setDualLensSmoothEnabled(checked);
                     if (callbacks != null) callbacks.onDualLensToggled(checked);
                 }, true);
+        addSwitchRow(vidGroup, "Switch Kamera Depan saat Rekam",
+                "Tetap tampilkan tombol putar kamera di mode Video agar bisa pindah Depan ↔ Belakang dalam 1 MP4",
+                settings.isFlipCameraWhileRecordingEnabled(),
+                checked -> settings.setFlipCameraWhileRecordingEnabled(checked), true);
+        addSwitchRow(vidGroup, "Dual Cam Video (Depan + Belakang)",
+                "Rekam kamera belakang & depan bersamaan khusus di mode Video (1080p 24/30fps, lensa belakang tetap bisa zoom 0.6x–8x)",
+                settings.isDualCamEnabled(),
+                checked -> {
+                    settings.setDualCamEnabled(checked);
+                    if (callbacks != null) callbacks.onDualCamToggled(checked);
+                }, false);
+        addInlineLabel(vidGroup, "Layout Dual Cam");
+        LinearLayout dualLayoutRow = new LinearLayout(context);
+        dualLayoutRow.setOrientation(LinearLayout.HORIZONTAL);
+        int[] dualVals = {AppSettings.DUAL_CAM_PIP, AppSettings.DUAL_CAM_SPLIT};
+        String[] dualNames = {"Bubble (PiP)", "Atas-Bawah"};
+        for (int i = 0; i < 2; i++) {
+            final int layout = dualVals[i];
+            TextView b = makeUniformSegBtn(dualNames[i]);
+            b.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                settings.setDualCamLayout(layout);
+                updateDualCamLayoutHighlights();
+                if (callbacks != null) callbacks.onDualCamLayoutChanged(layout);
+            });
+            dualCamLayoutBtns[i] = b;
+            dualLayoutRow.addView(b);
+        }
+        vidGroup.addView(dualLayoutRow);
+        addDivider(vidGroup);
         addSwitchRow(vidGroup, "Codec Video HEVC (H.265)",
                 "File lebih hemat ruang (OFF = H.264 paling kompatibel)",
                 settings.getVideoCodec() == AppSettings.CODEC_HEVC,
@@ -506,6 +539,7 @@ public class SettingsGlassSheet extends FrameLayout {
 
         updateTimerHighlights();
         updateAspectHighlights();
+        updateDualCamLayoutHighlights();
         updateStyleHighlights();
         updateStampHighlights();
     }
@@ -564,6 +598,19 @@ public class SettingsGlassSheet extends FrameLayout {
         }
     }
 
+    private void updateDualCamLayoutHighlights() {
+        float d = getResources().getDisplayMetrics().density;
+        float tint = settings.getLiquidGlassTint();
+        int cur = settings.getDualCamLayout();
+        int[] vals = {AppSettings.DUAL_CAM_PIP, AppSettings.DUAL_CAM_SPLIT};
+        for (int i = 0; i < dualCamLayoutBtns.length; i++) {
+            if (dualCamLayoutBtns[i] == null) continue;
+            boolean active = (vals[i] == cur);
+            dualCamLayoutBtns[i].setTextColor(active ? 0xFFFFD60A : 0xDDFFFFFF);
+            dualCamLayoutBtns[i].setBackground(LiquidGlassDrawable.pill(d, active, active, tint));
+        }
+    }
+
     private void updateStampHighlights() {
         float d = getResources().getDisplayMetrics().density;
         float tint = settings.getLiquidGlassTint();
@@ -606,6 +653,7 @@ public class SettingsGlassSheet extends FrameLayout {
         }
         updateTimerHighlights();
         updateAspectHighlights();
+        updateDualCamLayoutHighlights();
         updateStyleHighlights();
         updateStampHighlights();
     }

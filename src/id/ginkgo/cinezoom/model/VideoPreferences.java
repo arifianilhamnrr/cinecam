@@ -4,4 +4,5 @@ package id.ginkgo.cinezoom.model;
 public interface VideoPreferences {
     int getVideoResolution();
     int getVideoFps();
+    default boolean isDualCamEnabled() { return false; }
 }

@@ -237,12 +237,14 @@ public final class LogicTests {
     private static void videoFormatRules() {
         final int[] res = {AppSettings.RES_1080P};
         final int[] fps = {AppSettings.FPS_60};
+        final boolean[] dualCam = {false};
         CameraState state = new CameraState(new VideoPreferences() {
             public int getVideoResolution() { return res[0]; }
             public int getVideoFps() { return fps[0]; }
+            @Override public boolean isDualCamEnabled() { return dualCam[0]; }
         });
-        state.setCameras(new DeviceCameras(profile("0", true, true, 8f), null, null, null,
-                profile("1", false, false, 4f), 0f, 0f, null));
+        state.setCameras(new DeviceCameras(profile("0", true, true, 8f), profile("2", false, false, 4f), null, null,
+                profile("1", false, false, 4f), 0.6f, 0f, null));
         check("1080p60", state.effectiveVideoFps() == 60 && !state.isEffective4K());
         res[0] = AppSettings.RES_4K;
         check("4K caps at 30", state.isEffective4K() && state.effectiveVideoFps() == 30 && state.useGpuZoomOnMain());
@@ -251,6 +253,18 @@ public final class LogicTests {
         state.setMode(CaptureMode.VIDEO);
         state.flipCamera();
         check("front without 4K", !state.isEffective4K() && state.selectedProfile().cameraId.equals("1"));
+        dualCam[0] = true;
+        check("dual cam active in video and uses rear primary",
+                state.isDualCamActive() && !state.isFront() && state.selectedProfile().cameraId.equals("0"));
+        check("dual cam keeps ultrawide zoom plan", state.zoomPlan().ultrawideZoom == 0.6f);
+        check("dual cam caps 4K/60 to 1080p30", !state.isEffective4K() && state.effectiveVideoFps() == 30);
+        fps[0] = AppSettings.FPS_24;
+        check("dual cam allows 24fps", state.effectiveVideoFps() == 24);
+        state.toggleDualCamSwap();
+        check("dual cam swap toggles cleanly", state.isDualCamSwapped());
+        state.setMode(CaptureMode.PHOTO);
+        check("dual cam stays off in photo mode", !state.isDualCamActive() && !state.isDualCamSwapped());
+        dualCam[0] = false;
         state.setMode(CaptureMode.MACRO);
         check("macro returns to the back camera", !state.isFront() && state.selectedProfile().cameraId.equals("0"));
         check("macro fallback has no own lens", !state.usesMacroLens());

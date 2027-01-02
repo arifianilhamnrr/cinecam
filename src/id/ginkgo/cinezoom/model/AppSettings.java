@@ -39,6 +39,9 @@ public class AppSettings implements VideoPreferences {
     public static final int ASPECT_16_9 = 1;
     public static final int ASPECT_1_1 = 2;
 
+    public static final int DUAL_CAM_PIP = 0;
+    public static final int DUAL_CAM_SPLIT = 1;
+
     private final SharedPreferences prefs;
 
     public AppSettings(Context ctx) {
@@ -357,5 +360,33 @@ public class AppSettings implements VideoPreferences {
 
     public void setDualLensSmoothEnabled(boolean enabled) {
         prefs.edit().putBoolean("dual_lens_smooth", enabled).apply();
+    }
+
+    /** Allow flipping Rear <-> Front during Video recording inside one continuous MP4 file. */
+    public boolean isFlipCameraWhileRecordingEnabled() {
+        return prefs.getBoolean("flip_while_recording", true);
+    }
+
+    public void setFlipCameraWhileRecordingEnabled(boolean enabled) {
+        prefs.edit().putBoolean("flip_while_recording", enabled).apply();
+    }
+
+    /** Simultaneous Rear + Front camera recording in Video mode only (never enabled in Photo modes). */
+    @Override
+    public boolean isDualCamEnabled() {
+        return prefs.getBoolean("dual_cam_video", false);
+    }
+
+    public void setDualCamEnabled(boolean enabled) {
+        prefs.edit().putBoolean("dual_cam_video", enabled).apply();
+    }
+
+    /** Dual Cam composition layout: DUAL_CAM_PIP (0 = Bubble) or DUAL_CAM_SPLIT (1 = Top/Bottom). */
+    public int getDualCamLayout() {
+        return prefs.getInt("dual_cam_layout", DUAL_CAM_PIP);
+    }
+
+    public void setDualCamLayout(int layout) {
+        prefs.edit().putInt("dual_cam_layout", layout == DUAL_CAM_SPLIT ? DUAL_CAM_SPLIT : DUAL_CAM_PIP).apply();
     }
 }

@@ -23,7 +23,7 @@ import id.ginkgo.cinezoom.model.AppSettings;
 public final class TopBarView extends LinearLayout {
     private final ScreenActions actions;
     private final AppSettings settings;
-    TextView formatPill, btnLut, aperturePillText, apertureDrawerLabel;
+    TextView formatPill, btnDualLayout, badgeDualRecLayout, btnLut, aperturePillText, apertureDrawerLabel;
     TextView rackFocusBadge, bokehHintBadge, badgeRecTimer, badgeAeAfLock, badgeLiveCapturing;
     /** Progress of the finishing pass, styled like the subject hint. */
     TextView progressBadge;
@@ -56,6 +56,22 @@ public final class TopBarView extends LinearLayout {
         formatPill.setBackgroundColor(Color.TRANSPARENT);
         topBar.addView(formatPill, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, Ui.dp(context, 36), Gravity.START | Gravity.CENTER_VERTICAL));
+
+        // Top-Left (Recording in Dual Cam only): Live Bubble <-> Split toggle pill replacing hidden formatPill
+        badgeDualRecLayout = new TextView(context);
+        badgeDualRecLayout.setText("PiP");
+        badgeDualRecLayout.setTextColor(0xFFFFD60A);
+        badgeDualRecLayout.setTextSize(11.5f);
+        badgeDualRecLayout.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        badgeDualRecLayout.setGravity(Gravity.CENTER);
+        badgeDualRecLayout.setSingleLine(true);
+        badgeDualRecLayout.setMinWidth(Ui.dp(context, 52));
+        badgeDualRecLayout.setPadding(Ui.dp(context, 12), 0, Ui.dp(context, 12), 0);
+        badgeDualRecLayout.setBackgroundColor(Color.TRANSPARENT);
+        badgeDualRecLayout.setVisibility(View.GONE);
+        badgeDualRecLayout.setOnClickListener(v -> tick(v, actions::onDualCamLayoutToggle));
+        topBar.addView(badgeDualRecLayout, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, Ui.dp(context, 34), Gravity.START | Gravity.CENTER_VERTICAL));
 
         // Top-Center: Dedicated REC / SLO-MO / LAPSE timer pill (flanking pills hide while recording -> zero overlap!)
         badgeRecTimer = new TextView(context);
@@ -99,6 +115,24 @@ public final class TopBarView extends LinearLayout {
                 LinearLayout.LayoutParams.WRAP_CONTENT, Ui.dp(context, 36));
         apLp.rightMargin = Ui.dp(context, 6);
         topRightRow.addView(aperturePill, apLp);
+
+        // Dual Cam Layout Quick Pill (visible ONLY when Dual Cam Video is enabled: toggles Bubble PiP <-> 50/50 Split)
+        btnDualLayout = new TextView(context);
+        btnDualLayout.setText("PiP");
+        btnDualLayout.setTextColor(0xFFFFD60A);
+        btnDualLayout.setTextSize(11f);
+        btnDualLayout.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        btnDualLayout.setGravity(Gravity.CENTER);
+        btnDualLayout.setSingleLine(true);
+        btnDualLayout.setMinWidth(Ui.dp(context, 46));
+        btnDualLayout.setPadding(Ui.dp(context, 10), 0, Ui.dp(context, 10), 0);
+        btnDualLayout.setBackgroundColor(Color.TRANSPARENT);
+        btnDualLayout.setVisibility(View.GONE);
+        btnDualLayout.setOnClickListener(v -> tick(v, actions::onDualCamLayoutToggle));
+        LinearLayout.LayoutParams dualLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, Ui.dp(context, 36));
+        dualLp.rightMargin = Ui.dp(context, 6);
+        topRightRow.addView(btnDualLayout, dualLp);
 
         // 3D Cinema LUT Studio Pill Button (36dp height, shows "LUT" or "LUT+" when stacked)
         btnLut = new TextView(context);

@@ -25,6 +25,7 @@ public interface ScreenActions extends ProDrawerView.Listener {
     void onLevelToggle();
     void onProToggle();
     void onLivePhotoToggle();
+    void onDualCamLayoutToggle();
 
     void onStyleSelected(int style);
     void onApertureChanged(float fStop);

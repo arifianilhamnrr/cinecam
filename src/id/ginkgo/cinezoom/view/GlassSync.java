@@ -48,9 +48,15 @@ final class GlassSync {
 
         if (topArea != null && topArea.getVisibility() == View.VISIBLE) {
             addViewGlass(list, topArea.formatPill, svX, svY, -1f, 0x00000000);
+            if (topArea.badgeDualRecLayout != null && topArea.badgeDualRecLayout.getVisibility() == View.VISIBLE) {
+                addViewGlass(list, topArea.badgeDualRecLayout, svX, svY, -1f, 0x44FFD60A);
+            }
             if (topArea.topRightRow != null && topArea.topRightRow.getVisibility() == View.VISIBLE) {
                 if (topArea.aperturePill != null && topArea.aperturePill.getVisibility() == View.VISIBLE) {
                     addViewGlass(list, topArea.aperturePill, svX, svY, -1f, 0x44FFD60A);
+                }
+                if (topArea.btnDualLayout != null && topArea.btnDualLayout.getVisibility() == View.VISIBLE) {
+                    addViewGlass(list, topArea.btnDualLayout, svX, svY, -1f, 0x44FFD60A);
                 }
                 if (topArea.btnLut != null && topArea.btnLut.getVisibility() == View.VISIBLE) {
                     int lutTint = (screen.isLutDrawerOpen() || settings.isAnyLutActive()) ? 0x44FFD60A : 0x00000000;

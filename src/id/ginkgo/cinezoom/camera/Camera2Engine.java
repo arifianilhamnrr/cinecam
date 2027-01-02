@@ -144,6 +144,7 @@ public class Camera2Engine {
     private volatile String standbyReadyCameraId;
     private volatile int standbyReadyGlSlot = -1;
     private boolean dualLensRejectedByHal = false;
+    private boolean keepStandbyAcrossSwap = false;
     private final Runnable openStandbyRunnable = this::openStandbyInternal;
 
     /** Photos are finished one after the other; two at once could run out of memory. */
@@ -412,9 +413,19 @@ public class Camera2Engine {
 
     /** Sets the rear companion lens to keep warm in background (null disables concurrent standby). */
     public void setDualLensCompanion(CameraProfile companion) {
+        setDualLensCompanion(companion, false);
+    }
+
+    /**
+     * Sets a concurrent companion camera (either a rear lens for 0ms zoom handoff, or the front
+     * camera for Dual Cam Video). When {@code keepAcrossPrimarySwap} is true, swapping the primary
+     * rear lens (e.g. 0.6x <-> 1x) keeps the companion streaming uninterrupted on its GL slot.
+     */
+    public void setDualLensCompanion(CameraProfile companion, boolean keepAcrossPrimarySwap) {
         if (camHandler == null) return;
         camHandler.post(() -> {
             this.companionProfile = companion;
+            this.keepStandbyAcrossSwap = (companion != null) && keepAcrossPrimarySwap;
             if (companion == null) {
                 closeStandbyInternal(false, null);
             } else if (standby != null && standby.profile != null
@@ -476,7 +487,7 @@ public class Camera2Engine {
             this.expectingFirstFrame = true;
             this.activeGlSlot = 0;
             this.previewSurface = glSurfaces[0];
-            openCameraInternal(profile);
+            openCameraInternal(profile, false);
         });
     }
 
@@ -521,7 +532,10 @@ public class Camera2Engine {
             this.highSpeedFallbackAttempted = false;
             this.currentZoomRatio = clampZoomForProfile(newProfile, initialZoom);
             this.expectingFirstFrame = true;
-            openCameraInternal(newProfile);
+            boolean keepStandby = keepStandbyAcrossSwap
+                    && standby != null && standby.profile != null
+                    && !standby.profile.cameraId.equals(newProfile.cameraId);
+            openCameraInternal(newProfile, keepStandby);
         });
     }
 
@@ -1362,7 +1376,12 @@ public class Camera2Engine {
 
     @SuppressLint("MissingPermission")
     private void openCameraInternal(CameraProfile profile) {
-        closeCurrentCameraInternal();
+        openCameraInternal(profile, false);
+    }
+
+    @SuppressLint("MissingPermission")
+    private void openCameraInternal(CameraProfile profile, boolean keepStandby) {
+        closeCurrentCameraInternal(keepStandby);
         if (camHandler == null || previewSurface == null || !previewSurface.isValid()) {
             swapping = false;
             return;
@@ -1642,7 +1661,8 @@ public class Camera2Engine {
     }
 
     private boolean want4K() {
-        return use4KPreview && !fourKUnsupportedInSession;
+        return use4KPreview && !fourKUnsupportedInSession
+                && activeProfile != null && activeProfile.supports4KVideo;
     }
 
     /** Drops the most demanding stream (RAW, then 4K) after the HAL refused a combination. */
@@ -2147,7 +2167,7 @@ public class Camera2Engine {
                         return;
                     }
                     slot.device = camera;
-                    createStandbySessionInternal(slot, photoMode, false);
+                    createStandbySessionInternal(slot, photoMode, isFront(slot.profile));
                 }
 
                 @Override
@@ -2159,7 +2179,8 @@ public class Camera2Engine {
                 public void onDisconnected(CameraDevice camera) {
                     try { camera.close(); } catch (Exception ignored) {}
                     if (standby == slot) {
-                        closeStandbyInternal(true, "Kamera kedua diputus oleh HAL");
+                        // A transient eviction while hot-swapping rear lenses should auto-reopen Front once settled
+                        closeStandbyInternal(!swapping, swapping ? null : "Kamera kedua diputus oleh HAL");
                     }
                 }
 
@@ -2167,7 +2188,7 @@ public class Camera2Engine {
                 public void onError(CameraDevice camera, int error) {
                     try { camera.close(); } catch (Exception ignored) {}
                     if (standby == slot) {
-                        closeStandbyInternal(true, "HAL menolak 2 lensa bersamaan (code " + error + ")");
+                        closeStandbyInternal(!swapping, swapping ? null : "HAL menolak 2 lensa bersamaan (code " + error + ")");
                     }
                 }
             }, camHandler);
@@ -2274,9 +2295,13 @@ public class Camera2Engine {
         b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO);
         b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON);
         b.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO);
-        b.set(CaptureRequest.CONTROL_AF_MODE, photoMode
-                ? CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-                : CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
+        if (slot.profile.minFocusDistance > 0f) {
+            b.set(CaptureRequest.CONTROL_AF_MODE, photoMode
+                    ? CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                    : CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
+        } else {
+            b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF);
+        }
         b.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF);
         b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
         b.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF);
@@ -2438,7 +2463,13 @@ public class Camera2Engine {
     }
 
     private void closeCurrentCameraInternal() {
-        closeStandbyInternal(false, null);
+        closeCurrentCameraInternal(false);
+    }
+
+    private void closeCurrentCameraInternal(boolean keepStandby) {
+        if (!keepStandby) {
+            closeStandbyInternal(false, null);
+        }
         finishBurst(); // no more frames will come
         endSeries();
         lateFrames = 0;

@@ -352,15 +352,22 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         boolean wantRaw = plainLens && settings.isRawPhotoEnabled();
         boolean want48 = plainLens && settings.isHighRes48MpEnabled();
         int effFps = state.effectiveVideoFps();
+        boolean dualCam = state.isDualCamActive();
         CameraProfile companion = null;
-        boolean dualAllowed = !front && !macro && !pano && !slowMo && !use4K
-                && effFps <= 30 && !wantRaw && !want48
-                && settings.isDualLensSmoothEnabled()
-                && cameras.main != null && cameras.ultrawide != null
-                && health.getDualLensStatus() != CameraHealthStore.DUAL_FAILED
-                && (lens == LensRole.MAIN || lens == LensRole.ULTRAWIDE);
-        if (dualAllowed) {
-            companion = (lens == LensRole.ULTRAWIDE) ? cameras.main : cameras.ultrawide;
+        boolean keepCompanionAcrossSwap = false;
+        if (dualCam) {
+            companion = cameras.front;
+            keepCompanionAcrossSwap = true;
+        } else {
+            boolean dualAllowed = !front && !macro && !pano && !slowMo && !use4K
+                    && effFps <= 30 && !wantRaw && !want48
+                    && settings.isDualLensSmoothEnabled()
+                    && cameras.main != null && cameras.ultrawide != null
+                    && health.getDualLensStatus() != CameraHealthStore.DUAL_FAILED
+                    && (lens == LensRole.MAIN || lens == LensRole.ULTRAWIDE);
+            if (dualAllowed) {
+                companion = (lens == LensRole.ULTRAWIDE) ? cameras.main : cameras.ultrawide;
+            }
         }
         zoom.setInstantUwSwapReady(false);
         camera.closeSync();
@@ -373,7 +380,8 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         } else {
             gl.resetActiveSlot(0);
         }
-        camera.setDualLensCompanion(companion);
+        applyDualCamDisplay();
+        camera.setDualLensCompanion(companion, keepCompanionAcrossSwap);
         camera.openCamera(
                 p,
                 still,
@@ -389,6 +397,77 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         view.renderFraming(state);
         view.renderBokehHint(state);
         livePhoto.sync();
+        view.scheduleGlassSync();
+    }
+
+    /** Pushes the current Dual Cam layout (Off / Bubble PiP / Split Atas-Bawah) and swap state to OpenGL. */
+    public void applyDualCamDisplay() {
+        if (gl == null) return;
+        if (!state.isDualCamActive()) {
+            gl.setDualCamMode(GlVideoEngine.DUAL_CAM_OFF, false);
+            return;
+        }
+        int glMode = settings.getDualCamLayout() == AppSettings.DUAL_CAM_SPLIT
+                ? GlVideoEngine.DUAL_CAM_SPLIT
+                : GlVideoEngine.DUAL_CAM_PIP;
+        gl.setDualCamMode(glMode, state.isDualCamSwapped());
+    }
+
+    /** Swaps which camera is main/bottom vs bubble/top in Dual Cam Video (instant 0ms, works mid-recording). */
+    public void toggleDualCamSwap() {
+        if (!state.isDualCamActive()) return;
+        state.toggleDualCamSwap();
+        applyDualCamDisplay();
+    }
+
+    /**
+     * Smoothly flips Rear <-> Front in the middle of a single continuous Video MP4 recording
+     * without stopping the MediaCodec encoder or recreating GL surfaces.
+     */
+    public void flipWhileRecording() {
+        DeviceCameras cameras = state.cameras();
+        if (camera == null || gl == null || cameras == null || cameras.front == null || state.isDualCamActive()) {
+            return;
+        }
+        boolean wasFront = state.isFront();
+        boolean wasAux = !wasFront && state.lens() != LensRole.MAIN;
+        float prevZoom = zoom.getCurrentGlobalZoom();
+
+        state.flipCamera();
+        boolean nowFront = state.isFront();
+        CameraProfile target = state.selectedProfile();
+        if (target == null) return;
+
+        ZoomPlan plan = state.zoomPlan();
+        zoom.configure(plan);
+        zoom.setActiveLens(LensRole.MAIN);
+        zoom.snapToZoom(1.0f);
+        zoom.setInstantUwSwapReady(false);
+        view.configureZoom(plan, !nowFront);
+        view.setZoom(1.0f);
+        if (!settings.isAutoSwitchLensWhileRecording() && !nowFront) {
+            zoom.setSingleLensLock(true, LensRole.MAIN);
+        } else {
+            zoom.setSingleLensLock(false, LensRole.MAIN);
+        }
+
+        gl.beginLensTransition(prevZoom, wasAux);
+        gl.setAuxLensZoomState(false, 1.0f);
+        gl.setGpuZoomForMain(state.useGpuZoomOnMain());
+        gl.setLiveGlobalZoom(1.0f);
+        gl.setAppliedIspGlobalZoom(1.0f);
+
+        // Restore Rear Main+UW companion when flipping back to Rear at 1080p <=30fps; drop it on Front
+        CameraProfile companion = null;
+        if (!nowFront && !state.isEffective4K() && state.effectiveVideoFps() <= 30
+                && settings.isDualLensSmoothEnabled()
+                && cameras.main != null && cameras.ultrawide != null
+                && health.getDualLensStatus() != CameraHealthStore.DUAL_FAILED) {
+            companion = cameras.ultrawide;
+        }
+        camera.setDualLensCompanion(companion, false);
+        camera.swapLens(target, 1.0f);
+        view.pro().configureFromProfile(target);
         view.scheduleGlassSync();
     }
 
@@ -452,12 +531,22 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
     @Override
     public void onSecondaryCameraOpened(CameraProfile profile, Size previewSize, int glSlot) {
         if (gl != null && previewSize != null) {
-            gl.updateSlotGeometry(glSlot, previewSize.getWidth(), previewSize.getHeight(), false);
+            boolean isFront = profile != null && profile.lensFacing == CameraCharacteristics.LENS_FACING_FRONT;
+            gl.updateSlotGeometry(glSlot, previewSize.getWidth(), previewSize.getHeight(), isFront);
         }
     }
 
     @Override
     public void onDualLensStateChanged(boolean active, String standbyCameraId, String failureReason) {
+        if (state.isDualCamActive()) {
+            mainHandler.post(() -> {
+                zoom.setInstantUwSwapReady(false);
+                if (!active && failureReason != null && !failureReason.isEmpty()) {
+                    Toast.makeText(activity, "Dual Cam ditolak HAL: " + failureReason, Toast.LENGTH_SHORT).show();
+                }
+            });
+            return;
+        }
         if (active) {
             health.setDualLensStatus(CameraHealthStore.DUAL_PASSED);
         }

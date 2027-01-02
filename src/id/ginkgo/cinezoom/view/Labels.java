@@ -49,6 +49,7 @@ public final class Labels {
             default: {
                 String res = state.isEffective4K() ? "4K" : "1080p";
                 String text = res + " · " + state.effectiveVideoFps();
+                if (state.isDualCamActive()) return "DUAL · " + text;
                 return state.isBokehMode() ? "CINE · " + text : text;
             }
         }

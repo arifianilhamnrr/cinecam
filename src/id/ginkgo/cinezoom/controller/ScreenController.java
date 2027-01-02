@@ -253,6 +253,7 @@ public final class ScreenController implements ScreenActions, CameraSession.List
     }
 
     private void onVideoSaved(Uri uri) {
+        presenter.topBar();
         refreshThumbnail();
         if (uri != null && captureIntent.isVideoCapture()) {
             showExternalConfirm(uri, true);
@@ -403,7 +404,19 @@ public final class ScreenController implements ScreenActions, CameraSession.List
     @Override
     public void onFlipCamera() {
         DeviceCameras cameras = state.cameras();
-        if (state.isRecording() || state.isPanorama() || cameras == null || cameras.front == null) return;
+        if (state.isPanorama() || cameras == null || cameras.front == null) return;
+        if (state.isDualCamActive()) {
+            view.animateFlipButton();
+            session.toggleDualCamSwap();
+            return;
+        }
+        if (state.isRecording()) {
+            if (state.mode() == CaptureMode.VIDEO && settings.isFlipCameraWhileRecordingEnabled()) {
+                view.animateFlipButton();
+                session.flipWhileRecording();
+            }
+            return;
+        }
         view.animateFlipButton();
         state.flipCamera();
         session.reopen();
@@ -529,6 +542,18 @@ public final class ScreenController implements ScreenActions, CameraSession.List
         presenter.topBar();
         livePhoto.sync();
         toast(next ? "Live Photo Aktif" : "Live Photo Nonaktif");
+    }
+
+    @Override
+    public void onDualCamLayoutToggle() {
+        if (!state.isDualCamActive()) return;
+        int next = settings.getDualCamLayout() == AppSettings.DUAL_CAM_SPLIT
+                ? AppSettings.DUAL_CAM_PIP
+                : AppSettings.DUAL_CAM_SPLIT;
+        settings.setDualCamLayout(next);
+        session.applyDualCamDisplay();
+        presenter.topBar();
+        view.scheduleGlassSync();
     }
 
     // ==================== Picture and video format ====================

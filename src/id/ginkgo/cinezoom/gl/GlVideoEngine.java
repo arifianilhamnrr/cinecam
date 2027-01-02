@@ -344,6 +344,10 @@ public class GlVideoEngine {
             "  gl_FragColor = vec4(col, cov);\n" +
             "}\n";
 
+    public static final int DUAL_CAM_OFF = 0;
+    public static final int DUAL_CAM_PIP = 1;
+    public static final int DUAL_CAM_SPLIT = 2;
+
     static final String FRAGMENT_SHADER_OVERLAY =
             "precision mediump float;\n" +
             "uniform sampler2D uOverlay;\n" +
@@ -352,6 +356,88 @@ public class GlVideoEngine {
             "void main() {\n" +
             "  vec2 uv = (uRotated > 0.5) ? vec2(vScreenUv.y, 1.0 - vScreenUv.x) : vScreenUv;\n" +
             "  gl_FragColor = texture2D(uOverlay, vec2(uv.x, 1.0 - uv.y));\n" +
+            "}\n";
+
+    // Dual Cam secondary layer shader (Bubble PiP with smooth SDF rounded corners + glass rim, or crisp 50/50 Split)
+    private static final String FRAGMENT_SHADER_DUAL_PIP =
+            "#extension GL_OES_EGL_image_external : require\n" +
+            "precision mediump float;\n" +
+            "uniform samplerExternalOES uLiveTex;\n" +
+            "uniform sampler2D uLutTex;\n" +
+            "uniform float uLutEnabled;\n" +
+            "uniform float uLeicaFilter;\n" +
+            "uniform float uRotateEnc90;\n" +
+            "uniform vec2 uBoxSize;\n" +
+            "uniform float uCornerRadius;\n" +
+            "uniform float uBorderPx;\n" +
+            "varying vec2 vTexOes;\n" +
+            "varying vec2 vScreenUv;\n" +
+            "float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n" +
+            "vec3 applyLut3D(vec3 c) {\n" +
+            "  vec3 cl = clamp(c, 0.0, 1.0);\n" +
+            "  float blue = cl.b * 31.0;\n" +
+            "  float s0 = floor(blue);\n" +
+            "  float s1 = min(31.0, s0 + 1.0);\n" +
+            "  float frac = blue - s0;\n" +
+            "  float uOff = (cl.r * 31.0 + 0.5) / 1024.0;\n" +
+            "  float v = (cl.g * 31.0 + 0.5) / 32.0;\n" +
+            "  vec3 c0 = texture2D(uLutTex, vec2(s0 / 32.0 + uOff, v)).rgb;\n" +
+            "  vec3 c1 = texture2D(uLutTex, vec2(s1 / 32.0 + uOff, v)).rgb;\n" +
+            "  return mix(c0, c1, frac);\n" +
+            "}\n" +
+            "vec3 applyLeicaColor(vec3 c, float mode, vec2 uv) {\n" +
+            "  if (mode < 0.5) return c;\n" +
+            "  float l = luma(c);\n" +
+            "  float vigDist = length(uv - vec2(0.5)) * 1.414;\n" +
+            "  if (mode < 1.5) {\n" +
+            "    vec3 sat = mix(vec3(l), c, 1.26);\n" +
+            "    sat = clamp((sat - 0.5) * 1.09 + 0.5, 0.0, 1.0);\n" +
+            "    sat = vec3(sat.r * 1.025, sat.g * 1.005, sat.b * 0.99);\n" +
+            "    float vig = 1.0 - smoothstep(0.62, 1.15, vigDist) * 0.14;\n" +
+            "    return clamp(sat * vig, 0.0, 1.0);\n" +
+            "  } else if (mode < 2.5) {\n" +
+            "    vec3 sat = mix(vec3(l), c, 0.89);\n" +
+            "    vec3 sCurve = sat * sat * (3.0 - 2.0 * sat);\n" +
+            "    sat = mix(sat, sCurve, 0.36);\n" +
+            "    sat = clamp((sat - 0.48) * 1.16 + 0.43, 0.0, 1.0);\n" +
+            "    vec3 shTint = vec3(-0.014, 0.002, 0.016) * (1.0 - smoothstep(0.0, 0.45, l));\n" +
+            "    vec3 hlTint = vec3(0.022, 0.008, -0.018) * smoothstep(0.52, 1.0, l);\n" +
+            "    sat = clamp(sat + shTint + hlTint, 0.0, 1.0);\n" +
+            "    float vig = 1.0 - smoothstep(0.45, 1.06, vigDist) * 0.38;\n" +
+            "    return clamp(sat * vig, 0.0, 1.0);\n" +
+            "  } else if (mode < 3.5) {\n" +
+            "    float bw = clamp((l - 0.49) * 1.15 + 0.47, 0.0, 1.0);\n" +
+            "    float vig = 1.0 - smoothstep(0.54, 1.12, vigDist) * 0.22;\n" +
+            "    return vec3(bw * vig);\n" +
+            "  } else {\n" +
+            "    float bw = clamp((l - 0.49) * 1.48 + 0.45, 0.0, 1.0);\n" +
+            "    float vig = 1.0 - smoothstep(0.45, 1.05, vigDist) * 0.38;\n" +
+            "    return vec3(bw * vig);\n" +
+            "  }\n" +
+            "}\n" +
+            "void main() {\n" +
+            "  float alpha = 1.0;\n" +
+            "  float borderMix = 0.0;\n" +
+            "  if (uCornerRadius > 0.5) {\n" +
+            "    vec2 p = (vScreenUv - vec2(0.5)) * uBoxSize;\n" +
+            "    vec2 halfB = uBoxSize * 0.5 - vec2(1.5);\n" +
+            "    float r = min(uCornerRadius, min(halfB.x, halfB.y));\n" +
+            "    vec2 q = abs(p) - halfB + vec2(r);\n" +
+            "    float d = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;\n" +
+            "    alpha = clamp(0.5 - d / 1.5, 0.0, 1.0);\n" +
+            "    if (alpha <= 0.004) discard;\n" +
+            "    if (uBorderPx > 0.1) {\n" +
+            "      borderMix = clamp(1.0 - abs(d + uBorderPx * 0.5) / max(1.0, uBorderPx), 0.0, 1.0);\n" +
+            "    }\n" +
+            "  }\n" +
+            "  vec3 col = texture2D(uLiveTex, vTexOes).rgb;\n" +
+            "  vec2 uprightUv = (uRotateEnc90 > 0.5) ? vec2(vScreenUv.y, 1.0 - vScreenUv.x) : vScreenUv;\n" +
+            "  col = applyLeicaColor(col, uLeicaFilter, uprightUv);\n" +
+            "  if (uLutEnabled > 0.5) {\n" +
+            "    col = applyLut3D(col);\n" +
+            "  }\n" +
+            "  col = mix(col, vec3(1.0), borderMix * 0.72);\n" +
+            "  gl_FragColor = vec4(col, alpha);\n" +
             "}\n";
 
     public interface SurfaceReadyCallback {
@@ -440,14 +526,20 @@ public class GlVideoEngine {
     private final int[] slotBufW = { 1920, 1920 };
     private final int[] slotBufH = { 1080, 1080 };
     private final boolean[] slotHasFrame = { false, false };
+    private final boolean[] slotIsFront = { false, false };
     private int activeSlot = 0;
     private int outgoingSlot = 0;
     private int outgoingBufW = 1920;
     private int outgoingBufH = 1080;
+    private boolean outgoingIsFront = false;
     private boolean liveCrossfade = false;
     private boolean outgoingWasAux = false;
     private boolean outgoingGpuMain = false;
     private float outgoingBaseZoom = 0.6f;
+
+    // Dual Cam Video compositing (Bubble PiP or 50/50 Split Atas-Bawah, baked into both Preview and MP4!)
+    private volatile int dualCamMode = DUAL_CAM_OFF;
+    private volatile boolean dualCamSwapped = false;
 
     // Live Ultrawide <-> Main color calibration (EMA-smoothed RGB gain + tiny 16x16 overlap sampler)
     private final float[] auxColorGain = { 1.04f, 1.02f, 1.00f };
@@ -478,11 +570,13 @@ public class GlVideoEngine {
     private int fboProgram = 0;
     private int blurProgram = 0;
     private int liquidGlassProgram = 0;
+    private int dualPipProgram = 0;
     private FloatBuffer quadBuf;
 
     private float[] stMatrix = slotStMatrices[0];
     private final float[] liveMatrix = new float[16];
     private final float[] frozenMatrix = new float[16];
+    private final float[] secondaryMatrix = new float[16];
     private final float[] identityMatrix = new float[16];
 
     // Lens transition + Ultrawide GPU zoom state (smooth gradual 0.6x -> 0.7x -> 0.8x -> 0.9x -> 1.0x!)
@@ -766,6 +860,19 @@ public class GlVideoEngine {
         }
     }
 
+    /** Configures Dual Cam compositing (DUAL_CAM_OFF, DUAL_CAM_PIP bubble, or DUAL_CAM_SPLIT 50/50). */
+    public void setDualCamMode(int mode, boolean swapped) {
+        this.dualCamMode = (mode == DUAL_CAM_PIP || mode == DUAL_CAM_SPLIT) ? mode : DUAL_CAM_OFF;
+        this.dualCamSwapped = swapped && this.dualCamMode != DUAL_CAM_OFF;
+        if (glHandler != null) {
+            glHandler.post(() -> {
+                if (hasFrame && previewEglSurface != null) {
+                    renderPreviewOnly(System.nanoTime());
+                }
+            });
+        }
+    }
+
     public void updateCameraGeometry(int bufWidth, int bufHeight, boolean isFront) {
         updateSlotGeometry(activeSlot, bufWidth, bufHeight, isFront);
     }
@@ -787,6 +894,7 @@ public class GlVideoEngine {
         glHandler.post(() -> {
             slotBufW[idx] = safeW;
             slotBufH[idx] = safeH;
+            slotIsFront[idx] = isFront;
             if (slotSurfaceTextures[idx] != null) {
                 slotSurfaceTextures[idx].setDefaultBufferSize(safeW, safeH);
             }
@@ -1023,6 +1131,7 @@ public class GlVideoEngine {
             outgoingSlot = activeSlot;
             outgoingBufW = cameraBufW;
             outgoingBufH = cameraBufH;
+            outgoingIsFront = slotIsFront[activeSlot];
             outgoingWasAux = fromAux;
             outgoingDirty = false;
             liveCrossfade = false;
@@ -1063,6 +1172,7 @@ public class GlVideoEngine {
             outgoingSlot = prev;
             outgoingBufW = slotBufW[prev];
             outgoingBufH = slotBufH[prev];
+            outgoingIsFront = slotIsFront[prev];
             outgoingWasAux = fromAux;
             outgoingGpuMain = gpuZoomForMain;
             outgoingBaseZoom = safeFromBase;
@@ -1072,6 +1182,7 @@ public class GlVideoEngine {
             stMatrix = slotStMatrices[target];
             cameraBufW = slotBufW[target];
             cameraBufH = slotBufH[target];
+            frontMirrored = slotIsFront[target];
             cameraSurfaceTexture = slotSurfaceTextures[target];
             cameraSurface = slotSurfaces[target];
             hasFrame = slotHasFrame[target];
@@ -1160,6 +1271,7 @@ public class GlVideoEngine {
                         slotSurfaceTextures[i] = null;
                     }
                     slotHasFrame[i] = false;
+                    slotIsFront[i] = false;
                     Matrix.setIdentityM(slotStMatrices[i], 0);
                 }
                 for (int i = 0; i < 2; i++) {
@@ -1171,10 +1283,12 @@ public class GlVideoEngine {
                 }
                 activeSlot = 0;
                 outgoingSlot = 0;
+                outgoingIsFront = false;
                 oesTexId = oesTexIds[0];
                 stMatrix = slotStMatrices[0];
                 cameraBufW = slotBufW[0];
                 cameraBufH = slotBufH[0];
+                frontMirrored = false;
                 cameraSurfaceTexture = slotSurfaceTextures[0];
                 cameraSurface = slotSurfaces[0];
                 hasFrame = false;
@@ -1209,6 +1323,7 @@ public class GlVideoEngine {
             stMatrix = slotStMatrices[target];
             cameraBufW = slotBufW[target];
             cameraBufH = slotBufH[target];
+            frontMirrored = slotIsFront[target];
             cameraSurfaceTexture = slotSurfaceTextures[target];
             cameraSurface = slotSurfaces[target];
             slotHasFrame[1 - target] = false;
@@ -1232,6 +1347,7 @@ public class GlVideoEngine {
             stMatrix = slotStMatrices[target];
             cameraBufW = slotBufW[target];
             cameraBufH = slotBufH[target];
+            frontMirrored = slotIsFront[target];
             cameraSurfaceTexture = slotSurfaceTextures[target];
             cameraSurface = slotSurfaces[target];
             hasFrame = slotHasFrame[target];
@@ -1602,9 +1718,7 @@ public class GlVideoEngine {
         int w = Math.round(encoderW * (rotated ? height : width));
         int h = Math.round(encoderH * (rotated ? width : height));
 
-        GLES20.glViewport(x, y, w, h);
-        buildMatrices(w, h, false, rotated);
-        drawMainPass(frozenMix, false, w, h, false, rotated, !cleanEncoder);
+        drawCameraScene(x, y, w, h, frozenMix, false, false, rotated, !cleanEncoder);
 
         GLES20.glViewport(0, 0, encoderW, encoderH);
         if (overlayProgram == 0) overlayProgram = createProgram(VERTEX_SHADER, FRAGMENT_SHADER_OVERLAY);
@@ -1811,7 +1925,8 @@ public class GlVideoEngine {
      * region of both lenses at 16x16 (~0.1ms every 450ms) to smoothly align UW tint & luma to Main.
      */
     private void maybeCalibrateAuxColor() {
-        if (frontMirrored || crossfading || waitingForNewLensFrame || encoderEglSurface != null) return;
+        if (dualCamMode != DUAL_CAM_OFF || frontMirrored || slotIsFront[0] || slotIsFront[1]) return;
+        if (crossfading || waitingForNewLensFrame || encoderEglSurface != null) return;
         if (!slotHasFrame[0] || !slotHasFrame[1] || eglCore == null) return;
         if (liveGlobalZoom > 1.25f) return;
         long nowMs = SystemClock.uptimeMillis();
@@ -1955,9 +2070,7 @@ public class GlVideoEngine {
 
         int glX = (vpW > 0 && vpH > 0) ? vpLeft : 0;
         int glY = (vpW > 0 && vpH > 0) ? Math.max(0, previewH - (vpTop + vpH)) : 0;
-        GLES20.glViewport(glX, glY, pw, ph);
-        buildMatrices(pw, ph, frontMirrored && frontPreviewMirror, false);
-        drawMainPass(frozenMix, focusPeakingActive, pw, ph, true, false, true);
+        drawCameraScene(glX, glY, pw, ph, frozenMix, focusPeakingActive, true, false, true);
 
         if (needGlass) {
             GLES20.glViewport(0, 0, previewW, previewH);
@@ -2070,9 +2183,7 @@ public class GlVideoEngine {
 
             int glX = (vpW > 0 && vpH > 0) ? vpLeft : 0;
             int glY = (vpW > 0 && vpH > 0) ? Math.max(0, previewH - (vpTop + vpH)) : 0;
-            GLES20.glViewport(glX, glY, pw, ph);
-            buildMatrices(pw, ph, frontMirrored && frontPreviewMirror, false);
-            drawMainPass(frozenMix, focusPeakingActive, pw, ph, true, false, true);
+            drawCameraScene(glX, glY, pw, ph, frozenMix, focusPeakingActive, true, false, true);
 
             if (needGlass) {
                 GLES20.glViewport(0, 0, previewW, previewH);
@@ -2129,10 +2240,11 @@ public class GlVideoEngine {
         encodedFrameCount++;
 
         eglCore.makeCurrent(encoderEglSurface);
+        GLES20.glViewport(0, 0, encoderW, encoderH);
+        GLES20.glClearColor(0f, 0f, 0f, 1f);
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
         if (overlayBitmap == null) {
-            GLES20.glViewport(0, 0, encoderW, encoderH);
-            buildMatrices(encoderW, encoderH, false, encoderRotateLandscape90);
-            drawMainPass(frozenMix, false, encoderW, encoderH, false, encoderRotateLandscape90, !cleanEncoder);
+            drawCameraScene(0, 0, encoderW, encoderH, frozenMix, false, false, encoderRotateLandscape90, !cleanEncoder);
         } else {
             drawWithOverlay(frozenMix);
         }
@@ -2169,8 +2281,11 @@ public class GlVideoEngine {
         return Math.max(1.0f, Math.min(3.0f, bridge));
     }
 
-    private void buildMatrices(int outW, int outH, boolean mirrorX, boolean rotateLandscape90) {
-        buildSingleMatrix(liveMatrix, outW, outH, cameraBufW, cameraBufH, mirrorX, computeLiveMicroZoomScale(), rotateLandscape90);
+    private void buildMatrices(int outW, int outH, boolean isPreview, boolean rotateLandscape90) {
+        boolean liveMirror = isPreview && slotIsFront[activeSlot] && frontPreviewMirror;
+        boolean frozenIsFront = (waitingForNewLensFrame || crossfading) ? outgoingIsFront : slotIsFront[activeSlot];
+        boolean frozenMirror = isPreview && frozenIsFront && frontPreviewMirror;
+        buildSingleMatrix(liveMatrix, outW, outH, cameraBufW, cameraBufH, liveMirror, computeLiveMicroZoomScale(), rotateLandscape90);
         float frozenScale = 1.0f;
         int fBufW = (waitingForNewLensFrame || crossfading) ? outgoingBufW : cameraBufW;
         int fBufH = (waitingForNewLensFrame || crossfading) ? outgoingBufH : cameraBufH;
@@ -2193,7 +2308,7 @@ public class GlVideoEngine {
             float maxFrozen = (frozenSourceScale > 1.02f) ? 3.60f : 4.0f;
             frozenScale = Math.max(minFrozen, Math.min(maxFrozen, rawFrozen));
         }
-        buildSingleMatrix(frozenMatrix, outW, outH, fBufW, fBufH, mirrorX, frozenScale, rotateLandscape90);
+        buildSingleMatrix(frozenMatrix, outW, outH, fBufW, fBufH, frozenMirror, frozenScale, rotateLandscape90);
     }
 
     private void buildSingleMatrix(float[] outMat, int outW, int outH, boolean mirrorX,
@@ -2307,12 +2422,154 @@ public class GlVideoEngine {
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
     }
 
+    /**
+     * Draws either a single camera stream or a Dual Cam Video composition (Bubble PiP / 50-50 Split)
+     * into the target viewport, handling portrait preview, portrait encoder, and 90-deg rotated landscape encoder.
+     */
+    private void drawCameraScene(int vpX, int vpY, int outW, int outH, float frozenMix,
+                                 boolean peaking, boolean isPreview, boolean rotateEnc90, boolean withBokeh) {
+        int secSlot = 1 - activeSlot;
+        int mode = dualCamMode;
+        boolean dualActive = (mode != DUAL_CAM_OFF) && slotHasFrame[secSlot] && dualPipProgram != 0;
+        if (!dualActive) {
+            GLES20.glViewport(vpX, vpY, outW, outH);
+            buildMatrices(outW, outH, isPreview, rotateEnc90);
+            drawMainPass(frozenMix, peaking, outW, outH, isPreview, rotateEnc90, withBokeh);
+            return;
+        }
+
+        boolean swapped = dualCamSwapped;
+        if (mode == DUAL_CAM_SPLIT) {
+            // Upright 50/50 Top & Bottom split with a crisp 0.4% dark divider line
+            float topBottom = 0.502f;
+            float halfH = 0.498f;
+            int tx = vpX + Math.round(outW * (rotateEnc90 ? (1f - topBottom - halfH) : 0f));
+            int ty = vpY + Math.round(outH * (rotateEnc90 ? 0f : topBottom));
+            int tw = Math.max(2, Math.round(outW * (rotateEnc90 ? halfH : 1f)));
+            int th = Math.max(2, Math.round(outH * (rotateEnc90 ? 1f : halfH)));
+
+            int bx = vpX + Math.round(outW * (rotateEnc90 ? (1f - halfH) : 0f));
+            int by = vpY;
+            int bw = Math.max(2, Math.round(outW * (rotateEnc90 ? halfH : 1f)));
+            int bh = Math.max(2, Math.round(outH * (rotateEnc90 ? 1f : halfH)));
+
+            if (!swapped) {
+                drawDualSlotBox(secSlot, tx, ty, tw, th, isPreview, rotateEnc90, false);
+                GLES20.glViewport(bx, by, bw, bh);
+                buildMatrices(bw, bh, isPreview, rotateEnc90);
+                drawMainPass(frozenMix, peaking, bw, bh, isPreview, rotateEnc90, withBokeh);
+            } else {
+                GLES20.glViewport(tx, ty, tw, th);
+                buildMatrices(tw, th, isPreview, rotateEnc90);
+                drawMainPass(frozenMix, peaking, tw, th, isPreview, rotateEnc90, withBokeh);
+                drawDualSlotBox(secSlot, bx, by, bw, bh, isPreview, rotateEnc90, false);
+            }
+            return;
+        }
+
+        // DUAL_CAM_PIP: full-frame main camera + sleek rounded floating Bubble in top-right upright corner
+        if (!swapped) {
+            GLES20.glViewport(vpX, vpY, outW, outH);
+            buildMatrices(outW, outH, isPreview, rotateEnc90);
+            drawMainPass(frozenMix, peaking, outW, outH, isPreview, rotateEnc90, withBokeh);
+        } else {
+            drawDualSlotBox(secSlot, vpX, vpY, outW, outH, isPreview, rotateEnc90, false);
+        }
+
+        float pipW = 0.30f;
+        float pipH = 0.30f;
+        float pipLeft = 1.0f - 0.045f - pipW;
+        float pipBottom = 1.0f - 0.135f - pipH;
+        int px = vpX + Math.round(outW * (rotateEnc90 ? (1f - pipBottom - pipH) : pipLeft));
+        int py = vpY + Math.round(outH * (rotateEnc90 ? pipLeft : pipBottom));
+        int pw = Math.max(2, Math.round(outW * (rotateEnc90 ? pipH : pipW)));
+        int ph = Math.max(2, Math.round(outH * (rotateEnc90 ? pipW : pipH)));
+        int pipSlot = swapped ? activeSlot : secSlot;
+        drawDualSlotBox(pipSlot, px, py, pw, ph, isPreview, rotateEnc90, true);
+    }
+
+    private void drawDualSlotBox(int slot, int x, int y, int w, int h,
+                                 boolean isPreview, boolean rotateEnc90, boolean roundedBubble) {
+        int idx = (slot == 1) ? 1 : 0;
+        GLES20.glViewport(x, y, w, h);
+        boolean mirror = isPreview && slotIsFront[idx] && frontPreviewMirror;
+        float zoomScale = (idx == activeSlot) ? computeLiveMicroZoomScale() : 1.0f;
+        buildDualSlotMatrix(secondaryMatrix, w, h, slotBufW[idx], slotBufH[idx], mirror, zoomScale, rotateEnc90);
+
+        GLES20.glUseProgram(dualPipProgram);
+        int aPos = GLES20.glGetAttribLocation(dualPipProgram, "aPos");
+        int aTex = GLES20.glGetAttribLocation(dualPipProgram, "aTex");
+        int uTexM = GLES20.glGetUniformLocation(dualPipProgram, "uTexMatrix");
+        int uLiveM = GLES20.glGetUniformLocation(dualPipProgram, "uLiveMatrix");
+        int uFrzM = GLES20.glGetUniformLocation(dualPipProgram, "uFrozenMatrix");
+        int uLive = GLES20.glGetUniformLocation(dualPipProgram, "uLiveTex");
+        int uLut = GLES20.glGetUniformLocation(dualPipProgram, "uLutTex");
+        int uLutEn = GLES20.glGetUniformLocation(dualPipProgram, "uLutEnabled");
+        int uLeica = GLES20.glGetUniformLocation(dualPipProgram, "uLeicaFilter");
+        int uRot90 = GLES20.glGetUniformLocation(dualPipProgram, "uRotateEnc90");
+        int uBoxSize = GLES20.glGetUniformLocation(dualPipProgram, "uBoxSize");
+        int uCorner = GLES20.glGetUniformLocation(dualPipProgram, "uCornerRadius");
+        int uBorder = GLES20.glGetUniformLocation(dualPipProgram, "uBorderPx");
+
+        GLES20.glUniformMatrix4fv(uTexM, 1, false, slotStMatrices[idx], 0);
+        GLES20.glUniformMatrix4fv(uLiveM, 1, false, secondaryMatrix, 0);
+        if (uFrzM >= 0) GLES20.glUniformMatrix4fv(uFrzM, 1, false, identityMatrix, 0);
+        if (uLeica >= 0) GLES20.glUniform1f(uLeica, (float) leicaFilterMode);
+        if (uLutEn >= 0) GLES20.glUniform1f(uLutEn, (lutActive && lutTexId != 0) ? 1.0f : 0.0f);
+        if (uRot90 >= 0) GLES20.glUniform1f(uRot90, rotateEnc90 ? 1.0f : 0.0f);
+        if (uBoxSize >= 0) GLES20.glUniform2f(uBoxSize, (float) w, (float) h);
+        float minDim = Math.min(w, h);
+        if (uCorner >= 0) GLES20.glUniform1f(uCorner, roundedBubble ? minDim * 0.16f : 0f);
+        if (uBorder >= 0) GLES20.glUniform1f(uBorder, roundedBubble ? Math.max(2f, minDim * 0.014f) : 0f);
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexIds[idx]);
+        GLES20.glUniform1i(uLive, 0);
+
+        if (uLut >= 0 && lutTexId != 0) {
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE4);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutTexId);
+            GLES20.glUniform1i(uLut, 4);
+        }
+
+        if (roundedBubble) {
+            GLES20.glEnable(GLES20.GL_BLEND);
+            GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA);
+        }
+        bindQuad(aPos, aTex);
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+        if (roundedBubble) {
+            GLES20.glDisable(GLES20.GL_BLEND);
+        }
+    }
+
+    /** Aspect-correct center crop matrix for secondary/front Dual Cam box without rear-gyro warp. */
+    private static void buildDualSlotMatrix(float[] outMat, int outW, int outH, int bufW, int bufH,
+                                            boolean mirrorX, float extraScale, boolean rotateLandscape90) {
+        Matrix.setIdentityM(outMat, 0);
+        int effW = rotateLandscape90 ? outH : outW;
+        int effH = rotateLandscape90 ? outW : outH;
+        float camW = (effH >= effW) ? Math.min(bufW, bufH) : Math.max(bufW, bufH);
+        float camH = (effH >= effW) ? Math.max(bufW, bufH) : Math.min(bufW, bufH);
+        float camAspect = camW / Math.max(1f, camH);
+        float outAspect = effW / (float) Math.max(1, effH);
+
+        float scaleX = 1f;
+        float scaleY = 1f;
+        if (camAspect > outAspect) {
+            scaleX = outAspect / camAspect;
+        } else {
+            scaleY = camAspect / outAspect;
+        }
+        float invZoom = 1.0f / Math.max(1.0f, extraScale);
+        Matrix.scaleM(outMat, 0, scaleX * invZoom * (mirrorX ? -1f : 1f), scaleY * invZoom, 1f);
+        if (rotateLandscape90) {
+            Matrix.rotateM(outMat, 0, -90f, 0f, 0f, 1f);
+        }
+    }
+
     private void drawMainPass(float frozenMix, boolean peaking, int w, int h,
                               boolean isPreview, boolean rotateEnc90, boolean withBokeh) {
-        if (!isPreview) {
-            GLES20.glClearColor(0f, 0f, 0f, 1f);
-            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
-        }
         GLES20.glUseProgram(mainProgram);
 
         int aPos = GLES20.glGetAttribLocation(mainProgram, "aPos");
@@ -2490,6 +2747,7 @@ public class GlVideoEngine {
         fboProgram = createProgram(VERTEX_SHADER, FRAGMENT_SHADER_CAPTURE_FBO);
         blurProgram = createProgram(VERTEX_SHADER, FRAGMENT_SHADER_SEPARABLE_BLUR);
         liquidGlassProgram = createProgram(VERTEX_SHADER, FRAGMENT_SHADER_LIQUID_GLASS);
+        dualPipProgram = createProgram(VERTEX_SHADER, FRAGMENT_SHADER_DUAL_PIP);
 
         int[] tex = new int[9];
         GLES20.glGenTextures(9, tex, 0);

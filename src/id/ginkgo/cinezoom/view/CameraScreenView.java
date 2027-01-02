@@ -284,6 +284,12 @@ public final class CameraScreenView extends FrameLayout {
         top.btnLivePhoto.setImageResource(settings.isLivePhotoEnabled()
                 ? R.drawable.ic_live_photo_on : R.drawable.ic_live_photo_off);
         top.formatPill.setText(formatText);
+        boolean dualCam = state.isDualCamActive();
+        String dualText = settings.getDualCamLayout() == AppSettings.DUAL_CAM_SPLIT ? "50/50" : "PiP";
+        top.btnDualLayout.setText(dualText);
+        top.badgeDualRecLayout.setText(dualText);
+        top.btnDualLayout.setVisibility(dualCam ? View.VISIBLE : View.GONE);
+        top.badgeDualRecLayout.setVisibility((dualCam && state.isRecording()) ? View.VISIBLE : View.GONE);
         boolean bokeh = state.isBokehMode();
         top.aperturePill.setVisibility(bokeh ? View.VISIBLE : View.GONE);
         if (!bokeh) {
@@ -476,21 +482,33 @@ public final class CameraScreenView extends FrameLayout {
         top.badgeRecTimer.setText(text);
     }
 
-    /** Strips the screen down to shutter and zoom while recording. */
+    /** Strips the screen down to shutter, zoom, and optional Video flip / Dual Cam layout toggle while recording. */
     public void setRecordingChrome(boolean recording, CameraState state) {
         top.badgeRecTimer.setVisibility(recording ? View.VISIBLE : View.GONE);
         top.formatPill.setVisibility(recording ? View.INVISIBLE : View.VISIBLE);
         top.topRightRow.setVisibility(recording ? View.INVISIBLE : View.VISIBLE);
+        boolean dualRec = recording && state.isDualCamActive();
+        top.badgeDualRecLayout.setVisibility(dualRec ? View.VISIBLE : View.GONE);
+        if (dualRec) {
+            top.badgeDualRecLayout.setText(settings.getDualCamLayout() == AppSettings.DUAL_CAM_SPLIT ? "50/50" : "PiP");
+        }
         if (recording) {
             top.bokehHintBadge.setVisibility(View.GONE);
         } else {
             renderBokehHint(state);
         }
         int vis = recording ? View.INVISIBLE : View.VISIBLE;
-        for (View v : new View[]{bottom.modeSwitcher, bottom.thumbBtn, bottom.flipBtn, bottom.btnControlsDots}) {
+        for (View v : new View[]{bottom.modeSwitcher, bottom.thumbBtn, bottom.btnControlsDots}) {
             v.setEnabled(!recording);
             v.setVisibility(vis);
         }
+        boolean keepFlip = recording
+                && state.cameras() != null && state.cameras().front != null
+                && (state.isDualCamActive()
+                || (state.mode() == id.ginkgo.cinezoom.model.CaptureMode.VIDEO
+                && settings.isFlipCameraWhileRecordingEnabled()));
+        bottom.flipBtn.setEnabled(!recording || keepFlip);
+        bottom.flipBtn.setVisibility((!recording || keepFlip) ? View.VISIBLE : View.INVISIBLE);
         top.formatPill.setEnabled(!recording);
         top.btnSettings.setEnabled(!recording);
     }
