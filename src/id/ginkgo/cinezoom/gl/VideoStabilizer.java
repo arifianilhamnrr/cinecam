@@ -40,6 +40,8 @@ public final class VideoStabilizer {
         float scaleY = 1f;
         /** Extra magnification by the GL engine, which leaves more room. */
         float gpuZoom = 1f;
+        /** True while zooming or swapping lenses so EIS smoothly centers instead of clamping hard. */
+        boolean recenterUrgent = false;
 
         /** @param equivalentFocalMm 35 mm equivalent, including zoom done by the camera itself */
         public void setLens(float equivalentFocalMm, float streamTall) {
@@ -143,12 +145,16 @@ public final class VideoStabilizer {
     private final double[] speed = new double[3];
     private final double[] panSpeed = new double[3];
     private long lastFrameNs = 0L;
+    private float lastPerRadianX = 0f;
+    private double recenterLeftSec = 0.0;
 
     public synchronized void reset() {
         history = new History();
         real = null;
         steady = null;
         lastFrameNs = 0L;
+        lastPerRadianX = 0f;
+        recenterLeftSec = 0.0;
     }
 
     /** One gyroscope reading in radians per second; times on the same clock as the frames. */
@@ -183,6 +189,8 @@ public final class VideoStabilizer {
             java.util.Arrays.fill(speed, 0);
             java.util.Arrays.fill(panSpeed, 0);
             lastFrameNs = middleNs;
+            lastPerRadianX = optics.perRadianX;
+            recenterLeftSec = 0.0;
         } else if (dt > 0.0005) {
             follow(now, dt, optics);
             lastFrameNs = middleNs;
@@ -221,6 +229,13 @@ public final class VideoStabilizer {
 
     /** Moves the virtual camera on by one frame. */
     private void follow(double[] now, double dt, Optics optics) {
+        if (lastPerRadianX > 0f && Math.abs(optics.perRadianX - lastPerRadianX) > lastPerRadianX * 0.06f) {
+            recenterLeftSec = 0.45;
+        }
+        lastPerRadianX = optics.perRadianX;
+        boolean recenter = optics.recenterUrgent || recenterLeftSec > 0.0;
+        if (recenterLeftSec > 0.0) recenterLeftSec = Math.max(0.0, recenterLeftSec - dt);
+
         double[] step = toVector(multiply(conjugate(real), now));
         real = now;
         double keep = Math.exp(-dt / PAN_MEMORY_SEC);
@@ -228,9 +243,14 @@ public final class VideoStabilizer {
         double used = roomUsed(shift(off, optics), optics);
         double urgent = clamp((used - RELAXED) / (1 - RELAXED), 0, 1);
         double eager = CALM + (QUICK - CALM) * urgent * urgent * (3 - 2 * urgent);
+        if (recenter) {
+            // Smoothly pull virtual camera closer to real during zoom/lens changes so focal jumps never slam into crop
+            eager = Math.max(eager, 5.5);
+        }
         double[] move = new double[3];
         for (int i = 0; i < 3; i++) {
             panSpeed[i] = panSpeed[i] * keep + step[i] / dt * (1 - keep);
+            if (recenter) panSpeed[i] *= 0.65;
             // A critically damped spring that also expects a steady pan to go on
             speed[i] = (speed[i] + dt * (eager * eager * off[i] + 2 * eager * panSpeed[i]))
                     / (1 + 2 * eager * dt);
@@ -244,12 +264,19 @@ public final class VideoStabilizer {
         if (used > 1) {
             double back = 1 - 1 / used;
             steady = multiply(steady, fromVector(off[0] * back, off[1] * back, off[2] * back));
+            // Damp spring momentum on clamp so focal-length jumps never bounce back
+            double damp = 1.0 / used;
+            for (int i = 0; i < 3; i++) {
+                speed[i] *= damp;
+                panSpeed[i] *= 0.4;
+            }
         }
     }
 
     /** 1 when a correction reaches the edge of the camera picture. */
     private static double roomUsed(float[] shift, Optics optics) {
-        double half = 0.5 / (CROP * Math.max(1f, optics.gpuZoom));
+        // Keep a consistent reserve margin regardless of gpuZoom so ultrawide -> main handoff never shrinks room suddenly
+        double half = 0.5 / CROP;
         double room = 0.5 - half - 0.01;
         double roll = Math.abs(shift[2]);
         double x = (Math.abs(shift[0]) + roll * half * optics.tall) / room;

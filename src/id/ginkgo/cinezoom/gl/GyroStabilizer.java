@@ -130,8 +130,15 @@ public class GyroStabilizer implements SensorEventListener {
         this.cameraZoom = zoom;
     }
 
+    /** Immediately updates active focal length/zoom on lens handoff before Camera2's next metadata arrives. */
+    public void setActiveLensFocal(float focalMm, float zoom) {
+        if (focalMm > 5f) this.equivalentFocalMm = focalMm;
+        this.cameraZoom = Math.max(1f, zoom);
+    }
+
     /** Works out the correction for the camera frame that is about to be drawn; GL thread. */
-    void onFrame(long timestampNs, float[] textureMatrix, boolean front, int streamW, int streamH, float gpuZoom) {
+    void onFrame(long timestampNs, float[] textureMatrix, boolean front, int streamW, int streamH,
+                 float gpuZoom, boolean zoomActive) {
         if (!eisActive) return;
         if (solved != null) { // take over what the calibration found
             if (solved.equals(lensKey)) {
@@ -146,6 +153,7 @@ public class GyroStabilizer implements SensorEventListener {
         optics.setLens((equivalentFocalMm > 5f ? equivalentFocalMm : 26f) * cameraZoom, tall);
         optics.setTextureMatrix(textureMatrix, front);
         optics.gpuZoom = gpuZoom;
+        optics.recenterUrgent = zoomActive;
         // A wide stream leaves out rows above and below, which are still read
         optics.readoutSec = readoutNs * 1e-9f * Math.min(1f, (4f / 3f) / tall);
         middleNs = sinceBoot(timestampNs) + (exposureNs + readoutNs) / 2;

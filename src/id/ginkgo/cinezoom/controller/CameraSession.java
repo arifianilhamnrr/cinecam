@@ -81,6 +81,7 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         this.health = new CameraHealthStore(activity);
         this.gyro = new GyroStabilizer(activity);
         this.zoom = new SmoothZoomController(this);
+        this.zoom.setDeliveredZoomSource(() -> (gl != null && !state.useGpuZoomOnMain()) ? gl.getDeliveredIspZoom() : 1.0f);
         view.setGlassSink(shapes -> {
             if (gl != null) gl.setGlassShapes(shapes);
         });
@@ -510,6 +511,9 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
             boolean aux = lens != LensRole.MAIN;
             state.setLens(lens);
             CameraProfile target = cameras.profileFor(lens);
+            if (target != null) {
+                gyro.setActiveLensFocal(target.equivalentFocalMm, (aux || gpuMain) ? 1.0f : lensZoomRatio);
+            }
             int standbySlot = target != null ? camera.getStandbyGlSlot(target.cameraId) : -1;
             if (gl != null) {
                 if (standbySlot >= 0) {

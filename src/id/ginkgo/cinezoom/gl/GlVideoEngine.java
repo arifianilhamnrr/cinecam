@@ -656,6 +656,8 @@ public class GlVideoEngine {
     private int ispZoomWriteIdx = 0;
     private volatile float latestDeliveredIspZoom = 1.0f;
     private volatile float currentFrameIspZoom = 1.0f;
+    private float outgoingStartIspZoom = 1.0f;
+    private float lastGyroGlobalZoom = 1.0f;
     private long currentFrameTs = 0L;
 
     // Focus peaking, Leica real-time color grading, 3D Cinema LUT & iOS 27 Liquid Glass transparency slider
@@ -1101,6 +1103,11 @@ public class GlVideoEngine {
         this.appliedIspGlobalZoom = Math.max(0.4f, appliedGlobalZoom);
     }
 
+    /** Returns the actual delivered SENSOR_TIMESTAMP-matched ISP zoom on the active stream. */
+    public float getDeliveredIspZoom() {
+        return currentFrameIspZoom;
+    }
+
     /** Records the exact global ISP zoom for a specific Camera2 SENSOR_TIMESTAMP. */
     public void recordFrameIspZoom(long sensorTimestampNs, float globalIspZoom) {
         float safe = Math.max(0.4f, globalIspZoom);
@@ -1262,6 +1269,7 @@ public class GlVideoEngine {
             outgoingWasAux = fromAux;
             outgoingGpuMain = gpuZoomForMain;
             outgoingBaseZoom = safeFromBase;
+            outgoingStartIspZoom = Math.max(1.0f, currentFrameIspZoom);
 
             activeSlot = target;
             oesTexId = oesTexIds[target];
@@ -1609,8 +1617,11 @@ public class GlVideoEngine {
         // Drawn with the last frame and finished by now, so reading does not hold anything up
         readSceneSample();
         readFrameForTap();
+        boolean zoomMoving = crossfading || waitingForNewLensFrame
+                || Math.abs(liveGlobalZoom - lastGyroGlobalZoom) > 0.008f;
+        lastGyroGlobalZoom = liveGlobalZoom;
         gyroStabilizer.onFrame(timestampNs, stMatrix, frontMirrored, cameraBufW, cameraBufH,
-                computeLiveMicroZoomScale());
+                computeLiveMicroZoomScale(), zoomMoving);
         if (waitingForNewLensFrame && newLensSignaled) {
             settleFramesRemaining--;
             if (settleFramesRemaining <= 0) {
@@ -1622,7 +1633,8 @@ public class GlVideoEngine {
             }
         }
         renderAllOutputs(evenTime(timestampNs));
-        boolean allowGyroSample = !waitingForNewLensFrame && !crossfading
+        boolean allowGyroSample = !zoomMoving
+                && (!auxLensActive ? Math.abs(liveGlobalZoom - currentFrameIspZoom) < 0.02f : true)
                 && !(encoderEglSurface != null && (targetEncoderFps >= 50 || trueHighSpeedSlowMo));
         if (allowGyroSample && gyroStabilizer.wantsSample()) sampleForGyro();
         copyFrameForTap();
@@ -2076,7 +2088,7 @@ public class GlVideoEngine {
         // 2. Bidirectional midtone-only Ultrawide <-> Main WB/brightness + parallax/scale alignment
         if (dualCamMode != DUAL_CAM_OFF || slotIsFront[0] || slotIsFront[1]) return;
         if (!slotHasFrame[0] || !slotHasFrame[1] || liveGlobalZoom > 1.35f) return;
-        long wbInterval = recording ? 320L : 220L;
+        long wbInterval = recording ? 420L : 220L;
         if (nowMs - lastColorMatchMs < wbInterval) return;
         lastColorMatchMs = nowMs;
 
@@ -2233,7 +2245,6 @@ public class GlVideoEngine {
     private void renderAllOutputs(long nowNs) {
         if (!hasFrame || eglCore == null) return;
         uploadPendingLutIfNeeded();
-        maybeCalibrateAuxColor();
         curHdrShadowLift += (targetHdrShadowLift - curHdrShadowLift) * 0.14f;
         curHdrHiCompress += (targetHdrHiCompress - curHdrHiCompress) * 0.14f;
         if (curHdrShadowLift < 0.003f && targetHdrShadowLift == 0f) curHdrShadowLift = 0f;
@@ -2341,6 +2352,9 @@ public class GlVideoEngine {
             }
             eglCore.swapBuffers(previewEglSurface);
         }
+
+        // 3. Run lightweight 32x32 metering/alignment AFTER encoder & preview submit so recording never drops frames
+        maybeCalibrateAuxColor();
     }
 
     private void renderEncoderFrame(long nowNs, float frozenMix) {
@@ -2448,10 +2462,11 @@ public class GlVideoEngine {
         boolean liveMirror = isPreview && slotIsFront[activeSlot] && frontPreviewMirror;
         boolean frozenIsFront = (waitingForNewLensFrame || crossfading) ? outgoingIsFront : slotIsFront[activeSlot];
         boolean frozenMirror = isPreview && frozenIsFront && frontPreviewMirror;
+        float liveScale = computeLiveMicroZoomScale();
         float liveShiftX = (crossfading && swapParallaxActive && frozenMix > 0.001f) ? (swapStartUvX * frozenMix) : 0f;
         float liveShiftY = (crossfading && swapParallaxActive && frozenMix > 0.001f) ? (swapStartUvY * frozenMix) : 0f;
         buildSingleMatrix(liveMatrix, outW, outH, cameraBufW, cameraBufH, liveMirror,
-                computeLiveMicroZoomScale(), rotateLandscape90, liveShiftX, liveShiftY);
+                liveScale, rotateLandscape90, liveShiftX, liveShiftY, 1.0f);
         float frozenScale = 1.0f;
         int fBufW = (waitingForNewLensFrame || crossfading) ? outgoingBufW : cameraBufW;
         int fBufH = (waitingForNewLensFrame || crossfading) ? outgoingBufH : cameraBufH;
@@ -2464,8 +2479,9 @@ public class GlVideoEngine {
             } else if (outgoingGpuMain) {
                 frozenScale = Math.max(0.95f, Math.min(8.0f, liveGlobalZoom));
             } else {
-                float ratio = liveGlobalZoom / Math.max(0.4f, frozenBaseGlobalZoom);
-                frozenScale = Math.max(0.95f, Math.min(4.0f, ratio));
+                float refZoom = Math.max(0.4f, Math.max(frozenBaseGlobalZoom, outgoingStartIspZoom));
+                float ratio = liveGlobalZoom / refZoom;
+                frozenScale = Math.max(0.85f, Math.min(4.0f, ratio));
             }
         } else if ((waitingForNewLensFrame || crossfading) && frozenBaseGlobalZoom > 0.4f) {
             float rawFrozen = frozenSourceScale * (liveGlobalZoom / frozenBaseGlobalZoom);
@@ -2475,17 +2491,20 @@ public class GlVideoEngine {
             float maxFrozen = (frozenSourceScale > 1.02f) ? 3.60f : 4.0f;
             frozenScale = Math.max(minFrozen, Math.min(maxFrozen, rawFrozen));
         }
-        buildSingleMatrix(frozenMatrix, outW, outH, fBufW, fBufH, frozenMirror, frozenScale, rotateLandscape90, 0f, 0f);
+        // Match EIS screen-space translation between live and outgoing layers despite differing GPU zoom scales
+        float frozenEisScale = Math.max(0.60f, liveScale) / Math.max(0.60f, frozenScale);
+        buildSingleMatrix(frozenMatrix, outW, outH, fBufW, fBufH, frozenMirror,
+                frozenScale, rotateLandscape90, 0f, 0f, frozenEisScale);
     }
 
     private void buildSingleMatrix(float[] outMat, int outW, int outH, boolean mirrorX,
                                    float extraScale, boolean rotateLandscape90) {
-        buildSingleMatrix(outMat, outW, outH, cameraBufW, cameraBufH, mirrorX, extraScale, rotateLandscape90, 0f, 0f);
+        buildSingleMatrix(outMat, outW, outH, cameraBufW, cameraBufH, mirrorX, extraScale, rotateLandscape90, 0f, 0f, 1.0f);
     }
 
     private void buildSingleMatrix(float[] outMat, int outW, int outH, int bufW, int bufH,
                                    boolean mirrorX, float extraScale, boolean rotateLandscape90,
-                                   float uvShiftX, float uvShiftY) {
+                                   float uvShiftX, float uvShiftY, float eisTransScale) {
         Matrix.setIdentityM(outMat, 0);
 
         int effW = rotateLandscape90 ? outH : outW;
@@ -2512,10 +2531,17 @@ public class GlVideoEngine {
         float[] steady = gyroStabilizer.affine();
         outMat[0] = steady[0];
         outMat[4] = steady[1];
-        outMat[12] = steady[2];
+        float eisTx = steady[2] * eisTransScale;
+        float eisTy = steady[5] * eisTransScale;
+        if (eisTransScale != 1.0f) {
+            float maxRoom = Math.max(0f, 0.5f - 0.5f / Math.max(1.0f, totalZoom));
+            eisTx = Math.max(-maxRoom, Math.min(maxRoom, eisTx));
+            eisTy = Math.max(-maxRoom, Math.min(maxRoom, eisTy));
+        }
+        outMat[12] = eisTx;
         outMat[1] = steady[3];
         outMat[5] = steady[4];
-        outMat[13] = steady[5];
+        outMat[13] = eisTy;
         if (uvShiftX != 0f || uvShiftY != 0f) {
             Matrix.translateM(outMat, 0, uvShiftX, uvShiftY, 0f);
         }

@@ -1896,18 +1896,19 @@ public class Camera2Engine {
             processTapFocus(result);
             keepFocusSteady(result);
 
+            float deliveredZoom = readResultZoom(result);
             FrameTimingListener timing = frameTiming;
             if (timing != null && !photoMode && activeProfile != null) {
                 Long readout = result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW);
                 timing.onFrameTiming(expVal != null && expVal > 0 ? expVal : 10_000_000L,
                         readout != null ? readout : 0L, activeProfile.equivalentFocalMm,
-                        Math.max(1f, clampZoomForProfile(activeProfile, currentZoomRatio)));
+                        Math.max(1f, deliveredZoom));
             }
 
             if (callback != null && activeProfile != null) {
                 Long ts = result.get(CaptureResult.SENSOR_TIMESTAMP);
                 if (ts != null && ts > 0L) {
-                    callback.onFrameIspZoomDelivered(activeProfile, ts, readResultZoom(result));
+                    callback.onFrameIspZoomDelivered(activeProfile, ts, deliveredZoom);
                 }
             }
 

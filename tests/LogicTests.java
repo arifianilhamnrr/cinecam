@@ -454,6 +454,34 @@ public final class LogicTests {
         check("the picture edge never shows", inside);
         check("no readings, no change", java.util.Arrays.equals(new VideoStabilizer().frame(1L, optics),
                 VideoStabilizer.identity()));
+
+        // Sudden 16mm -> 52mm jump (0.6x -> 2x) after tilting must stay inside crop and settle without oscillating
+        VideoStabilizer zoomStab = new VideoStabilizer();
+        VideoStabilizer.Optics zOpt = new VideoStabilizer.Optics();
+        zOpt.setLens(16f, 16f / 9f);
+        for (int i = 0; i < 80; i++) {
+            long t = i * 5_000_000L + 1;
+            zoomStab.addGyro(t, 0.35f, 0.25f, 0f);
+            if (i % 7 == 0) zoomStab.frame(t, zOpt);
+        }
+        zOpt.setLens(52f, 16f / 9f);
+        boolean jumpInside = true;
+        float[] settledM = VideoStabilizer.identity();
+        for (int i = 80; i < 240; i++) {
+            long t = i * 5_000_000L + 1;
+            zoomStab.addGyro(t, 0f, 0f, 0f);
+            if (i % 7 == 0) {
+                settledM = zoomStab.frame(t, zOpt);
+                float half = 0.5f / VideoStabilizer.CROP;
+                for (int corner = 0; corner < 4; corner++) {
+                    float x = (corner & 1) == 0 ? half : -half, y = (corner & 2) == 0 ? half : -half;
+                    jumpInside &= Math.abs(settledM[0] * x + settledM[1] * y + settledM[2]) <= 0.5f
+                            && Math.abs(settledM[3] * x + settledM[4] * y + settledM[5]) <= 0.5f;
+                }
+            }
+        }
+        check("16mm -> 52mm EIS focal jump stays inside crop", jumpInside);
+        check("16mm -> 52mm EIS settles calmly", Math.abs(settledM[2]) < 0.05f && Math.abs(settledM[5]) < 0.05f);
     }
 
     /** A camera's autofocus: how it behaves differs a lot between phones. */

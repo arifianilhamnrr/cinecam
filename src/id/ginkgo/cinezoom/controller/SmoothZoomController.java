@@ -23,7 +23,13 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
         void onZoomUpdated(float globalZoom, LensRole lens, float lensZoomRatio);
     }
 
+    public interface DeliveredZoomSource {
+        /** Returns the actual optical ISP zoom on the current delivered Main camera frame. */
+        float getDeliveredZoom();
+    }
+
     private final Listener listener;
+    private DeliveredZoomSource deliveredZoomSource;
     private ZoomPlan plan = ZoomPlan.singleLens(8.0f);
     private boolean lockedToSingleLens = false;
     private LensRole lockedLens = LensRole.MAIN;
@@ -39,11 +45,18 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
     private boolean instantUwSwapReady = false;
     private boolean awaitingUwSwap = false;
     private long uwSwapHoldStartMs = 0L;
+    private boolean awaitingMainIspDrain = false;
+    private long mainDrainStartMs = 0L;
     private long lastFrameNs = 0L;
     private boolean running = false;
 
     public SmoothZoomController(Listener listener) {
         this.listener = listener;
+    }
+
+    /** Supplies the live delivered Main ISP zoom so 2x -> 0.6x waits until Main reaches ~1.0x before swapping. */
+    public void setDeliveredZoomSource(DeliveredZoomSource source) {
+        this.deliveredZoomSource = source;
     }
 
     /** When true, the companion lens is already streaming live so 1x -> 0.6x never pauses to wait. */
@@ -116,6 +129,7 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
         targetLogZoom = currentLogZoom;
         velocityLog = 0.0;
         awaitingUwSwap = false;
+        awaitingMainIspDrain = false;
         crossingLensBoundary = false;
         activeLens = selectLens(clamped);
         dispatchCurrent();
@@ -126,6 +140,7 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
         targetLogZoom = Math.log(clamped);
         if (clamped >= 0.99f) {
             awaitingUwSwap = false;
+            awaitingMainIspDrain = false;
         }
         ensureRunning();
     }
@@ -155,6 +170,7 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
 
     public void stop() {
         awaitingUwSwap = false;
+        awaitingMainIspDrain = false;
         crossingLensBoundary = false;
         if (running) {
             running = false;
@@ -199,6 +215,19 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
         lastFrameNs = frameTimeNanos;
         if (dt > 0.05) dt = 0.05; // clamp hitch
 
+        if (awaitingMainIspDrain) {
+            // Wait up to 180ms at 1.0x for Main ISP to finish zooming out from 2x before handing off to Ultrawide
+            float delivered = deliveredZoomSource != null ? deliveredZoomSource.getDeliveredZoom() : 1.0f;
+            if (delivered > 1.12f && (android.os.SystemClock.uptimeMillis() - mainDrainStartMs) < 180L) {
+                if (listener != null) {
+                    listener.onZoomUpdated(1.0f, LensRole.MAIN, 1.0f);
+                }
+                Choreographer.getInstance().postFrameCallback(this);
+                return;
+            }
+            awaitingMainIspDrain = false;
+        }
+
         if (awaitingUwSwap) {
             // Wait up to 420ms for Ultrawide's first live frame at 0.95x before smoothly gliding 0.9->0.8->0.7->0.6!
             if (android.os.SystemClock.uptimeMillis() - uwSwapHoldStartMs < 420L) {
@@ -240,7 +269,18 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
         float gZoom = clampZoom((float) Math.exp(currentLogZoom));
         LensRole previous = activeLens;
         LensRole lens = selectLens(gZoom);
-        if (previous != LensRole.ULTRAWIDE && lens == LensRole.ULTRAWIDE && !lockedToSingleLens
+        if (previous == LensRole.MAIN && lens == LensRole.ULTRAWIDE && !lockedToSingleLens
+                && getTargetGlobalZoom() < 0.95f && deliveredZoomSource != null
+                && !awaitingMainIspDrain && deliveredZoomSource.getDeliveredZoom() > 1.12f) {
+            // Main's Camera2 ISP pipeline is still draining from 2x+: hold cleanly at 1.0x until it lands near 1.0x!
+            gZoom = 1.0f;
+            currentLogZoom = 0.0;
+            velocityLog = 0.0;
+            lens = LensRole.MAIN;
+            awaitingMainIspDrain = true;
+            mainDrainStartMs = android.os.SystemClock.uptimeMillis();
+            ensureRunning();
+        } else if (previous != LensRole.ULTRAWIDE && lens == LensRole.ULTRAWIDE && !lockedToSingleLens
                 && !instantUwSwapReady
                 && getTargetGlobalZoom() < 0.94f) {
             // Crossing 1.0x -> Ultrawide (single-camera mode): snap handoff point to 0.95x and wait for live UW frame
