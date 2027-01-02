@@ -35,6 +35,7 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
 
     private float presetStiffness = 165.0f; // Smooth iPhone-like progressive preset ramp (0.6->0.7->0.8->0.9->1.0)
     private boolean userDragging = false;
+    private boolean crossingLensBoundary = false;
     private boolean instantUwSwapReady = false;
     private boolean awaitingUwSwap = false;
     private long uwSwapHoldStartMs = 0L;
@@ -72,6 +73,7 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
 
     public void setUserDragging(boolean dragging) {
         this.userDragging = dragging;
+        if (dragging) crossingLensBoundary = false;
     }
 
     public void setSingleLensLock(boolean locked, LensRole lens) {
@@ -114,6 +116,7 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
         targetLogZoom = currentLogZoom;
         velocityLog = 0.0;
         awaitingUwSwap = false;
+        crossingLensBoundary = false;
         activeLens = selectLens(clamped);
         dispatchCurrent();
     }
@@ -129,23 +132,30 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
 
     public void dragToZoom(float zoom) {
         userDragging = true;
+        crossingLensBoundary = false;
         animateToZoom(zoom);
     }
 
     public void tapPresetZoom(float zoom) {
         userDragging = false;
-        animateToZoom(zoom);
+        float cur = getCurrentGlobalZoom();
+        float tgt = clampZoom(zoom);
+        crossingLensBoundary = !lockedToSingleLens && plan.ultrawideZoom > 0f
+                && ((cur < 0.99f && tgt >= 0.99f) || (cur >= 0.99f && tgt < 0.99f));
+        animateToZoom(tgt);
     }
 
     public void scaleByFactor(float scaleFactor) {
         if (scaleFactor <= 0.01f) return;
         userDragging = true;
+        crossingLensBoundary = false;
         float nextTarget = getTargetGlobalZoom() * scaleFactor;
         animateToZoom(nextTarget);
     }
 
     public void stop() {
         awaitingUwSwap = false;
+        crossingLensBoundary = false;
         if (running) {
             running = false;
             Choreographer.getInstance().removeFrameCallback(this);
@@ -199,8 +209,10 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
             awaitingUwSwap = false;
         }
 
-        // Silky critically damped tracking during active drags + cinematic/iPhone preset ramps
-        double k = userDragging ? 520.0 : presetStiffness;
+        // Silky critically damped tracking: soften preset taps crossing 0.6x <-> 1x (~340ms)
+        // so the 210ms parallax-aligned crossfade melts seamlessly inside the zoom motion.
+        double presetK = (crossingLensBoundary && presetStiffness > 105.0f) ? 105.0 : presetStiffness;
+        double k = userDragging ? 520.0 : presetK;
         double c = 2.0 * Math.sqrt(k);
         double disp = currentLogZoom - targetLogZoom;
         double accel = -k * disp - c * velocityLog;
@@ -213,6 +225,7 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
         if (settled) {
             currentLogZoom = targetLogZoom;
             velocityLog = 0.0;
+            crossingLensBoundary = false;
             running = false;
         }
 

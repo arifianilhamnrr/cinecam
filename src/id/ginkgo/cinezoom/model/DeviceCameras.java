@@ -36,16 +36,25 @@ public final class DeviceCameras {
     public final List<Entry> entries;
     /** True if CameraManager.getConcurrentCameraIds() explicitly lists main + ultrawide together. */
     public final boolean halConcurrentMainUw;
+    /** True if CameraManager.getConcurrentCameraIds() explicitly lists main + front together. */
+    public final boolean halConcurrentFrontRear;
 
     public DeviceCameras(CameraProfile main, CameraProfile ultrawide, CameraProfile tele,
                          CameraProfile macro, CameraProfile front, float ultrawideZoom,
                          float teleZoom, List<Entry> entries) {
-        this(main, ultrawide, tele, macro, front, ultrawideZoom, teleZoom, entries, false);
+        this(main, ultrawide, tele, macro, front, ultrawideZoom, teleZoom, entries, false, false);
     }
 
     public DeviceCameras(CameraProfile main, CameraProfile ultrawide, CameraProfile tele,
                          CameraProfile macro, CameraProfile front, float ultrawideZoom,
                          float teleZoom, List<Entry> entries, boolean halConcurrentMainUw) {
+        this(main, ultrawide, tele, macro, front, ultrawideZoom, teleZoom, entries, halConcurrentMainUw, false);
+    }
+
+    public DeviceCameras(CameraProfile main, CameraProfile ultrawide, CameraProfile tele,
+                         CameraProfile macro, CameraProfile front, float ultrawideZoom,
+                         float teleZoom, List<Entry> entries, boolean halConcurrentMainUw,
+                         boolean halConcurrentFrontRear) {
         this.main = main;
         this.ultrawide = ultrawide;
         this.tele = tele;
@@ -55,10 +64,11 @@ public final class DeviceCameras {
         this.teleZoom = tele != null ? teleZoom : 0f;
         this.entries = entries != null ? entries : Collections.<Entry>emptyList();
         this.halConcurrentMainUw = halConcurrentMainUw;
+        this.halConcurrentFrontRear = halConcurrentFrontRear;
     }
 
     public static DeviceCameras none() {
-        return new DeviceCameras(null, null, null, null, null, 0f, 0f, null, false);
+        return new DeviceCameras(null, null, null, null, null, 0f, 0f, null, false, false);
     }
 
     /**

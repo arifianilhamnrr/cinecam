@@ -116,6 +116,9 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
     public CameraHealthStore health() { return health; }
     public boolean isSurfaceReady() { return surfaceReady; }
     public boolean isDualLensLive() { return camera != null && camera.isDualLensReady(); }
+    public boolean isDualCamSupported() {
+        return state.supportsDualCam() && health.getDualCamStatus() != CameraHealthStore.DUAL_FAILED;
+    }
     public void resetDualLens() {
         health.setDualLensStatus(CameraHealthStore.DUAL_UNKNOWN);
         if (camera != null) camera.resetDualLensRejection();
@@ -207,6 +210,9 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
             return;
         }
         state.setCameras(cameras);
+        if (!isDualCamSupported() && settings.isDualCamEnabled()) {
+            settings.setDualCamEnabled(false);
+        }
 
         if (settings.getStabilizationMode() == AppSettings.STAB_HW_EIS && !cameras.main.supportsHardwareEis) {
             settings.setStabilizationMode(gyro.hasGyroscope() ? AppSettings.STAB_GYRO_EIS : AppSettings.STAB_OFF);
@@ -552,10 +558,19 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
     @Override
     public void onDualLensStateChanged(boolean active, String standbyCameraId, String failureReason) {
         if (state.isDualCamActive()) {
+            if (!active && failureReason != null && !failureReason.isEmpty()) {
+                health.setDualCamStatus(CameraHealthStore.DUAL_FAILED);
+                settings.setDualCamEnabled(false);
+                state.resetDualCamSwap();
+            } else if (active) {
+                health.setDualCamStatus(CameraHealthStore.DUAL_PASSED);
+            }
             mainHandler.post(() -> {
                 zoom.setInstantUwSwapReady(false);
                 if (!active && failureReason != null && !failureReason.isEmpty()) {
-                    Toast.makeText(activity, "Dual Cam ditolak HAL: " + failureReason, Toast.LENGTH_SHORT).show();
+                    applyDualCamDisplay();
+                    listener.onCameraReconfigured();
+                    Toast.makeText(activity, "Dual Cam tidak didukung HP ini, otomatis dinonaktifkan", Toast.LENGTH_SHORT).show();
                 }
             });
             return;

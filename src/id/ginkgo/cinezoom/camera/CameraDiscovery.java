@@ -135,16 +135,21 @@ public final class CameraDiscovery {
 
         CameraProfile mainProf = get(built, roles.main);
         CameraProfile uwProf = get(built, roles.ultrawide);
+        CameraProfile frontProf = get(built, roles.front);
         boolean halConcurrent = supportsConcurrentPair(
                 mainProf != null ? mainProf.cameraId : null,
                 uwProf != null ? uwProf.cameraId : null);
+        boolean halConcurrentFrontRear = supportsConcurrentPair(
+                mainProf != null ? mainProf.cameraId : null,
+                frontProf != null ? frontProf.cameraId : null);
 
         DeviceCameras result = new DeviceCameras(
                 mainProf, uwProf, get(built, roles.tele),
-                get(built, roles.macro), get(built, roles.front),
-                roles.ultrawideZoom, roles.teleZoom, entries, halConcurrent);
+                get(built, roles.macro), frontProf,
+                roles.ultrawideZoom, roles.teleZoom, entries, halConcurrent, halConcurrentFrontRear);
         Log.i(TAG, "Discovered " + entries.size() + " cameras (listed=" + listed.size()
-                + ", halConcurrentMainUw=" + halConcurrent + "): "
+                + ", halConcurrentMainUw=" + halConcurrent
+                + ", halConcurrentFrontRear=" + halConcurrentFrontRear + "): "
                 + id(result.main) + "/uw=" + id(result.ultrawide) + "/tele=" + id(result.tele)
                 + "/macro=" + id(result.macro) + "/front=" + id(result.front));
         return result;

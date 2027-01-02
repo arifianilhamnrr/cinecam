@@ -62,7 +62,7 @@ public final class SettingsController implements SettingsGlassSheet.Callbacks {
         String summary = cameras != null ? CapabilityReport.summary(cameras) : DeviceName.marketing();
         File crash = CrashLogger.logFile(activity);
         view.showSettings(CrashLogger.versionName(activity), cameras, summary,
-                crash != null && crash.exists(), this);
+                crash != null && crash.exists(), session.isDualCamSupported(), this);
         syncUpdateUi();
     }
 

@@ -229,7 +229,7 @@ public class GlVideoEngine {
             "    float hp = luma(live.rgb) - luma((cL + cR + cU + cD) * 0.25);\n" +
             "    // Noise-cored luminance detail recovery (recovers texture without amplifying flat grain)\n" +
             "    float sig = max(0.0, abs(hp) - 0.008) * sign(hp);\n" +
-            "    float boost = clamp(sig * uAuxSharpen, -0.14, 0.14) * (1.0 - uFrozenMix);\n" +
+            "    float boost = clamp(sig * uAuxSharpen, -0.15, 0.15) * (1.0 - uFrozenMix);\n" +
             "    live.rgb = clamp(live.rgb + vec3(boost), 0.0, 1.0);\n" +
             "  }\n" +
             "  if (uLiveIsAux > 0.5) {\n" +
@@ -570,7 +570,8 @@ public class GlVideoEngine {
         void onAutoHdrEvChanged(float evStops);
     }
 
-    // Live Ultrawide <-> Main bidirectional midtone WB/luma calibration + HDR highlight protection
+    // Live Ultrawide <-> Main bidirectional midtone WB/luma + optical parallax/scale calibration + HDR highlight protection
+    private static final int MATCH_SIZE = 32;
     private final float[] auxColorGain = {
             HdrBalanceMath.DEFAULT_UW_R,
             HdrBalanceMath.DEFAULT_UW_G,
@@ -578,11 +579,18 @@ public class GlVideoEngine {
     };
     private int colorMatchFbo = 0, colorMatchTex = 0;
     private ByteBuffer colorMatchBuf;
-    private final byte[] colorMatchMainPx = new byte[16 * 16 * 4];
-    private final byte[] colorMatchUwPx = new byte[16 * 16 * 4];
-    private final byte[] hdrMeterPx = new byte[16 * 16 * 4];
+    private final byte[] colorMatchMainPx = new byte[MATCH_SIZE * MATCH_SIZE * 4];
+    private final byte[] colorMatchUwPx = new byte[MATCH_SIZE * MATCH_SIZE * 4];
+    private final byte[] hdrMeterPx = new byte[MATCH_SIZE * MATCH_SIZE * 4];
     private long lastColorMatchMs = 0L;
     private long lastHdrMeterMs = 0L;
+    // Real-time smoothed optical parallax & FOV scale between Ultrawide and Main
+    private float alignedUvShiftX = 0f;
+    private float alignedUvShiftY = 0f;
+    private float alignedUwScaleMul = 1.0f;
+    private boolean swapParallaxActive = false;
+    private float swapStartUvX = 0f;
+    private float swapStartUvY = 0f;
     private volatile boolean hdrBalanceEnabled = true;
     private volatile HdrExposureListener hdrExposureListener;
     private float hdrEvStops = 0f;
@@ -628,9 +636,9 @@ public class GlVideoEngine {
     private int settleFramesRemaining = 0;
     private boolean crossfading = false;
     private long crossfadeStartMs = 0L;
-    private static final long CROSSFADE_DURATION_MS = 180L;
-    private static final long LIVE_CROSSFADE_DURATION_MS = 95L;
-    private static final long MAIN_TO_UW_CROSSFADE_MS = 75L;
+    private static final long CROSSFADE_DURATION_MS = 220L;
+    private static final long LIVE_CROSSFADE_DURATION_MS = 210L;
+    private static final long MAIN_TO_UW_CROSSFADE_MS = 195L;
     private long activeCrossfadeDurationMs = CROSSFADE_DURATION_MS;
     private float frozenBaseGlobalZoom = 1.0f;
     private float frozenSourceScale = 1.0f;
@@ -1198,10 +1206,11 @@ public class GlVideoEngine {
             outgoingWasAux = fromAux;
             outgoingDirty = false;
             liveCrossfade = false;
+            swapParallaxActive = false;
             activeCrossfadeDurationMs = fromAux ? CROSSFADE_DURATION_MS : MAIN_TO_UW_CROSSFADE_MS;
             frozenBaseGlobalZoom = Math.max(0.4f, currentGlobalZoom);
             frozenSourceScale = fromAux
-                    ? Math.max(1.0f, Math.min(4.0f, frozenBaseGlobalZoom / Math.max(0.4f, fromBase)))
+                    ? Math.max(1.0f, Math.min(4.0f, (frozenBaseGlobalZoom / Math.max(0.4f, fromBase)) * effectiveUwScaleMul(frozenBaseGlobalZoom)))
                     : (gpuZoomForMain ? Math.max(1.0f, Math.min(8.0f, frozenBaseGlobalZoom)) : 1.0f);
             // Keep volatile liveGlobalZoom advancing from Choreographer (never snap it backwards!)
             waitingForNewLensFrame = true;
@@ -1232,6 +1241,20 @@ public class GlVideoEngine {
                 auxLensBaseZoom = safeToBase;
                 return;
             }
+            boolean rearUwMainSwap = (fromAux != toAux)
+                    && !slotIsFront[prev] && !slotIsFront[target]
+                    && dualCamMode == DUAL_CAM_OFF;
+
+            // Sample fresh 32x32 overlap right before switching:
+            // - Main -> UW: incoming UW is invisible at t=0, so 0.72 color snap locks WB/luma with zero pop!
+            // - UW -> Main: outgoing UW is visible, so gentle 0.25 nudge avoids any frame-0 flash.
+            if (rearUwMainSwap && slotHasFrame[prev] && slotHasFrame[target] && eglCore != null) {
+                int uwSlot = toAux ? target : prev;
+                int mainSlot = 1 - uwSlot;
+                float uwBase = Math.max(0.45f, Math.min(0.85f, toAux ? safeToBase : safeFromBase));
+                runOverlapCalibrationNow(mainSlot, uwSlot, uwBase, toAux ? 0.72f : 0.25f, true);
+            }
+
             outgoingSlot = prev;
             outgoingBufW = slotBufW[prev];
             outgoingBufH = slotBufH[prev];
@@ -1257,12 +1280,12 @@ public class GlVideoEngine {
 
             frozenBaseGlobalZoom = Math.max(0.4f, currentGlobalZoom);
             frozenSourceScale = fromAux
-                    ? Math.max(1.0f, Math.min(4.0f, frozenBaseGlobalZoom / safeFromBase))
+                    ? Math.max(1.0f, Math.min(4.0f, (frozenBaseGlobalZoom / safeFromBase) * effectiveUwScaleMul(frozenBaseGlobalZoom)))
                     : (outgoingGpuMain ? Math.max(1.0f, Math.min(8.0f, frozenBaseGlobalZoom)) : 1.0f);
             // Never snap volatile liveGlobalZoom backwards during a fast Choreographer zoom ramp!
 
             if (slotHasFrame[target]) {
-                // Both cameras are live: zero freeze, immediate live-to-live optical crossfade!
+                // Both cameras are live: zero freeze, immediate parallax-aligned live-to-live optical crossfade!
                 waitingForNewLensFrame = false;
                 newLensSignaled = false;
                 bridgeTickerRunning = false;
@@ -1271,6 +1294,16 @@ public class GlVideoEngine {
                 crossfading = slotHasFrame[prev];
                 crossfadeStartMs = SystemClock.uptimeMillis();
                 activeCrossfadeDurationMs = fromAux ? LIVE_CROSSFADE_DURATION_MS : MAIN_TO_UW_CROSSFADE_MS;
+                if (rearUwMainSwap && liveCrossfade
+                        && (Math.abs(alignedUvShiftX) > 0.001f || Math.abs(alignedUvShiftY) > 0.001f)) {
+                    float sx = Math.max(-0.032f, Math.min(0.032f, alignedUvShiftX));
+                    float sy = Math.max(-0.032f, Math.min(0.032f, alignedUvShiftY));
+                    swapStartUvX = toAux ? (sx * safeToBase) : -sx;
+                    swapStartUvY = toAux ? (sy * safeToBase) : -sy;
+                    swapParallaxActive = true;
+                } else {
+                    swapParallaxActive = false;
+                }
                 renderAllOutputs(System.nanoTime());
             } else {
                 // Target slot hasn't delivered its first frame yet; freeze prev until it arrives
@@ -1279,6 +1312,7 @@ public class GlVideoEngine {
                 }
                 liveCrossfade = false;
                 outgoingDirty = false;
+                swapParallaxActive = false;
                 activeCrossfadeDurationMs = fromAux ? CROSSFADE_DURATION_MS : MAIN_TO_UW_CROSSFADE_MS;
                 waitingForNewLensFrame = true;
                 newLensSignaled = true;
@@ -1314,6 +1348,10 @@ public class GlVideoEngine {
                 crossfading = false;
                 liveCrossfade = false;
                 outgoingDirty = false;
+                swapParallaxActive = false;
+                alignedUvShiftX = 0f;
+                alignedUvShiftY = 0f;
+                alignedUwScaleMul = 1.0f;
                 sceneDrawn = false;
                 patchDrawn = false;
                 usualDelayNs = -1L;
@@ -1393,6 +1431,7 @@ public class GlVideoEngine {
             hasFrame = slotHasFrame[target];
             liveCrossfade = false;
             outgoingDirty = false;
+            swapParallaxActive = false;
             usualDelayNs = -1L;
             lastPreviewWallNs = 0L;
             resetIspZoomHistory(appliedIspGlobalZoom);
@@ -1865,6 +1904,7 @@ public class GlVideoEngine {
             if (elapsed >= dur) {
                 crossfading = false;
                 liveCrossfade = false;
+                swapParallaxActive = false;
                 return 0f;
             }
             float p = Math.max(0f, Math.min(1f, elapsed / (float) dur));
@@ -1990,14 +2030,14 @@ public class GlVideoEngine {
         colorMatchTex = ids[0];
         GLES20.glGenFramebuffers(1, ids, 0);
         colorMatchFbo = ids[0];
-        setupFboTexture(colorMatchFbo, colorMatchTex, 16, 16);
-        colorMatchBuf = ByteBuffer.allocateDirect(16 * 16 * 4).order(ByteOrder.nativeOrder());
+        setupFboTexture(colorMatchFbo, colorMatchTex, MATCH_SIZE, MATCH_SIZE);
+        colorMatchBuf = ByteBuffer.allocateDirect(MATCH_SIZE * MATCH_SIZE * 4).order(ByteOrder.nativeOrder());
     }
 
     /**
-     * Runs two ultra-lightweight 16x16 (~0.1ms) metering passes in both preview and <=30fps recording:
+     * Runs two ultra-lightweight 32x32 (~0.15ms) metering passes in both preview and <=30fps recording:
      * 1. Highlight-Protected Auto-EV + Filmic HDR curve on the active rear sensor (prevents white blowout on windows/sky).
-     * 2. Bidirectional midtone-only WB & brightness calibration between Main and Ultrawide when both are streaming.
+     * 2. Fast bidirectional midtone-only WB/brightness + optical parallax & FOV scale matching between Main and Ultrawide.
      */
     private void maybeCalibrateAuxColor() {
         if (eglCore == null || crossfading || waitingForNewLensFrame) return;
@@ -2010,13 +2050,13 @@ public class GlVideoEngine {
 
         // 1. Live Highlight-Protected Auto-EV + shadow recovery target (all rear lenses: 0.6x, 1x, 2x)
         if (hdrBalanceEnabled && !activeFront) {
-            long hdrInterval = recording ? 650L : 360L;
+            long hdrInterval = recording ? 550L : 320L;
             if (nowMs - lastHdrMeterMs >= hdrInterval) {
                 lastHdrMeterMs = nowMs;
                 eglCore.makeDummyCurrent();
                 ensureColorMatchFbo();
-                captureSlotFrameToFbo(activeSlot, colorMatchFbo, 16, 16, identityMatrix);
-                readFbo(colorMatchFbo, 16, 16, colorMatchBuf, hdrMeterPx);
+                captureSlotFrameToFbo(activeSlot, colorMatchFbo, MATCH_SIZE, MATCH_SIZE, identityMatrix);
+                readFbo(colorMatchFbo, MATCH_SIZE, MATCH_SIZE, colorMatchBuf, hdrMeterPx);
                 boolean isUw = auxLensActive && auxLensBaseZoom < 0.95f;
                 HdrBalanceMath.MeterStats stats = HdrBalanceMath.analyzeRgba(hdrMeterPx);
                 hdrEvStops = HdrBalanceMath.stepAutoHdrEv(hdrEvStops, stats, isUw);
@@ -2033,17 +2073,25 @@ public class GlVideoEngine {
             targetHdrHiCompress = 0f;
         }
 
-        // 2. Bidirectional midtone-only Ultrawide <-> Main WB & brightness match (even while recording <=30fps!)
-        if (!hdrBalanceEnabled || dualCamMode != DUAL_CAM_OFF || slotIsFront[0] || slotIsFront[1]) return;
+        // 2. Bidirectional midtone-only Ultrawide <-> Main WB/brightness + parallax/scale alignment
+        if (dualCamMode != DUAL_CAM_OFF || slotIsFront[0] || slotIsFront[1]) return;
         if (!slotHasFrame[0] || !slotHasFrame[1] || liveGlobalZoom > 1.35f) return;
-        long wbInterval = recording ? 900L : 550L;
+        long wbInterval = recording ? 320L : 220L;
         if (nowMs - lastColorMatchMs < wbInterval) return;
         lastColorMatchMs = nowMs;
 
         int uwSlot = auxLensActive ? activeSlot : (1 - activeSlot);
         int mainSlot = 1 - uwSlot;
         float uwBase = Math.max(0.45f, Math.min(0.85f, auxLensBaseZoom));
+        runOverlapCalibrationNow(mainSlot, uwSlot, uwBase, -1f, false);
+    }
 
+    /**
+     * Captures overlapping 32x32 center patches from concurrent Main & Ultrawide streams to lock
+     * midtone WB/brightness, close-range parallax (dx, dy), and residual FOV scale multiplier.
+     */
+    private void runOverlapCalibrationNow(int mainSlot, int uwSlot, float uwBase,
+                                          float overrideColorAlpha, boolean immediate) {
         eglCore.makeDummyCurrent();
         ensureColorMatchFbo();
 
@@ -2051,21 +2099,49 @@ public class GlVideoEngine {
         float[] mat = new float[16];
         Matrix.setIdentityM(mat, 0);
         Matrix.scaleM(mat, 0, 0.50f, 0.50f, 1f);
-        captureSlotFrameToFbo(mainSlot, colorMatchFbo, 16, 16, mat);
-        readFbo(colorMatchFbo, 16, 16, colorMatchBuf, colorMatchMainPx);
+        captureSlotFrameToFbo(mainSlot, colorMatchFbo, MATCH_SIZE, MATCH_SIZE, mat);
+        readFbo(colorMatchFbo, MATCH_SIZE, MATCH_SIZE, colorMatchBuf, colorMatchMainPx);
 
         Matrix.setIdentityM(mat, 0);
         float uwCrop = 0.50f * uwBase;
         Matrix.scaleM(mat, 0, uwCrop, uwCrop, 1f);
-        captureSlotFrameToFbo(uwSlot, colorMatchFbo, 16, 16, mat);
-        readFbo(colorMatchFbo, 16, 16, colorMatchBuf, colorMatchUwPx);
+        captureSlotFrameToFbo(uwSlot, colorMatchFbo, MATCH_SIZE, MATCH_SIZE, mat);
+        readFbo(colorMatchFbo, MATCH_SIZE, MATCH_SIZE, colorMatchBuf, colorMatchUwPx);
 
-        float[] target = HdrBalanceMath.computeAuxColorTarget(colorMatchMainPx, colorMatchUwPx);
-        if (target == null) return;
-        synchronized (auxColorGain) {
-            auxColorGain[0] = auxColorGain[0] * 0.82f + target[0] * 0.18f;
-            auxColorGain[1] = auxColorGain[1] * 0.82f + target[1] * 0.18f;
-            auxColorGain[2] = auxColorGain[2] * 0.82f + target[2] * 0.18f;
+        if (hdrBalanceEnabled) {
+            float[] target = HdrBalanceMath.computeAuxColorTarget(colorMatchMainPx, colorMatchUwPx);
+            if (target != null) {
+                synchronized (auxColorGain) {
+                    float alpha;
+                    if (overrideColorAlpha > 0f) {
+                        alpha = overrideColorAlpha;
+                    } else {
+                        float maxDiff = Math.max(Math.abs(target[0] - auxColorGain[0]),
+                                Math.max(Math.abs(target[1] - auxColorGain[1]),
+                                        Math.abs(target[2] - auxColorGain[2])));
+                        alpha = (maxDiff > 0.08f) ? 0.45f : 0.30f;
+                    }
+                    float keep = 1f - alpha;
+                    auxColorGain[0] = auxColorGain[0] * keep + target[0] * alpha;
+                    auxColorGain[1] = auxColorGain[1] * keep + target[1] * alpha;
+                    auxColorGain[2] = auxColorGain[2] * keep + target[2] * alpha;
+                }
+            }
+        }
+
+        HdrBalanceMath.AlignmentEstimate est = HdrBalanceMath.estimateParallaxAndScale(
+                colorMatchMainPx, colorMatchUwPx, MATCH_SIZE, 0.50f);
+        if (est.confident) {
+            float shiftAlpha = immediate ? 0.55f : 0.32f;
+            float scaleAlpha = immediate ? 0.28f : 0.18f;
+            alignedUvShiftX = alignedUvShiftX * (1f - shiftAlpha) + est.uvShiftX * shiftAlpha;
+            alignedUvShiftY = alignedUvShiftY * (1f - shiftAlpha) + est.uvShiftY * shiftAlpha;
+            alignedUwScaleMul = Math.max(0.93f, Math.min(1.09f,
+                    alignedUwScaleMul * (1f - scaleAlpha) + est.uwScaleMul * scaleAlpha));
+        } else if (!immediate) {
+            // Gently relax parallax toward zero on featureless scenes so stale close-up shift never lingers
+            alignedUvShiftX *= 0.90f;
+            alignedUvShiftY *= 0.90f;
         }
     }
 
@@ -2338,9 +2414,22 @@ public class GlVideoEngine {
      *   recording never pause at 1.0x waiting for Camera2 ISP zoom latency, then settle cleanly back
      *   to 1.0x (native ISP sharpness) once the exact SENSOR_TIMESTAMP frame catches up.
      */
+    /**
+     * Smoothly blends in the live-measured Ultrawide FOV scale multiplier as zoom approaches 1.0x,
+     * preserving native wide 0.6x FOV while eliminating any size pop at the 0.6x <-> 1.0x handoff.
+     */
+    private float effectiveUwScaleMul(float globalZoom) {
+        float base = Math.max(0.45f, auxLensBaseZoom);
+        float span = Math.max(0.15f, 0.98f - base);
+        float t = Math.max(0f, Math.min(1f, (globalZoom - base) / span));
+        float smooth = t * t * (3f - 2f * t);
+        return 1.0f + (alignedUwScaleMul - 1.0f) * smooth;
+    }
+
     private float computeLiveMicroZoomScale() {
         if (auxLensActive) {
-            return Math.max(1.0f, Math.min(6.0f, liveGlobalZoom / Math.max(0.4f, auxLensBaseZoom)));
+            float raw = (liveGlobalZoom / Math.max(0.4f, auxLensBaseZoom)) * effectiveUwScaleMul(liveGlobalZoom);
+            return Math.max(1.0f, Math.min(6.0f, raw));
         }
         if (gpuZoomForMain) {
             return Math.max(1.0f, Math.min(8.0f, liveGlobalZoom));
@@ -2355,11 +2444,14 @@ public class GlVideoEngine {
         return Math.max(1.0f, Math.min(3.0f, bridge));
     }
 
-    private void buildMatrices(int outW, int outH, boolean isPreview, boolean rotateLandscape90) {
+    private void buildMatrices(int outW, int outH, boolean isPreview, boolean rotateLandscape90, float frozenMix) {
         boolean liveMirror = isPreview && slotIsFront[activeSlot] && frontPreviewMirror;
         boolean frozenIsFront = (waitingForNewLensFrame || crossfading) ? outgoingIsFront : slotIsFront[activeSlot];
         boolean frozenMirror = isPreview && frozenIsFront && frontPreviewMirror;
-        buildSingleMatrix(liveMatrix, outW, outH, cameraBufW, cameraBufH, liveMirror, computeLiveMicroZoomScale(), rotateLandscape90);
+        float liveShiftX = (crossfading && swapParallaxActive && frozenMix > 0.001f) ? (swapStartUvX * frozenMix) : 0f;
+        float liveShiftY = (crossfading && swapParallaxActive && frozenMix > 0.001f) ? (swapStartUvY * frozenMix) : 0f;
+        buildSingleMatrix(liveMatrix, outW, outH, cameraBufW, cameraBufH, liveMirror,
+                computeLiveMicroZoomScale(), rotateLandscape90, liveShiftX, liveShiftY);
         float frozenScale = 1.0f;
         int fBufW = (waitingForNewLensFrame || crossfading) ? outgoingBufW : cameraBufW;
         int fBufH = (waitingForNewLensFrame || crossfading) ? outgoingBufH : cameraBufH;
@@ -2367,7 +2459,8 @@ public class GlVideoEngine {
             if (outgoingWasAux) {
                 // Live Main tracks liveGlobalZoom immediately via hybrid GPU bridge,
                 // so outgoing Ultrawide scales to the exact same liveGlobalZoom FOV!
-                frozenScale = Math.max(1.0f, Math.min(3.5f, liveGlobalZoom / Math.max(0.4f, outgoingBaseZoom)));
+                float raw = (liveGlobalZoom / Math.max(0.4f, outgoingBaseZoom)) * effectiveUwScaleMul(liveGlobalZoom);
+                frozenScale = Math.max(1.0f, Math.min(3.5f, raw));
             } else if (outgoingGpuMain) {
                 frozenScale = Math.max(0.95f, Math.min(8.0f, liveGlobalZoom));
             } else {
@@ -2382,16 +2475,17 @@ public class GlVideoEngine {
             float maxFrozen = (frozenSourceScale > 1.02f) ? 3.60f : 4.0f;
             frozenScale = Math.max(minFrozen, Math.min(maxFrozen, rawFrozen));
         }
-        buildSingleMatrix(frozenMatrix, outW, outH, fBufW, fBufH, frozenMirror, frozenScale, rotateLandscape90);
+        buildSingleMatrix(frozenMatrix, outW, outH, fBufW, fBufH, frozenMirror, frozenScale, rotateLandscape90, 0f, 0f);
     }
 
     private void buildSingleMatrix(float[] outMat, int outW, int outH, boolean mirrorX,
                                    float extraScale, boolean rotateLandscape90) {
-        buildSingleMatrix(outMat, outW, outH, cameraBufW, cameraBufH, mirrorX, extraScale, rotateLandscape90);
+        buildSingleMatrix(outMat, outW, outH, cameraBufW, cameraBufH, mirrorX, extraScale, rotateLandscape90, 0f, 0f);
     }
 
     private void buildSingleMatrix(float[] outMat, int outW, int outH, int bufW, int bufH,
-                                   boolean mirrorX, float extraScale, boolean rotateLandscape90) {
+                                   boolean mirrorX, float extraScale, boolean rotateLandscape90,
+                                   float uvShiftX, float uvShiftY) {
         Matrix.setIdentityM(outMat, 0);
 
         int effW = rotateLandscape90 ? outH : outW;
@@ -2422,6 +2516,9 @@ public class GlVideoEngine {
         outMat[1] = steady[3];
         outMat[5] = steady[4];
         outMat[13] = steady[5];
+        if (uvShiftX != 0f || uvShiftY != 0f) {
+            Matrix.translateM(outMat, 0, uvShiftX, uvShiftY, 0f);
+        }
         Matrix.scaleM(outMat, 0, sx, sy, 1f);
         if (rotateLandscape90) {
             // Maps landscape 3840x2160 buffer coords -> upright portrait coords before scaling
@@ -2507,7 +2604,7 @@ public class GlVideoEngine {
         boolean dualActive = (mode != DUAL_CAM_OFF) && slotHasFrame[secSlot] && dualPipProgram != 0;
         if (!dualActive) {
             GLES20.glViewport(vpX, vpY, outW, outH);
-            buildMatrices(outW, outH, isPreview, rotateEnc90);
+            buildMatrices(outW, outH, isPreview, rotateEnc90, frozenMix);
             drawMainPass(frozenMix, peaking, outW, outH, isPreview, rotateEnc90, withBokeh);
             return;
         }
@@ -2530,11 +2627,11 @@ public class GlVideoEngine {
             if (!swapped) {
                 drawDualSlotBox(secSlot, tx, ty, tw, th, isPreview, rotateEnc90, false);
                 GLES20.glViewport(bx, by, bw, bh);
-                buildMatrices(bw, bh, isPreview, rotateEnc90);
+                buildMatrices(bw, bh, isPreview, rotateEnc90, frozenMix);
                 drawMainPass(frozenMix, peaking, bw, bh, isPreview, rotateEnc90, withBokeh);
             } else {
                 GLES20.glViewport(tx, ty, tw, th);
-                buildMatrices(tw, th, isPreview, rotateEnc90);
+                buildMatrices(tw, th, isPreview, rotateEnc90, frozenMix);
                 drawMainPass(frozenMix, peaking, tw, th, isPreview, rotateEnc90, withBokeh);
                 drawDualSlotBox(secSlot, bx, by, bw, bh, isPreview, rotateEnc90, false);
             }
@@ -2544,7 +2641,7 @@ public class GlVideoEngine {
         // DUAL_CAM_PIP: full-frame main camera + sleek rounded floating Bubble in top-right upright corner
         if (!swapped) {
             GLES20.glViewport(vpX, vpY, outW, outH);
-            buildMatrices(outW, outH, isPreview, rotateEnc90);
+            buildMatrices(outW, outH, isPreview, rotateEnc90, frozenMix);
             drawMainPass(frozenMix, peaking, outW, outH, isPreview, rotateEnc90, withBokeh);
         } else {
             drawDualSlotBox(secSlot, vpX, vpY, outW, outH, isPreview, rotateEnc90, false);
@@ -2679,7 +2776,15 @@ public class GlVideoEngine {
 
         boolean liveIsUw = auxLensActive && auxLensBaseZoom < 0.95f && !frontMirrored;
         boolean frzIsUw = outgoingWasAux && outgoingBaseZoom < 0.95f && !frontMirrored;
-        if (uAuxSh >= 0) GLES20.glUniform1f(uAuxSh, liveIsUw ? 0.65f : 0.0f);
+        if (uAuxSh >= 0) {
+            float uwSharp = 0.0f;
+            if (liveIsUw) {
+                float base = Math.max(0.45f, auxLensBaseZoom);
+                float prog = Math.max(0f, Math.min(1f, (liveGlobalZoom - base) / Math.max(0.15f, 1.0f - base)));
+                uwSharp = 0.58f + 0.40f * prog;
+            }
+            GLES20.glUniform1f(uAuxSh, uwSharp);
+        }
         if (uLiveAux >= 0) GLES20.glUniform1f(uLiveAux, liveIsUw ? 1.0f : 0.0f);
         if (uFrzAux >= 0) GLES20.glUniform1f(uFrzAux, frzIsUw ? 1.0f : 0.0f);
         if (uAuxCol >= 0) {

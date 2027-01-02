@@ -669,13 +669,14 @@ public final class CameraScreenView extends FrameLayout {
 
     /** Hides the camera controls so nothing bleeds through behind the glass sheet. */
     public void showSettings(String version, DeviceCameras cameras, String lensSummary,
-                             boolean hasCrashLog, SettingsGlassSheet.Callbacks callbacks) {
+                             boolean hasCrashLog, boolean dualCamSupported,
+                             SettingsGlassSheet.Callbacks callbacks) {
         removeSettings();
         setChromeVisible(false);
         int highRes = cameras != null && cameras.main != null && cameras.main.supportsHighResPhoto()
                 ? cameras.main.photoMegapixels(true) : 0;
         settingsSheet = new SettingsGlassSheet(getContext(), settings, version, lensSummary,
-                highRes, hasCrashLog, callbacks);
+                highRes, hasCrashLog, dualCamSupported, callbacks);
         addView(settingsSheet, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         settingsSheet.showAnimated(this::syncGlass);

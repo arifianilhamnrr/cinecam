@@ -73,7 +73,7 @@ public class SettingsGlassSheet extends FrameLayout {
 
     public SettingsGlassSheet(Context context, AppSettings settings, String versionName,
                               String lensSummary, int highResMegapixels, boolean hasCrashLog,
-                              Callbacks callbacks) {
+                              boolean dualCamSupported, Callbacks callbacks) {
         super(context);
         this.settings = settings;
         this.callbacks = callbacks;
@@ -321,32 +321,34 @@ public class SettingsGlassSheet extends FrameLayout {
                 "Tetap tampilkan tombol putar kamera di mode Video agar bisa pindah Depan ↔ Belakang dalam 1 MP4",
                 settings.isFlipCameraWhileRecordingEnabled(),
                 checked -> settings.setFlipCameraWhileRecordingEnabled(checked), true);
-        addSwitchRow(vidGroup, "Dual Cam Video (Depan + Belakang)",
-                "Rekam kamera belakang & depan bersamaan khusus di mode Video (1080p 24/30fps, lensa belakang tetap bisa zoom 0.6x–8x)",
-                settings.isDualCamEnabled(),
-                checked -> {
-                    settings.setDualCamEnabled(checked);
-                    if (callbacks != null) callbacks.onDualCamToggled(checked);
-                }, false);
-        addInlineLabel(vidGroup, "Layout Dual Cam");
-        LinearLayout dualLayoutRow = new LinearLayout(context);
-        dualLayoutRow.setOrientation(LinearLayout.HORIZONTAL);
-        int[] dualVals = {AppSettings.DUAL_CAM_PIP, AppSettings.DUAL_CAM_SPLIT};
-        String[] dualNames = {"Bubble (PiP)", "Atas-Bawah"};
-        for (int i = 0; i < 2; i++) {
-            final int layout = dualVals[i];
-            TextView b = makeUniformSegBtn(dualNames[i]);
-            b.setOnClickListener(v -> {
-                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-                settings.setDualCamLayout(layout);
-                updateDualCamLayoutHighlights();
-                if (callbacks != null) callbacks.onDualCamLayoutChanged(layout);
-            });
-            dualCamLayoutBtns[i] = b;
-            dualLayoutRow.addView(b);
+        if (dualCamSupported) {
+            addSwitchRow(vidGroup, "Dual Cam Video (Depan + Belakang)",
+                    "Rekam kamera belakang & depan bersamaan khusus di mode Video (1080p 24/30fps, lensa belakang tetap bisa zoom 0.6x–8x)",
+                    settings.isDualCamEnabled(),
+                    checked -> {
+                        settings.setDualCamEnabled(checked);
+                        if (callbacks != null) callbacks.onDualCamToggled(checked);
+                    }, false);
+            addInlineLabel(vidGroup, "Layout Dual Cam");
+            LinearLayout dualLayoutRow = new LinearLayout(context);
+            dualLayoutRow.setOrientation(LinearLayout.HORIZONTAL);
+            int[] dualVals = {AppSettings.DUAL_CAM_PIP, AppSettings.DUAL_CAM_SPLIT};
+            String[] dualNames = {"Bubble (PiP)", "Atas-Bawah"};
+            for (int i = 0; i < 2; i++) {
+                final int layout = dualVals[i];
+                TextView b = makeUniformSegBtn(dualNames[i]);
+                b.setOnClickListener(v -> {
+                    v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                    settings.setDualCamLayout(layout);
+                    updateDualCamLayoutHighlights();
+                    if (callbacks != null) callbacks.onDualCamLayoutChanged(layout);
+                });
+                dualCamLayoutBtns[i] = b;
+                dualLayoutRow.addView(b);
+            }
+            vidGroup.addView(dualLayoutRow);
+            addDivider(vidGroup);
         }
-        vidGroup.addView(dualLayoutRow);
-        addDivider(vidGroup);
         addSwitchRow(vidGroup, "HDR & Penyeimbang Cahaya",
                 "Lindungi area terang (jendela/langit) agar tidak putih jebol, angkat bayangan halus & samakan WB 0.6x ↔ 1x",
                 settings.isHdrBalanceEnabled(),

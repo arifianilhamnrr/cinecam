@@ -34,11 +34,17 @@ public final class CameraState {
     public boolean isPanorama() { return mode == CaptureMode.PANORAMA; }
     public boolean isBokehMode() { return mode.usesBokeh(); }
 
-    /** Simultaneous rear + front video mode (Video mode only, so photo stays lightweight). */
+    /** True only when the device HAL reports concurrent Front + Rear streaming support. */
+    public boolean supportsDualCam() {
+        return cameras != null && cameras.main != null && cameras.front != null
+                && cameras.halConcurrentFrontRear;
+    }
+
+    /** Simultaneous rear + front video mode (Video mode only, and only when HAL supports it). */
     public boolean isDualCamActive() {
         return mode == CaptureMode.VIDEO
                 && prefs.isDualCamEnabled()
-                && cameras != null && cameras.main != null && cameras.front != null;
+                && supportsDualCam();
     }
 
     /** True when the user tapped Flip in Dual Cam to put Front in the main/bottom frame. */

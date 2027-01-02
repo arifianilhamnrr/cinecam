@@ -20,6 +20,7 @@ public final class CameraHealthStore {
     private static final String KEY_PASSED = "passed";
     private static final String KEY_FAILED = "failed";
     private static final String KEY_DUAL_MAIN_UW = "dual_main_uw";
+    private static final String KEY_DUAL_FRONT_REAR = "dual_front_rear";
     private static final Set<String> SESSION_FAILED = new HashSet<>();
 
     private final SharedPreferences prefs;
@@ -52,6 +53,14 @@ public final class CameraHealthStore {
 
     public void setDualLensStatus(int status) {
         prefs.edit().putInt(KEY_DUAL_MAIN_UW, status).apply();
+    }
+
+    public int getDualCamStatus() {
+        return prefs.getInt(KEY_DUAL_FRONT_REAR, DUAL_UNKNOWN);
+    }
+
+    public void setDualCamStatus(int status) {
+        prefs.edit().putInt(KEY_DUAL_FRONT_REAR, status).apply();
     }
 
     private Set<String> read(String key) {

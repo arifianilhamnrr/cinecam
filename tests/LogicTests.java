@@ -255,8 +255,13 @@ public final class LogicTests {
         state.flipCamera();
         check("front without 4K", !state.isEffective4K() && state.selectedProfile().cameraId.equals("1"));
         dualCam[0] = true;
-        check("dual cam active in video and uses rear primary",
-                state.isDualCamActive() && !state.isFront() && state.selectedProfile().cameraId.equals("0"));
+        check("dual cam blocked when HAL lacks front+rear concurrency",
+                !state.supportsDualCam() && !state.isDualCamActive());
+        state.setCameras(new DeviceCameras(profile("0", true, true, 8f), profile("2", false, false, 4f), null, null,
+                profile("1", false, false, 4f), 0.6f, 0f, null, false, true));
+        check("dual cam active in video when HAL supports front+rear",
+                state.supportsDualCam() && state.isDualCamActive() && !state.isFront()
+                        && state.selectedProfile().cameraId.equals("0"));
         check("dual cam keeps ultrawide zoom plan", state.zoomPlan().ultrawideZoom == 0.6f);
         check("dual cam caps 4K/60 to 1080p30", !state.isEffective4K() && state.effectiveVideoFps() == 30);
         fps[0] = AppSettings.FPS_24;
@@ -990,5 +995,44 @@ public final class LogicTests {
         float[] gain = HdrBalanceMath.computeAuxColorTarget(mainPx, uwPx);
         check("bidirectional WB match dims over-bright UW (< 0.90) & cools warm tint (B > R)",
                 gain != null && gain[0] < 0.82f && gain[1] < 0.85f && gain[2] > gain[0]);
+
+        // 5. Real-time 32x32 optical parallax + FOV scale estimator recovers shift and rejects flat walls
+        int sz = 32;
+        byte[] mPat = new byte[sz * sz * 4];
+        byte[] uPat = new byte[sz * sz * 4];
+        byte[] flatA = new byte[sz * sz * 4];
+        byte[] flatB = new byte[sz * sz * 4];
+        float half = (sz - 1) * 0.5f;
+        for (int y = 0; y < sz; y++) {
+            for (int x = 0; x < sz; x++) {
+                int o = (y * sz + x) * 4;
+                // Distinct 2D textured feature pattern (rings + diagonal bars)
+                int mv = patternLuma(x - half, y - half);
+                mPat[o] = (byte) mv; mPat[o + 1] = (byte) mv; mPat[o + 2] = (byte) mv; mPat[o + 3] = (byte) 255;
+                // UW sees same scene shifted by dx=+2, dy=-1 and slightly smaller (uwScale=1.06 => coordinates * 1.06)
+                float ux = (x - half - 2f) * 1.06f;
+                float uy = (y - half + 1f) * 1.06f;
+                int uv = patternLuma(ux, uy);
+                uPat[o] = (byte) uv; uPat[o + 1] = (byte) uv; uPat[o + 2] = (byte) uv; uPat[o + 3] = (byte) 255;
+                flatA[o] = (byte) 128; flatA[o + 1] = (byte) 128; flatA[o + 2] = (byte) 128; flatA[o + 3] = (byte) 255;
+                flatB[o] = (byte) 130; flatB[o + 1] = (byte) 130; flatB[o + 2] = (byte) 130; flatB[o + 3] = (byte) 255;
+            }
+        }
+        HdrBalanceMath.AlignmentEstimate est = HdrBalanceMath.estimateParallaxAndScale(mPat, uPat, sz, 0.50f);
+        float expectedX = 2f * (0.50f / sz);
+        float expectedY = -1f * (0.50f / sz);
+        check("parallax estimator confident on textured scene", est.confident);
+        check("parallax estimator recovers XY shift",
+                Math.abs(est.uvShiftX - expectedX) < 0.004f && Math.abs(est.uvShiftY - expectedY) < 0.004f);
+        check("parallax estimator recovers UW scale multiplier", est.uwScaleMul >= 1.02f && est.uwScaleMul <= 1.09f);
+        HdrBalanceMath.AlignmentEstimate flatEst = HdrBalanceMath.estimateParallaxAndScale(flatA, flatB, sz, 0.50f);
+        check("parallax estimator rejects flat featureless wall",
+                !flatEst.confident && near(flatEst.uvShiftX, 0f) && near(flatEst.uwScaleMul, 1f));
+    }
+
+    private static int patternLuma(float x, float y) {
+        double v = 0.5 + 0.25 * Math.sin(x * 0.65) * Math.cos(y * 0.55)
+                + 0.22 * Math.cos((x + y) * 0.45);
+        return Math.max(10, Math.min(245, (int) Math.round(v * 255.0)));
     }
 }
