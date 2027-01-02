@@ -137,6 +137,11 @@ public final class SettingsController implements SettingsGlassSheet.Callbacks {
     }
 
     @Override
+    public void onHdrBalanceToggled(boolean enabled) {
+        session.applyHdrBalance();
+    }
+
+    @Override
     public void onWatermarkToggled(boolean enabled) {
         presenter.topBarAndControls();
     }

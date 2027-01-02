@@ -22,6 +22,7 @@ import java.util.function.Supplier;
 
 import id.ginkgo.cinezoom.lut.LutManager;
 import id.ginkgo.cinezoom.model.ExposureBlend;
+import id.ginkgo.cinezoom.model.HdrBalanceMath;
 import id.ginkgo.cinezoom.model.SceneWatch;
 import id.ginkgo.cinezoom.segmentation.FaceBox;
 import id.ginkgo.cinezoom.segmentation.SceneSegmenter;
@@ -136,19 +137,41 @@ public class GlVideoEngine {
             "uniform vec3 uAuxColorGain;\n" +
             "uniform float uLiveIsAux;\n" +
             "uniform float uFrozenIsAux;\n" +
+            "uniform float uHdrShadowLift;\n" +
+            "uniform float uHdrHiCompress;\n" +
             "varying vec2 vTexOes;\n" +
             "varying vec2 vTexFrozen;\n" +
             "varying vec2 vScreenUv;\n" +
             "float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n" +
             "vec3 matchAuxColor(vec3 c) {\n" +
-            "  vec3 g = clamp(c * uAuxColorGain, 0.0, 1.0);\n" +
-            "  // Lift crushed 8MP Ultrawide shadows/midtones & gently tame hot highlights to match Main DR\n" +
-            "  float lIn = max(0.0001, luma(g));\n" +
-            "  float lLift = pow(lIn, 0.84) * 0.96 + 0.015 * (1.0 - lIn);\n" +
-            "  float lOut = clamp(mix(lIn, lLift, 0.85), 0.0, 1.0);\n" +
-            "  g = clamp(g * (lOut / lIn), 0.0, 1.0);\n" +
-            "  g = clamp(mix(vec3(lOut), g, 1.12), 0.0, 1.0);\n" +
-            "  return g;\n" +
+            "  vec3 g = c * uAuxColorGain;\n" +
+            "  // Highlight-safe soft shoulder above 0.82 so WB/luma gain never hard-clips windows to white\n" +
+            "  vec3 over = max(g - vec3(0.82), vec3(0.0));\n" +
+            "  g = min(g, vec3(0.82)) + over / (vec3(1.0) + over * 2.2);\n" +
+            "  float l = luma(g);\n" +
+            "  return clamp(mix(vec3(l), g, 1.04), 0.0, 1.0);\n" +
+            "}\n" +
+            "vec3 applyHdrBalance(vec3 c) {\n" +
+            "  if (uHdrShadowLift <= 0.004 && uHdrHiCompress <= 0.004) return c;\n" +
+            "  float lIn = max(0.0001, luma(c));\n" +
+            "  float lOut = lIn;\n" +
+            "  // Targeted shadow & lower-midtone recovery: lifts dark interiors without lifting bright windows\n" +
+            "  if (uHdrShadowLift > 0.004) {\n" +
+            "    float wShadow = 1.0 - smoothstep(0.04, 0.68, lIn);\n" +
+            "    lOut = lIn * (1.0 + uHdrShadowLift * 1.15 * wShadow);\n" +
+            "  }\n" +
+            "  // Filmic highlight shoulder compression: keeps outdoor sky/window detail natural & colorful\n" +
+            "  if (uHdrHiCompress > 0.004 && lOut > 0.62) {\n" +
+            "    float hi = lOut - 0.62;\n" +
+            "    lOut = 0.62 + hi / (1.0 + hi * (1.35 * uHdrHiCompress));\n" +
+            "  }\n" +
+            "  lOut = clamp(lOut, 0.0, 1.0);\n" +
+            "  vec3 res = c * (lOut / lIn);\n" +
+            "  float maxC = max(res.r, max(res.g, res.b));\n" +
+            "  if (maxC > 1.0) {\n" +
+            "    res = mix(vec3(lOut), res / maxC, 0.86);\n" +
+            "  }\n" +
+            "  return clamp(res, 0.0, 1.0);\n" +
             "}\n" +
             "vec3 applyLut3D(vec3 c) {\n" +
             "  vec3 cl = clamp(c, 0.0, 1.0);\n" +
@@ -239,6 +262,7 @@ public class GlVideoEngine {
             "    else if (uGhostMode < 3.5) col.rgb = max(col.rgb, ghost);\n" +
             "    else col.rgb = min(col.rgb, ghost);\n" +
             "  }\n" +
+            "  col.rgb = applyHdrBalance(col.rgb);\n" +
             "  col.rgb = applyLeicaColor(col.rgb, uLeicaFilter, uprightUv);\n" +
             "  if (uLutEnabled > 0.5) {\n" +
             "    col.rgb = applyLut3D(col.rgb);\n" +
@@ -541,13 +565,32 @@ public class GlVideoEngine {
     private volatile int dualCamMode = DUAL_CAM_OFF;
     private volatile boolean dualCamSwapped = false;
 
-    // Live Ultrawide <-> Main color calibration (EMA-smoothed RGB gain + tiny 16x16 overlap sampler)
-    private final float[] auxColorGain = { 1.04f, 1.02f, 1.00f };
+    /** Receives smooth highlight-protect Auto-EV trim (in stops <= 0) from the live GL frame meter. */
+    public interface HdrExposureListener {
+        void onAutoHdrEvChanged(float evStops);
+    }
+
+    // Live Ultrawide <-> Main bidirectional midtone WB/luma calibration + HDR highlight protection
+    private final float[] auxColorGain = {
+            HdrBalanceMath.DEFAULT_UW_R,
+            HdrBalanceMath.DEFAULT_UW_G,
+            HdrBalanceMath.DEFAULT_UW_B
+    };
     private int colorMatchFbo = 0, colorMatchTex = 0;
     private ByteBuffer colorMatchBuf;
     private final byte[] colorMatchMainPx = new byte[16 * 16 * 4];
     private final byte[] colorMatchUwPx = new byte[16 * 16 * 4];
+    private final byte[] hdrMeterPx = new byte[16 * 16 * 4];
     private long lastColorMatchMs = 0L;
+    private long lastHdrMeterMs = 0L;
+    private volatile boolean hdrBalanceEnabled = true;
+    private volatile HdrExposureListener hdrExposureListener;
+    private float hdrEvStops = 0f;
+    private float lastReportedHdrEv = 0f;
+    private float curHdrShadowLift = 0f;
+    private float targetHdrShadowLift = 0f;
+    private float curHdrHiCompress = 0f;
+    private float targetHdrHiCompress = 0f;
 
     // FBOs:
     // 1. frozenTex (lens-swap crossfade)
@@ -857,6 +900,26 @@ public class GlVideoEngine {
     public float[] getAuxColorGain() {
         synchronized (auxColorGain) {
             return new float[]{auxColorGain[0], auxColorGain[1], auxColorGain[2]};
+        }
+    }
+
+    public void setHdrExposureListener(HdrExposureListener listener) {
+        this.hdrExposureListener = listener;
+    }
+
+    public void setHdrBalanceEnabled(boolean enabled) {
+        this.hdrBalanceEnabled = enabled;
+        if (!enabled && glHandler != null) {
+            glHandler.post(() -> {
+                hdrEvStops = 0f;
+                lastReportedHdrEv = 0f;
+                targetHdrShadowLift = 0f;
+                targetHdrHiCompress = 0f;
+                curHdrShadowLift = 0f;
+                curHdrHiCompress = 0f;
+                HdrExposureListener l = hdrExposureListener;
+                if (l != null) l.onAutoHdrEvChanged(0f);
+            });
         }
     }
 
@@ -1920,17 +1983,61 @@ public class GlVideoEngine {
         setupFboTexture(fboSegId, segTexId, w, h);
     }
 
+    private void ensureColorMatchFbo() {
+        if (colorMatchFbo != 0) return;
+        int[] ids = new int[1];
+        GLES20.glGenTextures(1, ids, 0);
+        colorMatchTex = ids[0];
+        GLES20.glGenFramebuffers(1, ids, 0);
+        colorMatchFbo = ids[0];
+        setupFboTexture(colorMatchFbo, colorMatchTex, 16, 16);
+        colorMatchBuf = ByteBuffer.allocateDirect(16 * 16 * 4).order(ByteOrder.nativeOrder());
+    }
+
     /**
-     * When both Main and Ultrawide are streaming concurrently, samples the exact overlapping center
-     * region of both lenses at 16x16 (~0.1ms every 450ms) to smoothly align UW tint & luma to Main.
+     * Runs two ultra-lightweight 16x16 (~0.1ms) metering passes in both preview and <=30fps recording:
+     * 1. Highlight-Protected Auto-EV + Filmic HDR curve on the active rear sensor (prevents white blowout on windows/sky).
+     * 2. Bidirectional midtone-only WB & brightness calibration between Main and Ultrawide when both are streaming.
      */
     private void maybeCalibrateAuxColor() {
-        if (dualCamMode != DUAL_CAM_OFF || frontMirrored || slotIsFront[0] || slotIsFront[1]) return;
-        if (crossfading || waitingForNewLensFrame || encoderEglSurface != null) return;
-        if (!slotHasFrame[0] || !slotHasFrame[1] || eglCore == null) return;
-        if (liveGlobalZoom > 1.25f) return;
+        if (eglCore == null || crossfading || waitingForNewLensFrame) return;
+        boolean recording = (encoderEglSurface != null);
+        // Never touch glReadPixels during 60fps / high-speed slow-mo recording
+        if (recording && (targetEncoderFps >= 50 || trueHighSpeedSlowMo)) return;
+
         long nowMs = SystemClock.uptimeMillis();
-        if (nowMs - lastColorMatchMs < 650L) return;
+        boolean activeFront = slotIsFront[activeSlot];
+
+        // 1. Live Highlight-Protected Auto-EV + shadow recovery target (all rear lenses: 0.6x, 1x, 2x)
+        if (hdrBalanceEnabled && !activeFront) {
+            long hdrInterval = recording ? 650L : 360L;
+            if (nowMs - lastHdrMeterMs >= hdrInterval) {
+                lastHdrMeterMs = nowMs;
+                eglCore.makeDummyCurrent();
+                ensureColorMatchFbo();
+                captureSlotFrameToFbo(activeSlot, colorMatchFbo, 16, 16, identityMatrix);
+                readFbo(colorMatchFbo, 16, 16, colorMatchBuf, hdrMeterPx);
+                boolean isUw = auxLensActive && auxLensBaseZoom < 0.95f;
+                HdrBalanceMath.MeterStats stats = HdrBalanceMath.analyzeRgba(hdrMeterPx);
+                hdrEvStops = HdrBalanceMath.stepAutoHdrEv(hdrEvStops, stats, isUw);
+                targetHdrShadowLift = HdrBalanceMath.shadowLiftForEv(hdrEvStops, isUw);
+                targetHdrHiCompress = HdrBalanceMath.highlightCompressForEv(hdrEvStops, isUw);
+                if (Math.abs(hdrEvStops - lastReportedHdrEv) >= 0.08f) {
+                    lastReportedHdrEv = hdrEvStops;
+                    HdrExposureListener l = hdrExposureListener;
+                    if (l != null) l.onAutoHdrEvChanged(hdrEvStops);
+                }
+            }
+        } else {
+            targetHdrShadowLift = 0f;
+            targetHdrHiCompress = 0f;
+        }
+
+        // 2. Bidirectional midtone-only Ultrawide <-> Main WB & brightness match (even while recording <=30fps!)
+        if (!hdrBalanceEnabled || dualCamMode != DUAL_CAM_OFF || slotIsFront[0] || slotIsFront[1]) return;
+        if (!slotHasFrame[0] || !slotHasFrame[1] || liveGlobalZoom > 1.35f) return;
+        long wbInterval = recording ? 900L : 550L;
+        if (nowMs - lastColorMatchMs < wbInterval) return;
         lastColorMatchMs = nowMs;
 
         int uwSlot = auxLensActive ? activeSlot : (1 - activeSlot);
@@ -1938,15 +2045,7 @@ public class GlVideoEngine {
         float uwBase = Math.max(0.45f, Math.min(0.85f, auxLensBaseZoom));
 
         eglCore.makeDummyCurrent();
-        if (colorMatchFbo == 0) {
-            int[] ids = new int[1];
-            GLES20.glGenTextures(1, ids, 0);
-            colorMatchTex = ids[0];
-            GLES20.glGenFramebuffers(1, ids, 0);
-            colorMatchFbo = ids[0];
-            setupFboTexture(colorMatchFbo, colorMatchTex, 16, 16);
-            colorMatchBuf = ByteBuffer.allocateDirect(16 * 16 * 4).order(ByteOrder.nativeOrder());
-        }
+        ensureColorMatchFbo();
 
         // Center 50% of Main matches center (50% * uwBase) of Ultrawide
         float[] mat = new float[16];
@@ -1961,41 +2060,12 @@ public class GlVideoEngine {
         captureSlotFrameToFbo(uwSlot, colorMatchFbo, 16, 16, mat);
         readFbo(colorMatchFbo, 16, 16, colorMatchBuf, colorMatchUwPx);
 
-        double mR = 0, mG = 0, mB = 0, uR = 0, uG = 0, uB = 0;
-        int n = 16 * 16;
-        for (int i = 0; i < n; i++) {
-            int o = i * 4;
-            mR += (colorMatchMainPx[o] & 0xFF);
-            mG += (colorMatchMainPx[o + 1] & 0xFF);
-            mB += (colorMatchMainPx[o + 2] & 0xFF);
-            uR += (colorMatchUwPx[o] & 0xFF);
-            uG += (colorMatchUwPx[o + 1] & 0xFF);
-            uB += (colorMatchUwPx[o + 2] & 0xFF);
-        }
-        mR /= (n * 255.0);
-        mG /= (n * 255.0);
-        mB /= (n * 255.0);
-        uR /= (n * 255.0);
-        uG /= (n * 255.0);
-        uB /= (n * 255.0);
-
-        double mLuma = 0.299 * mR + 0.587 * mG + 0.114 * mB;
-        double uLuma = 0.299 * uR + 0.587 * uG + 0.114 * uB;
-        if (mLuma < 0.08 || mLuma > 0.92 || uLuma < 0.06 || uLuma > 0.94) return;
-        if (uR < 0.03 || uG < 0.03 || uB < 0.03) return;
-
-        // Match white-balance tint accurately while never letting hot walls dim Ultrawide below 1.00x
-        double lumaGain = Math.max(1.00, Math.min(1.18, mLuma / uLuma));
-        double wbR = (mR / mLuma) / (uR / uLuma);
-        double wbG = (mG / mLuma) / (uG / uLuma);
-        double wbB = (mB / mLuma) / (uB / uLuma);
-        float tR = (float) Math.max(0.90, Math.min(1.24, wbR * lumaGain));
-        float tG = (float) Math.max(0.90, Math.min(1.24, wbG * lumaGain));
-        float tB = (float) Math.max(0.90, Math.min(1.24, wbB * lumaGain));
+        float[] target = HdrBalanceMath.computeAuxColorTarget(colorMatchMainPx, colorMatchUwPx);
+        if (target == null) return;
         synchronized (auxColorGain) {
-            auxColorGain[0] = auxColorGain[0] * 0.80f + tR * 0.20f;
-            auxColorGain[1] = auxColorGain[1] * 0.80f + tG * 0.20f;
-            auxColorGain[2] = auxColorGain[2] * 0.80f + tB * 0.20f;
+            auxColorGain[0] = auxColorGain[0] * 0.82f + target[0] * 0.18f;
+            auxColorGain[1] = auxColorGain[1] * 0.82f + target[1] * 0.18f;
+            auxColorGain[2] = auxColorGain[2] * 0.82f + target[2] * 0.18f;
         }
     }
 
@@ -2088,6 +2158,10 @@ public class GlVideoEngine {
         if (!hasFrame || eglCore == null) return;
         uploadPendingLutIfNeeded();
         maybeCalibrateAuxColor();
+        curHdrShadowLift += (targetHdrShadowLift - curHdrShadowLift) * 0.14f;
+        curHdrHiCompress += (targetHdrHiCompress - curHdrHiCompress) * 0.14f;
+        if (curHdrShadowLift < 0.003f && targetHdrShadowLift == 0f) curHdrShadowLift = 0f;
+        if (curHdrHiCompress < 0.003f && targetHdrHiCompress == 0f) curHdrHiCompress = 0f;
 
         float frozenMix = computeFrozenMix();
         if (liveCrossfade && outgoingDirty && frozenMix > 0.001f && slotHasFrame[outgoingSlot]) {
@@ -2594,6 +2668,8 @@ public class GlVideoEngine {
         int uAuxCol = GLES20.glGetUniformLocation(mainProgram, "uAuxColorGain");
         int uLiveAux = GLES20.glGetUniformLocation(mainProgram, "uLiveIsAux");
         int uFrzAux = GLES20.glGetUniformLocation(mainProgram, "uFrozenIsAux");
+        int uHdrLift = GLES20.glGetUniformLocation(mainProgram, "uHdrShadowLift");
+        int uHdrComp = GLES20.glGetUniformLocation(mainProgram, "uHdrHiCompress");
 
         GLES20.glUniformMatrix4fv(uTexM, 1, false, stMatrix, 0);
         GLES20.glUniformMatrix4fv(uLiveM, 1, false, liveMatrix, 0);
@@ -2615,6 +2691,9 @@ public class GlVideoEngine {
             }
             GLES20.glUniform3f(uAuxCol, gR, gG, gB);
         }
+        boolean applyHdr = hdrBalanceEnabled && !frontMirrored;
+        if (uHdrLift >= 0) GLES20.glUniform1f(uHdrLift, applyHdr ? curHdrShadowLift : 0f);
+        if (uHdrComp >= 0) GLES20.glUniform1f(uHdrComp, applyHdr ? curHdrHiCompress : 0f);
 
         float bokehStrength = 0f;
         if (withBokeh && cinematicBokehEnabled && curBokehAlpha > 0.005f) {

@@ -389,4 +389,13 @@ public class AppSettings implements VideoPreferences {
     public void setDualCamLayout(int layout) {
         prefs.edit().putInt("dual_cam_layout", layout == DUAL_CAM_SPLIT ? DUAL_CAM_SPLIT : DUAL_CAM_PIP).apply();
     }
+
+    /** Highlight-protected Auto-EV + filmic shadow lift + bidirectional 0.6x <-> 1x WB/brightness match. */
+    public boolean isHdrBalanceEnabled() {
+        return prefs.getBoolean("hdr_balance", true);
+    }
+
+    public void setHdrBalanceEnabled(boolean enabled) {
+        prefs.edit().putBoolean("hdr_balance", enabled).apply();
+    }
 }

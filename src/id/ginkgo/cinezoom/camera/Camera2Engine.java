@@ -234,6 +234,8 @@ public class Camera2Engine {
     // Live zoom & exposure state
     private float currentZoomRatio = 1.0f;
     private int evIndex = 0;
+    private boolean hdrBalanceEnabled = true;
+    private float autoHdrEvStops = 0.0f;
     private boolean aeAfLocked = false;
     private MeteringRectangle[] focusRegions = null;
 
@@ -561,6 +563,62 @@ public class Camera2Engine {
 
     public int getEvIndex() {
         return evIndex;
+    }
+
+    /** Enables or disables automatic highlight-protect EV trim (yields whenever manual EV/tap-AE is active). */
+    public void setHdrBalanceEnabled(boolean enabled) {
+        if (camHandler == null) return;
+        camHandler.post(() -> {
+            if (hdrBalanceEnabled == enabled) return;
+            hdrBalanceEnabled = enabled;
+            if (!enabled) autoHdrEvStops = 0f;
+            scheduleRepeatingUpdate();
+            refreshStandbyExposure();
+        });
+    }
+
+    /**
+     * Updates the smooth highlight-protect EV trim (in stops <= 0) from the live GL highlight meter.
+     * Only touches the Camera2 repeating request when the integer EV step actually changes.
+     */
+    public void setAutoHdrEvStops(float evStops) {
+        if (camHandler == null) return;
+        camHandler.post(() -> {
+            int prevStep = computeAutoHdrEvStep(activeProfile);
+            autoHdrEvStops = Math.max(-1.6f, Math.min(0f, evStops));
+            int nextStep = computeAutoHdrEvStep(activeProfile);
+            if (nextStep != prevStep) {
+                scheduleRepeatingUpdate();
+            }
+            refreshStandbyExposure();
+        });
+    }
+
+    private int computeAutoHdrEvStep(CameraProfile p) {
+        if (!hdrBalanceEnabled || p == null || isFront(p)) return 0;
+        if (evIndex != 0 || aeAfLocked || focusRegions != null) return 0;
+        if (manualIso != null || manualShutterNs != null) return 0;
+        float stepSize = p.evStep > 0.01f ? p.evStep : (1f / 6f);
+        float stops = autoHdrEvStops;
+        if (isUltrawideProfile(p)) {
+            stops = Math.min(stops, id.ginkgo.cinezoom.model.HdrBalanceMath.UW_BASE_EV);
+        }
+        return Math.round(stops / stepSize);
+    }
+
+    private void refreshStandbyExposure() {
+        StandbySlot s = standby;
+        if (s == null || !s.ready || s.session == null || s.builder == null || s.profile == null) return;
+        if (isFront(s.profile)) return;
+        int targetEv = computeAutoHdrEvStep(s.profile);
+        int clamped = Math.max(s.profile.evRange.getLower(), Math.min(s.profile.evRange.getUpper(), targetEv));
+        Integer cur = s.builder.get(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION);
+        if (cur != null && cur == clamped) return;
+        try {
+            s.builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, clamped);
+            s.session.setRepeatingRequest(s.builder.build(), null, camHandler);
+        } catch (Exception ignored) {
+        }
     }
 
     public void setTorch(boolean on) {
@@ -2038,7 +2096,8 @@ public class Camera2Engine {
                 else if (flashMode == AppSettings.FLASH_AUTO) aeMode = CameraMetadata.CONTROL_AE_MODE_ON_AUTO_FLASH;
             }
             b.set(CaptureRequest.CONTROL_AE_MODE, aeMode);
-            int clampedEv = Math.max(activeProfile.evRange.getLower(), Math.min(activeProfile.evRange.getUpper(), evIndex));
+            int targetEv = evIndex + computeAutoHdrEvStep(activeProfile);
+            int clampedEv = Math.max(activeProfile.evRange.getLower(), Math.min(activeProfile.evRange.getUpper(), targetEv));
             b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, clampedEv);
             boolean aeLockForReq = (isStillCapture && aeMode != CameraMetadata.CONTROL_AE_MODE_ON) ? false : aeAfLocked;
             b.set(CaptureRequest.CONTROL_AE_LOCK, aeLockForReq);
@@ -2048,6 +2107,12 @@ public class Camera2Engine {
             } else if (aeMode == CameraMetadata.CONTROL_AE_MODE_ON) {
                 b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF);
             }
+        }
+
+        // High-quality ISP local tone curve on preview/video for smoother highlight roll-off
+        if (!activeHighSpeedSession) {
+            setIfSupported(b, CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY,
+                    CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES);
         }
 
         // Semi-Pro White Balance Kelvin
@@ -2294,6 +2359,12 @@ public class Camera2Engine {
         if (b == null || slot.profile == null) return;
         b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO);
         b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON);
+        if (!isFront(slot.profile)) {
+            int standbyEv = computeAutoHdrEvStep(slot.profile);
+            int clampedEv = Math.max(slot.profile.evRange.getLower(),
+                    Math.min(slot.profile.evRange.getUpper(), standbyEv));
+            b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, clampedEv);
+        }
         b.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO);
         if (slot.profile.minFocusDistance > 0f) {
             b.set(CaptureRequest.CONTROL_AF_MODE, photoMode

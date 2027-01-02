@@ -224,6 +224,11 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         gl = new GlVideoEngine(gyro, () -> Segmenters.create(appContext, false));
         gl.setSubjectListener(bokeh::onSubjectPresence);
         gl.setFrontPreviewMirror(settings.isMirrorFrontPhotoEnabled());
+        gl.setHdrBalanceEnabled(settings.isHdrBalanceEnabled());
+        gl.setHdrExposureListener(evStops -> {
+            Camera2Engine cam = camera;
+            if (cam != null) cam.setAutoHdrEvStops(evStops);
+        });
         gl.setFaceListener(bokeh::onDetectedFace);
         final SceneWatch scene = camera.sceneWatch();
         gl.setSceneListener((small, patch, place) -> scene.add(small, patch, place, gyro.isCalm()));
@@ -265,12 +270,20 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
         Camera2Engine engine = new Camera2Engine(activity, this, quirks);
         engine.start();
         engine.setFrontPreviewMirrored(settings.isMirrorFrontPhotoEnabled());
+        engine.setHdrBalanceEnabled(settings.isHdrBalanceEnabled());
         engine.setViewAspect(viewAspect);
         if (gyro.hasGyroscope()) engine.setMotionSource(gyro::turned);
         engine.setFrameTimingListener(gyro::setCameraTiming);
         if (cameraSurface != null) engine.setPreviewSurface(cameraSurface);
         if (secondaryCameraSurface != null) engine.setSecondaryPreviewSurface(secondaryCameraSurface);
         return engine;
+    }
+
+    /** Applies the HDR & Highlight/WB Balance toggle live to both Camera2 and OpenGL. */
+    public void applyHdrBalance() {
+        boolean enabled = settings.isHdrBalanceEnabled();
+        if (gl != null) gl.setHdrBalanceEnabled(enabled);
+        if (camera != null) camera.setHdrBalanceEnabled(enabled);
     }
 
     /** Releases only the camera, so that the self test can open every ID. */

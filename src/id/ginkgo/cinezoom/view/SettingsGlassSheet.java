@@ -45,6 +45,7 @@ public class SettingsGlassSheet extends FrameLayout {
         void onDualLensToggled(boolean enabled);
         void onDualCamToggled(boolean enabled);
         void onDualCamLayoutChanged(int layout);
+        void onHdrBalanceToggled(boolean enabled);
         void onRawPhotoToggled(boolean enabled);
         void onHighRes48Toggled(boolean enabled);
         void onCrashLogRequested();
@@ -346,6 +347,13 @@ public class SettingsGlassSheet extends FrameLayout {
         }
         vidGroup.addView(dualLayoutRow);
         addDivider(vidGroup);
+        addSwitchRow(vidGroup, "HDR & Penyeimbang Cahaya",
+                "Lindungi area terang (jendela/langit) agar tidak putih jebol, angkat bayangan halus & samakan WB 0.6x ↔ 1x",
+                settings.isHdrBalanceEnabled(),
+                checked -> {
+                    settings.setHdrBalanceEnabled(checked);
+                    if (callbacks != null) callbacks.onHdrBalanceToggled(checked);
+                }, true);
         addSwitchRow(vidGroup, "Codec Video HEVC (H.265)",
                 "File lebih hemat ruang (OFF = H.264 paling kompatibel)",
                 settings.getVideoCodec() == AppSettings.CODEC_HEVC,

@@ -217,7 +217,11 @@ public final class PhotoController {
                 meta.isUltrawide = true;
                 meta.auxColorGain = session.gl() != null
                         ? session.gl().getAuxColorGain()
-                        : new float[]{1.03f, 0.995f, 0.96f};
+                        : new float[]{
+                                id.ginkgo.cinezoom.model.HdrBalanceMath.DEFAULT_UW_R,
+                                id.ginkgo.cinezoom.model.HdrBalanceMath.DEFAULT_UW_G,
+                                id.ginkgo.cinezoom.model.HdrBalanceMath.DEFAULT_UW_B
+                        };
             }
         }
         meta.portraitBokeh = state.mode() == id.ginkgo.cinezoom.model.CaptureMode.PORTRAIT;

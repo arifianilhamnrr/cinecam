@@ -58,6 +58,7 @@ public final class LogicTests {
         codesAreUnderstood();
         dualLensCapabilityIsReported();
         releaseInfoParsesGitHubUpdates();
+        hdrBalanceProtectsHighlightsAndMatchesWb();
 
         System.out.println(checks + " checks, " + failures.size() + " failed");
         for (String f : failures) System.out.println("  FAIL " + f);
@@ -944,5 +945,50 @@ public final class LogicTests {
         String sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00";
         check("sha256 sums parsed", sha.equals(
                 ReleaseInfo.parseExpectedSha256(sha + "  CineZoom-v0.18.0-release.apk\n", "CineZoom-v0.18.0-release.apk")));
+    }
+
+    private static void hdrBalanceProtectsHighlightsAndMatchesWb() {
+        // 1. Blown window (6% clipped) pulls EV negative; inside deadband (1% clipped) holds steady
+        float ev = 0f;
+        HdrBalanceMath.MeterStats blown = new HdrBalanceMath.MeterStats(0.06f, 0.14f, 0.32f);
+        ev = HdrBalanceMath.stepAutoHdrEv(ev, blown, false);
+        check("blown highlights pull main EV down", ev < -0.10f && ev >= HdrBalanceMath.MAIN_MIN_EV);
+        float held = HdrBalanceMath.stepAutoHdrEv(ev, new HdrBalanceMath.MeterStats(0.012f, 0.06f, 0.35f), false);
+        check("deadband holds EV steady with zero hunting", near(held, ev));
+        float relaxed = HdrBalanceMath.stepAutoHdrEv(ev, new HdrBalanceMath.MeterStats(0f, 0.01f, 0.30f), false);
+        check("calm scene relaxes EV back toward 0", relaxed > ev);
+
+        // 2. Ultrawide starts with -0.33 baseline and allows deeper highlight protection (-1.50)
+        float uwEv = HdrBalanceMath.stepAutoHdrEv(0f, new HdrBalanceMath.MeterStats(0f, 0.01f, 0.35f), true);
+        check("ultrawide keeps baseline highlight headroom", uwEv <= HdrBalanceMath.UW_BASE_EV + 0.001f);
+        for (int i = 0; i < 12; i++) uwEv = HdrBalanceMath.stepAutoHdrEv(uwEv, blown, true);
+        check("ultrawide clamps cleanly at UW_MIN_EV", near(uwEv, HdrBalanceMath.UW_MIN_EV));
+
+        // 3. Filmic HDR curve lifts shadows (0.20) while compressing bright highlights (0.85)
+        float liftedShadow = HdrBalanceMath.filmicLuma(0.20f, 0.65f, 0.55f);
+        float tamedHighlight = HdrBalanceMath.filmicLuma(0.85f, 0.65f, 0.55f);
+        check("filmic curve lifts indoor shadows", liftedShadow > 0.28f);
+        check("filmic curve protects highlights without lifting", tamedHighlight < 0.85f);
+
+        // 4. Bidirectional midtone-only WB/brightness match dims an over-bright warm UW down to neutral Main
+        byte[] mainPx = new byte[16 * 16 * 4];
+        byte[] uwPx = new byte[16 * 16 * 4];
+        for (int i = 0; i < 16 * 16; i++) {
+            int o = i * 4;
+            if (i < 40) {
+                // Clipped white window pixels (must be ignored by midtone filter!)
+                mainPx[o] = (byte) 255; mainPx[o + 1] = (byte) 255; mainPx[o + 2] = (byte) 255;
+                uwPx[o] = (byte) 255; uwPx[o + 1] = (byte) 255; uwPx[o + 2] = (byte) 255;
+            } else {
+                // Main neutral midtone wall ~0.31; UW brighter & warmer ~0.46 (high R, lower B)
+                mainPx[o] = (byte) 80; mainPx[o + 1] = (byte) 80; mainPx[o + 2] = (byte) 78;
+                uwPx[o] = (byte) 130; uwPx[o + 1] = (byte) 122; uwPx[o + 2] = (byte) 104;
+            }
+            mainPx[o + 3] = (byte) 255;
+            uwPx[o + 3] = (byte) 255;
+        }
+        float[] gain = HdrBalanceMath.computeAuxColorTarget(mainPx, uwPx);
+        check("bidirectional WB match dims over-bright UW (< 0.90) & cools warm tint (B > R)",
+                gain != null && gain[0] < 0.82f && gain[1] < 0.85f && gain[2] > gain[0]);
     }
 }

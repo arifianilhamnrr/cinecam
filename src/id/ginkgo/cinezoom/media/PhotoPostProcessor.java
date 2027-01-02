@@ -904,17 +904,16 @@ public class PhotoPostProcessor {
         int h = bmp.getHeight();
         if (w < 4 || h < 4) return;
 
-        float gR = (gain != null && gain.length >= 3) ? gain[0] : 1.04f;
-        float gG = (gain != null && gain.length >= 3) ? gain[1] : 1.02f;
-        float gB = (gain != null && gain.length >= 3) ? gain[2] : 1.00f;
+        float gR = (gain != null && gain.length >= 3) ? gain[0] : id.ginkgo.cinezoom.model.HdrBalanceMath.DEFAULT_UW_R;
+        float gG = (gain != null && gain.length >= 3) ? gain[1] : id.ginkgo.cinezoom.model.HdrBalanceMath.DEFAULT_UW_G;
+        float gB = (gain != null && gain.length >= 3) ? gain[2] : id.ginkgo.cinezoom.model.HdrBalanceMath.DEFAULT_UW_B;
 
-        // Precompute shadow/midtone lift LUT matching GlVideoEngine.matchAuxColor (lifts crushed 8MP UW shadows)
+        // Precompute highlight-safe filmic LUT matching GlVideoEngine (lifts shadows gently without blowing out windows)
         float[] lumaScaleLut = new float[256];
         lumaScaleLut[0] = 1.0f;
         for (int i = 1; i < 256; i++) {
             float lIn = i / 255.0f;
-            float lLift = (float) Math.pow(lIn, 0.84) * 0.96f + 0.015f * (1.0f - lIn);
-            float lOut = Math.max(0f, Math.min(1f, lIn + (lLift - lIn) * 0.85f));
+            float lOut = id.ginkgo.cinezoom.model.HdrBalanceMath.filmicLuma(lIn, 0.28f, 0.45f);
             lumaScaleLut[i] = lOut / lIn;
         }
 
@@ -960,19 +959,19 @@ public class PhotoPostProcessor {
                     boost = Math.max(-30f, Math.min(30f, sig * 0.62f));
                 }
 
-                // Match GL matchAuxColor: RGB gain + shadow/midtone DR lift + lively saturation (1.12)
-                float fr = Math.max(0f, Math.min(255f, (r + boost) * gR));
-                float fg = Math.max(0f, Math.min(255f, (g + boost) * gG));
-                float fb = Math.max(0f, Math.min(255f, (b + boost) * gB));
+                // Match GL matchAuxColor + applyHdrBalance: highlight-safe WB gain + soft shoulder + gentle saturation
+                float fr = softShoulder255(Math.max(0f, (r + boost) * gR));
+                float fg = softShoulder255(Math.max(0f, (g + boost) * gG));
+                float fb = softShoulder255(Math.max(0f, (b + boost) * gB));
                 int lIdx = Math.max(0, Math.min(255, Math.round(0.299f * fr + 0.587f * fg + 0.114f * fb)));
                 float scale = lumaScaleLut[lIdx];
                 fr = Math.max(0f, Math.min(255f, fr * scale));
                 fg = Math.max(0f, Math.min(255f, fg * scale));
                 fb = Math.max(0f, Math.min(255f, fb * scale));
                 float lOut = 0.299f * fr + 0.587f * fg + 0.114f * fb;
-                fr = lOut + (fr - lOut) * 1.12f;
-                fg = lOut + (fg - lOut) * 1.12f;
-                fb = lOut + (fb - lOut) * 1.12f;
+                fr = lOut + (fr - lOut) * 1.04f;
+                fg = lOut + (fg - lOut) * 1.04f;
+                fb = lOut + (fb - lOut) * 1.04f;
 
                 int ir = Math.max(0, Math.min(255, Math.round(fr)));
                 int ig = Math.max(0, Math.min(255, Math.round(fg)));
@@ -987,6 +986,13 @@ public class PhotoPostProcessor {
             curRow = nextRow;
             nextRow = tmp;
         }
+    }
+
+    private static float softShoulder255(float v) {
+        float knee = 209.1f; // 0.82 * 255
+        if (v <= knee) return v;
+        float over = (v - knee) / 255f;
+        return Math.min(255f, knee + (over / (1f + over * 2.2f)) * 255f);
     }
 
     public static String getFilterShortLabel(int filter) {
