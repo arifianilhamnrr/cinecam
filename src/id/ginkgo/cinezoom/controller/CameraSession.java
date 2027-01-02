@@ -529,7 +529,28 @@ public final class CameraSession implements Camera2Engine.Callback, SmoothZoomCo
             camera.swapLens(target, (aux || gpuMain) ? 1.0f : lensZoomRatio);
             view.pro().configureFromProfile(target);
         } else if (state.lens() == LensRole.MAIN && !gpuMain) {
-            camera.setZoomRatio(lensZoomRatio);
+            float delivered = (gl != null) ? gl.getDeliveredIspZoom() : 1.0f;
+            boolean zoomingOut = lensZoomRatio < delivered - 0.04f;
+            boolean deepZoom = lensZoomRatio > delivered * 2.25f;
+            boolean settled = !zoom.isAnimating() && !zoom.isUserDragging();
+            // Let GPU render silky 60fps floating-point zoom during 1x <-> 2x motion without spamming
+            // Camera2 setRepeatingRequest, then lock crisp native ISP zoom once settled (or on zoom-out/deep zoom).
+            if (settled || deepZoom) {
+                camera.setZoomRatio(lensZoomRatio);
+            } else if (zoomingOut) {
+                float targetIsp = zoom.isUserDragging()
+                        ? lensZoomRatio
+                        : Math.max(1.0f, zoom.getTargetGlobalZoom());
+                camera.setZoomRatio(targetIsp);
+            }
+        }
+    }
+
+    @Override
+    public void onMainIspTarget(float targetMainIspZoom) {
+        if (state.isFront() || camera == null || state.usesMacroLens()) return;
+        if (state.lens() == LensRole.MAIN && !state.useGpuZoomOnMain()) {
+            camera.setZoomRatio(Math.max(1.0f, targetMainIspZoom));
         }
     }
 

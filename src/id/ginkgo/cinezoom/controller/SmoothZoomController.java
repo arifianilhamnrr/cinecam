@@ -21,6 +21,9 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
          * @param lensZoomRatio zoom to apply on that camera
          */
         void onZoomUpdated(float globalZoom, LensRole lens, float lensZoomRatio);
+
+        /** Requests an immediate Main ISP zoom target (e.g. pre-draining 2x -> 1x on frame 0). */
+        default void onMainIspTarget(float targetMainIspZoom) {}
     }
 
     public interface DeliveredZoomSource {
@@ -47,6 +50,9 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
     private long uwSwapHoldStartMs = 0L;
     private boolean awaitingMainIspDrain = false;
     private long mainDrainStartMs = 0L;
+    private boolean awaitingPreZoomOutDrain = false;
+    private float preDrainTargetIsp = 1.0f;
+    private long preDrainStartMs = 0L;
     private long lastFrameNs = 0L;
     private boolean running = false;
 
@@ -54,9 +60,17 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
         this.listener = listener;
     }
 
-    /** Supplies the live delivered Main ISP zoom so 2x -> 0.6x waits until Main reaches ~1.0x before swapping. */
+    /** Supplies the live delivered Main ISP zoom so zoom-out waits cleanly for ISP 1.0x delivery. */
     public void setDeliveredZoomSource(DeliveredZoomSource source) {
         this.deliveredZoomSource = source;
+    }
+
+    public boolean isAnimating() {
+        return running || awaitingPreZoomOutDrain || awaitingMainIspDrain || awaitingUwSwap;
+    }
+
+    public boolean isUserDragging() {
+        return userDragging;
     }
 
     /** When true, the companion lens is already streaming live so 1x -> 0.6x never pauses to wait. */
@@ -85,8 +99,15 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
     }
 
     public void setUserDragging(boolean dragging) {
+        boolean wasDragging = this.userDragging;
         this.userDragging = dragging;
-        if (dragging) crossingLensBoundary = false;
+        if (dragging) {
+            crossingLensBoundary = false;
+            awaitingPreZoomOutDrain = false;
+        } else if (wasDragging && !running) {
+            // Finger lifted after manual zoom: commit native ISP sharpness at the settled zoom
+            dispatchCurrent();
+        }
     }
 
     public void setSingleLensLock(boolean locked, LensRole lens) {
@@ -130,6 +151,7 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
         velocityLog = 0.0;
         awaitingUwSwap = false;
         awaitingMainIspDrain = false;
+        awaitingPreZoomOutDrain = false;
         crossingLensBoundary = false;
         activeLens = selectLens(clamped);
         dispatchCurrent();
@@ -148,6 +170,7 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
     public void dragToZoom(float zoom) {
         userDragging = true;
         crossingLensBoundary = false;
+        awaitingPreZoomOutDrain = false;
         animateToZoom(zoom);
     }
 
@@ -157,6 +180,23 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
         float tgt = clampZoom(zoom);
         crossingLensBoundary = !lockedToSingleLens && plan.ultrawideZoom > 0f
                 && ((cur < 0.99f && tgt >= 0.99f) || (cur >= 0.99f && tgt < 0.99f));
+        awaitingPreZoomOutDrain = false;
+        // When zooming OUT on Main (e.g. 2x -> 1x or 2x -> 0.6x) while ISP is cropped > target,
+        // pre-request the wide ISP target immediately on frame 0 and hold ~66-110ms invisibly
+        // (GPU bridge keeps visual at 2.0x!) so the entire zoom-out runs at pure 60fps on GPU!
+        if (activeLens == LensRole.MAIN && deliveredZoomSource != null) {
+            float desiredIsp = Math.max(1.0f, tgt);
+            float delivered = deliveredZoomSource.getDeliveredZoom();
+            if (delivered > desiredIsp + 0.12f) {
+                preDrainTargetIsp = desiredIsp;
+                awaitingPreZoomOutDrain = true;
+                preDrainStartMs = android.os.SystemClock.uptimeMillis();
+                velocityLog = 0.0;
+                if (listener != null) {
+                    listener.onMainIspTarget(desiredIsp);
+                }
+            }
+        }
         animateToZoom(tgt);
     }
 
@@ -164,6 +204,7 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
         if (scaleFactor <= 0.01f) return;
         userDragging = true;
         crossingLensBoundary = false;
+        awaitingPreZoomOutDrain = false;
         float nextTarget = getTargetGlobalZoom() * scaleFactor;
         animateToZoom(nextTarget);
     }
@@ -171,6 +212,7 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
     public void stop() {
         awaitingUwSwap = false;
         awaitingMainIspDrain = false;
+        awaitingPreZoomOutDrain = false;
         crossingLensBoundary = false;
         if (running) {
             running = false;
@@ -215,10 +257,22 @@ public class SmoothZoomController implements Choreographer.FrameCallback {
         lastFrameNs = frameTimeNanos;
         if (dt > 0.05) dt = 0.05; // clamp hitch
 
-        if (awaitingMainIspDrain) {
-            // Wait up to 180ms at 1.0x for Main ISP to finish zooming out from 2x before handing off to Ultrawide
+        if (awaitingPreZoomOutDrain) {
+            // Wait up to 115ms (2-3 frames) at current zoom until Main ISP delivers the wide target frame;
+            // GPU bridge keeps the visual steady, then the entire 2x -> 1x / 0.6x glides at 60fps with zero stutter!
             float delivered = deliveredZoomSource != null ? deliveredZoomSource.getDeliveredZoom() : 1.0f;
-            if (delivered > 1.12f && (android.os.SystemClock.uptimeMillis() - mainDrainStartMs) < 180L) {
+            if (delivered > preDrainTargetIsp + 0.12f
+                    && (android.os.SystemClock.uptimeMillis() - preDrainStartMs) < 115L) {
+                Choreographer.getInstance().postFrameCallback(this);
+                return;
+            }
+            awaitingPreZoomOutDrain = false;
+        }
+
+        if (awaitingMainIspDrain) {
+            // Safety fallback: hold briefly at 1.0x if Main ISP still hasn't reached ~1.0x before UW handoff
+            float delivered = deliveredZoomSource != null ? deliveredZoomSource.getDeliveredZoom() : 1.0f;
+            if (delivered > 1.12f && (android.os.SystemClock.uptimeMillis() - mainDrainStartMs) < 150L) {
                 if (listener != null) {
                     listener.onZoomUpdated(1.0f, LensRole.MAIN, 1.0f);
                 }

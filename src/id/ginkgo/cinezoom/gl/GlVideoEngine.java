@@ -1252,16 +1252,8 @@ public class GlVideoEngine {
                     && !slotIsFront[prev] && !slotIsFront[target]
                     && dualCamMode == DUAL_CAM_OFF;
 
-            // Sample fresh 32x32 overlap right before switching:
-            // - Main -> UW: incoming UW is invisible at t=0, so 0.72 color snap locks WB/luma with zero pop!
-            // - UW -> Main: outgoing UW is visible, so gentle 0.25 nudge avoids any frame-0 flash.
-            if (rearUwMainSwap && slotHasFrame[prev] && slotHasFrame[target] && eglCore != null) {
-                int uwSlot = toAux ? target : prev;
-                int mainSlot = 1 - uwSlot;
-                float uwBase = Math.max(0.45f, Math.min(0.85f, toAux ? safeToBase : safeFromBase));
-                runOverlapCalibrationNow(mainSlot, uwSlot, uwBase, toAux ? 0.72f : 0.25f, true);
-            }
-
+            // Reuse the continuously-updated 32x32 WB/parallax/scale calibration instead of stalling the
+            // exact swap frame with synchronous glReadPixels (prevents 66ms dropped frames on lens swap!).
             outgoingSlot = prev;
             outgoingBufW = slotBufW[prev];
             outgoingBufH = slotBufH[prev];
